@@ -1,0 +1,74 @@
+import { useState } from 'react';
+import { AdminLoginPage } from './pages/AdminLoginPage.js';
+import { TenantListPage } from './pages/TenantListPage.js';
+import { CreateTenantPage } from './pages/CreateTenantPage.js';
+import { TenantDetailPage } from './pages/TenantDetailPage.js';
+import { clearAdminSession, getAdminToken, getAdminUser, hasTenantManagePermission } from './lib/admin-session.js';
+
+type AdminView = 'tenants' | 'create-tenant' | { tenantDetail: string };
+
+export function AdminApp() {
+  const [authed, setAuthed] = useState(() => Boolean(getAdminToken()));
+  const [view, setView] = useState<AdminView>('tenants');
+
+  if (!authed) {
+    return <AdminLoginPage onLoggedIn={() => setAuthed(true)} />;
+  }
+
+  if (!hasTenantManagePermission()) {
+    return (
+      <div style={{ padding: 24 }}>
+        <p>You do not have access to the Vendor Admin Portal.</p>
+        <button
+          type="button"
+          onClick={() => {
+            clearAdminSession();
+            setAuthed(false);
+          }}
+        >
+          Sign out
+        </button>
+      </div>
+    );
+  }
+
+  const user = getAdminUser();
+
+  return (
+    <div>
+      <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 24px', borderBottom: '1px solid #e2e8f0' }}>
+        <strong>POS Vendor Admin</strong>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <span style={{ fontSize: 13, color: '#64748b' }}>{user?.displayName}</span>
+          <button
+            type="button"
+            onClick={() => {
+              clearAdminSession();
+              setAuthed(false);
+            }}
+          >
+            Sign out
+          </button>
+        </div>
+      </header>
+
+      {view === 'tenants' ? (
+        <TenantListPage
+          onSelectTenant={(tenantId) => setView({ tenantDetail: tenantId })}
+          onCreateTenant={() => setView('create-tenant')}
+        />
+      ) : null}
+
+      {view === 'create-tenant' ? (
+        <CreateTenantPage
+          onCreated={(tenantId) => setView({ tenantDetail: tenantId })}
+          onCancel={() => setView('tenants')}
+        />
+      ) : null}
+
+      {typeof view === 'object' ? (
+        <TenantDetailPage tenantId={view.tenantDetail} onBack={() => setView('tenants')} />
+      ) : null}
+    </div>
+  );
+}

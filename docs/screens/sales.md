@@ -1,0 +1,115 @@
+# Sales
+
+The bill history for one pharmacy: every sale raised at this shop, searchable and filterable,
+with per-row reprint (80mm thermal HTML) and invoice PDF download.
+
+> This screen replaced the "Sales reports coming soon." stub that previously occupied the
+> `sales` view. The old `docs/screens/stub-screens.md` is gone — there are no stub screens left.
+
+**Source:** [SalesPage.tsx](../../apps/web/src/pages/SalesPage.tsx), rendered from
+[App.tsx](../../apps/web/src/App.tsx) when `view === 'sales'`.
+
+## How it is reached and exited
+
+- **Reached:** sidebar → **Sales** ([AppShell.tsx](../../apps/web/src/components/AppShell.tsx)).
+- **Exited:** any other sidebar entry. There is no router, so no URL, no deep link, and no Back
+  button behaviour — see [README.md](README.md) § Navigation model.
+- The screen holds no cross-screen state; leaving and returning refetches from page 1 with
+  filters reset.
+
+## Permissions
+
+| Gate | Where | Permission |
+| --- | --- | --- |
+| Sidebar entry | `canViewSales` in [AppShell.tsx](../../apps/web/src/components/AppShell.tsx) | `sales.view` |
+| List data | `GET /v1/sales` in [sales.routes.ts](../../apps/local-server/src/routes/sales.routes.ts) | `sales.view` |
+| Print / PDF | `GET /v1/sales/:id/invoice.html`, `GET /v1/sales/:id/invoice.pdf` | `sales.view` |
+
+The nav gate and the server guard now agree. **This is a change:** the entry was previously gated
+on `reports.view`, which hid the screen from the seeded `CASHIER` role even though that role holds
+`sales.view` and the API would have served it. A cashier can now see and reprint bills.
+
+There is no separate "view other users' sales" permission — `sales.view` shows every bill in the
+shop, not only the signed-in user's. `sales.user_id` is recorded but not filtered on or displayed.
+
+## Data flow
+
+One call, refetched (debounced 250ms) whenever any filter or the page number changes:
+
+- `listSales(token, { q?, from?, to?, status?, page, pageSize: 25 })`
+  → `GET /v1/sales` ([pos-api.ts](../../apps/web/src/api/pos-api.ts)).
+
+Per-row actions reuse the endpoints the POS Checkout receipt buttons already use:
+
+- **Print** → `fetchInvoiceHtml()` → `GET /v1/sales/:id/invoice.html` (the A4 invoice, same layout
+  as the PDF), injected as `srcdoc` into
+  the hidden off-screen iframe in [print.ts](../../apps/web/src/lib/print.ts) and printed from the
+  parent. Bearer auth is why the HTML is fetched rather than pointed at with an iframe `src`.
+- **PDF** → `fetchInvoicePdfBlob()` → `GET /v1/sales/:id/invoice.pdf?download=1`, saved via
+  `downloadBlob()` as `<invoiceNumber>.pdf`.
+
+A `requestSeq` ref discards a slow in-flight response whose filters have since changed, so a
+laggy earlier query cannot overwrite a newer result (same guard as `CustomersPage`).
+
+## UI structure
+
+1. **Header** — title and one line of description. No action buttons; this screen creates nothing.
+2. **Filter panel** (`.filter-row`) — Search (invoice number or patient name), From, To, Status,
+   and a **Clear filters** button that appears only when at least one filter is set.
+3. **Bills panel** — count in the heading, then a table:
+   Invoice · Billed on · Patient · Doctor · Items · Payment · Total · Status · Actions.
+4. **Pagination** — 25 per page, Previous / Next, "Page N of M", total count.
+
+## Business rules and behaviour
+
+- **Shop scoping** — every clause of `listSales` is anchored on `shop_id = ?`
+  ([sales.repository.ts](../../apps/local-server/src/infrastructure/database/repositories/sales.repository.ts)).
+  A bill list is precisely the query that would leak another pharmacy's takings if the scope were
+  dropped.
+- **Ordering** — `created_at DESC, id DESC`; newest bill first.
+- **Search** — a `LIKE '%term%'` on `invoice_number` **or** `patient_name`. Not on doctor name,
+  not on product, not on customer (sales are not linked to customers — see below).
+- **Date range** — `from`/`to` are inclusive calendar days compared against the ISO `created_at`
+  string. `to` is padded to `T23:59:59.999Z` server-side; without that padding a bare
+  `'YYYY-MM-DD'` upper bound would exclude everything billed on that day.
+- **Status labels** — the DB stores `COMPLETED` / `CANCELLED` / `VOID`. `CANCELLED` is displayed
+  as **Returned**, because that status is set only when a return covers the whole bill
+  (`buildReturnCommit` → `isFullReturn`); nothing else cancels a sale.
+- **Item count and payment methods** are per-row subqueries (`COUNT(sale_items)` and
+  `GROUP_CONCAT(DISTINCT payments.method)`), not stored columns. A split-tender bill shows e.g.
+  `CASH, UPI` with no amounts.
+- **Money** — integer paise throughout; `formatPaise` supplies the ₹ symbol, so the cell must not
+  prefix another one.
+- **Filter changes reset to page 1** — page 4 of the old result set is rarely a page at all in the
+  new one.
+- **Only one row action runs at a time** — every Print/PDF button disables while any is in flight,
+  because both share the single print iframe and one download slot.
+
+## Edge cases
+
+- **Expired session** — `getAccessToken()` returns null: the screen renders an inline "session has
+  expired, reload and sign in again" message and makes no request. There is still no global 401
+  handling anywhere in the app (README.md § Shared session).
+- **Empty result** — distinguishes "No bills match these filters." from "No bills raised yet."
+- **Unparseable `createdAt`** — `formatBilledAt` falls back to printing the raw ISO string rather
+  than `Invalid Date`.
+- **Print/PDF failure** — the error text lands in the panel-level error line; the row stays.
+- **A `VOID` or `CANCELLED` bill still prints.** The receipt renderers do not check status, so a
+  reprinted voided bill looks identical to a live one. Flagged as a gap below.
+
+## Known gaps
+
+- **No line-item detail view.** There is no `GET /v1/sales/:id` JSON route, so the screen can list
+  and reprint a bill but cannot show what was on it without opening the PDF.
+- **No returns or void UI.** `POST /v1/sales/:id/returns` and `POST /v1/sales/:id/void` exist and
+  are unreachable from any screen — this screen is their natural home (`tasks/task-013.md`).
+- **A reprinted VOID/CANCELLED bill carries no "cancelled" marking** on the receipt or PDF.
+- **No customer column.** Sales are not linked to customers: `sales.customer_id` exists and
+  `createSaleSchema` accepts `customerId`, but `SalesService` ignores it. See
+  [customers.md](customers.md) § Known gaps.
+- **No totals row.** The screen lists bills but does not sum the filtered set; day/period takings
+  still come from `/v1/reports/*` on the Dashboard.
+- **No CSV/export.**
+- **Date filtering is a string comparison** on an ISO `created_at`, so it follows UTC, not the
+  shop's local day. For a shop billing near midnight IST the boundary day can be off by one —
+  TBD, needs confirmation against how `created_at` is written (`new Date().toISOString()`).

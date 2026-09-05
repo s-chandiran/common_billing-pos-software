@@ -1,0 +1,124 @@
+# Shop Settings
+
+Store identity, contact details and compliance numbers — the header block printed on every
+invoice — plus the shop logo and the configurable **Print Header** (extra lines, per-line
+show/hide switches, alignment and footer note) used by all three receipt renderers (A4 PDF, A4
+printable HTML, 80mm roll).
+
+**Source:** [ShopSettingsPage.tsx](../../apps/web/src/pages/ShopSettingsPage.tsx)
+
+## Entry and exit
+
+- `AppView = 'settings'`. Sidebar entry **Settings**, shown only with `settings.update`
+  ([AppShell.tsx:170](../../apps/web/src/components/AppShell.tsx:170)).
+- **Back to POS** calls `onBack`, which `App` wires to the **dashboard**, not POS
+  ([App.tsx:102](../../apps/web/src/App.tsx:102)) — the button label is wrong.
+- Saving calls `onSaved(updated.name)`, which updates `shopName` in `App` and therefore the sidebar
+  brand and the document title immediately.
+
+## Permissions
+
+| Call | Guard |
+| --- | --- |
+| `GET /v1/settings`, `GET /v1/settings/logo` | `authorize('settings.view')` ([auth.routes.ts:129](../../apps/local-server/src/routes/auth.routes.ts:129)) |
+| `PUT /v1/settings`, `POST /v1/settings/logo` | `authorize('settings.update')` ([auth.routes.ts:147](../../apps/local-server/src/routes/auth.routes.ts:147)) |
+
+The nav gate uses `settings.update`, so a `settings.view`-only role has no route to this screen.
+
+## Data flow
+
+| Action | Call |
+| --- | --- |
+| Mount | `GET /v1/settings`; then, only if `logoPath` is set, `GET /v1/settings/logo` as a blob |
+| Choose File | `POST /v1/settings/logo` (multipart, field `file`) |
+| Save Settings | `PUT /v1/settings` |
+
+The PUT sends `{ name, address, phone, gstNumber, drugLicenseNumber, invoicePrefix, receiptHeader }` —
+empty strings are normalised to `null` for the four optional fields and for every text field of
+`receiptHeader`.
+
+`receiptHeader` is the print-header configuration persisted in `shops.receipt_header_json`
+(migration `024`). The page always sends the whole object; the server merges it over the stored
+value, so a partial patch is also accepted
+([settings.service.ts](../../apps/local-server/src/application/settings.service.ts)). `GET
+/v1/settings` always returns it complete — unset or malformed JSON resolves to the defaults in
+[header-config.ts](../../apps/local-server/src/infrastructure/receipt/header-config.ts).
+
+## UI structure
+
+- Header: "Shop Settings" / "Store identity shown on every invoice" + **Back to POS**.
+- Logo row: circular preview (or the first letter of the shop name as a placeholder) and a file
+  picker accepting `image/png,image/jpeg,image/webp,image/svg+xml`.
+- **Store Identity** — Shop Name, Invoice Prefix.
+- **Contact** — Address, Phone.
+- **Compliance** — GST Number, Drug License Number.
+- **Print Header** — Document Title, Header Alignment (`Centered` / `Left (logo beside name)`),
+  Tagline, Email, Website, Footer Note; a grid of show/hide checkboxes (Logo, Address, Phone,
+  Email, Website, GST Number, Drug Licence, Patient / Bill details); and a live **Preview** card
+  that re-renders as the fields change.
+- Status/error lines and a **Save Settings** button.
+
+### Print Header fields
+
+| Field | Effect on the printed documents |
+| --- | --- |
+| `documentTitle` | Band title on both documents (`TAX INVOICE` by default). Blank prints nothing. |
+| `alignment` | `left` (default) stacks the identity block on the left, logo beside it; `center` stacks the same lines centred. On the A4 invoice the bill number/date are **not** part of this block — they lead the meta grid either way. |
+| `tagline` | One line under the shop name. |
+| `email`, `website` | Extra contact entries. On the A4 invoice they get their own line under the address; on the 80mm receipt they stay separate address lines. |
+| `footerNote` | Closing line at the bottom of both documents. Blank removes the line (and its rule on the receipt). |
+| `show*` toggles | Hide the logo, address, phone, email, website, GST, drug licence, or the patient rows of the meta block. |
+
+On the A4 invoice these render in the layout of the reference pharmacy bill: shop name, then
+`Store Address : <address> CONTACT NO:-<phone>`, then `Drug License Number : <dl>, GST : <gst>`,
+then the document title, a hairline, and the meta grid. The grid's first row is always
+`Bill No.` / `Order Date`; `showPatientBlock: false` drops the three patient rows but keeps a
+`Total Amount` row, so a bill can never print without its number, date or total. Labels follow the
+reference bill (`Patient Contact Number`, `Patient Age`, `Prescribed By`, `Order Date`).
+
+Identity values themselves (name, address, phone, GST, drug licence, logo) stay on the `shops`
+row — the header config only adds the print-only lines and the switches.
+
+## Business rules and behaviour
+
+- **The logo saves immediately on pick**, independently of the form — there is no "unsaved logo"
+  state and no way to cancel it. The rest of the form only persists on Save.
+- The preview after upload is generated from the local `File` object, not re-fetched from the
+  server, so what you see is the file you chose rather than what the server stored.
+- Object URLs are tracked in `logoObjectUrlRef` and revoked on replace and on unmount — no leak.
+- A missing logo file on disk is swallowed deliberately: the fetch's `.catch` leaves the preview
+  empty rather than showing an error
+  ([ShopSettingsPage.tsx:52](../../apps/web/src/pages/ShopSettingsPage.tsx:52)).
+- `settings.taxConfig.defaultTaxPercent`, `businessType` and `id` are returned by the API and held
+  in state but never displayed or edited.
+- All inputs disable while saving; the logo picker disables while uploading.
+- The Print Header preview is a CSS approximation of the printed layout — good enough to judge
+  alignment and which lines survive the toggles, but not a pixel copy of either renderer. It uses
+  the *current* form values (including the unsaved logo preview), so it shows what Save will
+  produce, not what is stored.
+- Header text fields are trimmed and stored as `null` when empty, which is what tells the
+  renderers to print nothing on that line — an empty `documentTitle`/`footerNote` is therefore not
+  replaced by the default.
+
+## Edge cases
+
+- **No token → the effect returns early and `loading` never clears**, so the card shows "Loading…"
+  indefinitely.
+- Changing **Invoice Prefix** affects future invoice numbering; the screen gives no warning and no
+  preview of the resulting format. Uniqueness/collision behaviour is
+  `TBD — needs confirmation`.
+- Shop Name can be saved empty, in which case the sidebar falls back to `Retail POS`
+  ([AppShell.tsx:14](../../apps/web/src/components/AppShell.tsx:14)).
+- Status and error are cleared at the start of each submit, so the two never show together.
+
+## Known gaps
+
+- No validation at all: GSTIN format, phone shape, drug licence format and invoice-prefix charset
+  are all unchecked client-side. Header email/website are likewise free text — only max lengths are
+  enforced server-side (`receiptHeaderConfigSchema` in `packages/shared-validation`).
+- The header config is presentation-only and shop-scoped; there is no per-terminal or per-document
+  override, and no way to reset it back to the shipped defaults from the UI other than retyping.
+- No file-size or dimension limit on the logo, and no way to remove a logo once set.
+- Tax configuration is not editable here despite being part of the settings payload.
+- No dirty-state tracking — navigating away silently discards unsaved edits.
+- The **Back to POS** button goes to the dashboard.

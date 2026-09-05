@@ -1,0 +1,603 @@
+import { generateEan13, generateSku } from '@retail-pos/shared-utils';
+import { isDuplicateKeyError, runInTransaction, type DbClient } from '../connection.js';
+import { recordStockMovement } from '../stock-movement.js';
+import type mysql from 'mysql2/promise';
+import type {
+  ConfirmItemInput,
+  ConfirmSummary,
+  InsertInvoiceInput,
+  InsertInvoiceItemInput,
+  ItemPatch,
+  ProductNameRow,
+  PurchaseInvoiceItemRecord,
+  PurchaseInvoiceRecord,
+  PurchaseInvoiceStatus,
+  PurchaseMatchStatus,
+  PurchaseParseStatus,
+} from '../../../application/purchases.types.js';
+
+type InvoiceRow = {
+  id: string;
+  shop_id: string;
+  bill_no: string;
+  bill_date: string;
+  supplier_name: string;
+  supplier_gst: string | null;
+  buyer_gst: string | null;
+  file_name: string;
+  file_path: string;
+  status: PurchaseInvoiceStatus;
+  total_items: number;
+  subtotal_paise: number;
+  cgst_paise: number;
+  sgst_paise: number;
+  grand_total_paise: number;
+  validation_warnings: string | null;
+  created_at: string;
+  created_by: string;
+  confirmed_at: string | null;
+  confirmed_by: string | null;
+  failed_reason: string | null;
+};
+
+type ItemRow = {
+  id: string;
+  invoice_id: string;
+  s_no: number;
+  hsn_code: string | null;
+  product_name: string;
+  batch_no: string;
+  exp_date: string;
+  mrp_paise: number;
+  sale_rate_paise: number;
+  purchase_cost_paise: number | null;
+  cost_per_base_unit_paise: number | null;
+  selling_price_paise: number | null;
+  quantity: number;
+  purchase_unit: string | null;
+  pack_size: number | null;
+  base_unit: string | null;
+  base_quantity: number | null;
+  amount_paise: number;
+  taxable_paise: number;
+  cgst_percent: number;
+  cgst_paise: number;
+  sgst_percent: number;
+  sgst_paise: number;
+  total_paise: number;
+  product_id: string | null;
+  match_status: PurchaseMatchStatus;
+  parse_status: PurchaseParseStatus;
+  // Snapshot of the linked products row (022), taken when product_id is set.
+  product_sku: string | null;
+  product_category_id: string | null;
+  product_selling_price_paise: number | null;
+  product_is_active: number | null;
+  product_is_pharmacy: number | null;
+  product_gst_rate_percent: number | null;
+  product_hsn_code: string | null;
+  product_pack_label: string | null;
+  product_catalog_name: string | null;
+  // FK ids into product_barcodes / product_qrcodes (023) — live references, not value copies.
+  barcode_id: string | null;
+  qrcode_id: string | null;
+};
+
+/**
+ * The catalog snapshot columns, defined once. `i` is purchase_invoice_items, `p` is products.
+ * Keep this list and `PRODUCT_SNAPSHOT_CLEAR` in step with migrations 022 and 023.
+ *
+ * A product may carry several barcodes/QR codes, so the code links pick the oldest
+ * deterministically — the same rule the 023 backfill uses.
+ */
+const PRODUCT_SNAPSHOT_SET = `
+  i.product_sku                 = p.sku,
+  i.product_category_id         = p.category_id,
+  i.product_selling_price_paise = p.selling_price_paise,
+  i.product_is_active           = p.is_active,
+  i.product_is_pharmacy         = p.is_pharmacy,
+  i.product_gst_rate_percent    = p.gst_rate_percent,
+  i.product_hsn_code            = p.hsn_code,
+  i.product_pack_label          = p.pack_size,
+  i.product_catalog_name        = p.name,
+  i.barcode_id                  = (
+    SELECT b.id FROM product_barcodes b
+    WHERE b.product_id = p.id ORDER BY b.created_at, b.id LIMIT 1
+  ),
+  i.qrcode_id                   = (
+    SELECT q.id FROM product_qrcodes q
+    WHERE q.product_id = p.id ORDER BY q.created_at, q.id LIMIT 1
+  )`;
+
+const PRODUCT_SNAPSHOT_CLEAR = `
+  product_sku                 = NULL,
+  product_category_id         = NULL,
+  product_selling_price_paise = NULL,
+  product_is_active           = NULL,
+  product_is_pharmacy         = NULL,
+  product_gst_rate_percent    = NULL,
+  product_hsn_code            = NULL,
+  product_pack_label          = NULL,
+  product_catalog_name        = NULL,
+  barcode_id                  = NULL,
+  qrcode_id                   = NULL`;
+
+/**
+ * Copy the catalog row onto the line item, or clear the snapshot when the item is no longer
+ * matched. Reading products inside the caller's transaction keeps the snapshot consistent
+ * with the product_id written in that same transaction. Callers must invoke this at every
+ * point purchase_invoice_items.product_id changes.
+ */
+async function applyProductSnapshot(
+  db: DbClient,
+  itemId: string,
+  productId: string | null,
+): Promise<void> {
+  if (!productId) {
+    await db.run(`UPDATE purchase_invoice_items SET ${PRODUCT_SNAPSHOT_CLEAR} WHERE id = ?`, itemId);
+    return;
+  }
+  await db.run(
+    `UPDATE purchase_invoice_items i
+     JOIN products p ON p.id = ?
+     SET ${PRODUCT_SNAPSHOT_SET}
+     WHERE i.id = ?`,
+    productId,
+    itemId,
+  );
+}
+
+export class PurchasesRepository {
+  constructor(
+    private readonly db: DbClient,
+    private readonly pool: mysql.Pool,
+  ) {}
+
+  async findBySupplierAndBill(
+    shopId: string,
+    supplierName: string,
+    billNo: string,
+  ): Promise<PurchaseInvoiceRecord | null> {
+    const row = await this.db.get<InvoiceRow>(
+      `SELECT * FROM purchase_invoices
+       WHERE shop_id = ? AND supplier_name = ? AND bill_no = ?`,
+      shopId,
+      supplierName,
+      billNo,
+    );
+    return row ? mapInvoice(row) : null;
+  }
+
+  async insertInvoice(input: InsertInvoiceInput): Promise<void> {
+    await insertInvoiceRow(this.db, input);
+  }
+
+  async insertDraft(invoice: InsertInvoiceInput, items: InsertInvoiceItemInput[]): Promise<void> {
+    await runInTransaction(this.pool, async (tx) => {
+      await insertInvoiceRow(tx, invoice);
+      await insertItemRows(tx, items);
+    });
+  }
+
+  async insertItems(items: InsertInvoiceItemInput[]): Promise<void> {
+    await insertItemRows(this.db, items);
+  }
+
+  async findInvoice(shopId: string, id: string): Promise<PurchaseInvoiceRecord | null> {
+    const row = await this.db.get<InvoiceRow>(
+      'SELECT * FROM purchase_invoices WHERE shop_id = ? AND id = ?',
+      shopId,
+      id,
+    );
+    return row ? mapInvoice(row) : null;
+  }
+
+  async listInvoices(
+    shopId: string,
+    limit: number,
+    offset: number,
+  ): Promise<{ rows: PurchaseInvoiceRecord[]; total: number }> {
+    const rows = await this.db.all<InvoiceRow>(
+      `SELECT * FROM purchase_invoices WHERE shop_id = ?
+       ORDER BY created_at DESC, id DESC
+       LIMIT ? OFFSET ?`,
+      shopId,
+      limit,
+      offset,
+    );
+    const countRow = await this.db.get<{ total: number }>(
+      'SELECT COUNT(*) AS total FROM purchase_invoices WHERE shop_id = ?',
+      shopId,
+    );
+    return { rows: rows.map(mapInvoice), total: Number(countRow?.total ?? 0) };
+  }
+
+  async listItems(invoiceId: string): Promise<PurchaseInvoiceItemRecord[]> {
+    const rows = await this.db.all<ItemRow>(
+      'SELECT * FROM purchase_invoice_items WHERE invoice_id = ? ORDER BY s_no',
+      invoiceId,
+    );
+    return rows.map(mapItem);
+  }
+
+  async listProductNames(shopId: string): Promise<ProductNameRow[]> {
+    return this.db.all<ProductNameRow>(
+      `SELECT p.id, p.name, p.sku,
+         (SELECT b.barcode FROM product_barcodes b WHERE b.product_id = p.id ORDER BY b.created_at LIMIT 1) AS barcode
+       FROM products p
+       WHERE p.shop_id = ? AND p.is_active = 1`,
+      shopId,
+    );
+  }
+
+  async updateItems(invoiceId: string, patches: ItemPatch[]): Promise<void> {
+    await runInTransaction(this.pool, async (tx) => {
+      for (const patch of patches) {
+        await tx.run(
+          `UPDATE purchase_invoice_items SET
+            product_id = ?, match_status = ?, product_name = ?, hsn_code = ?,
+            batch_no = ?, exp_date = ?, mrp_paise = ?, sale_rate_paise = ?,
+            cgst_percent = ?, sgst_percent = ?,
+            purchase_cost_paise = ?, quantity = ?, purchase_unit = ?, pack_size = ?,
+            base_unit = ?, base_quantity = ?, selling_price_paise = ?, parse_status = ?
+           WHERE id = ? AND invoice_id = ?`,
+          patch.productId,
+          patch.matchStatus,
+          patch.productName,
+          patch.hsnCode,
+          patch.batchNo,
+          patch.expDate,
+          patch.mrpPaise,
+          patch.saleRatePaise,
+          patch.cgstPercent,
+          patch.sgstPercent,
+          patch.purchaseCostPaise,
+          patch.quantity,
+          patch.purchaseUnit,
+          patch.packSize,
+          patch.baseUnit,
+          patch.baseQuantity,
+          patch.sellingPricePaise,
+          patch.parseStatus,
+          patch.id,
+          invoiceId,
+        );
+        await applyProductSnapshot(tx, patch.id, patch.productId);
+      }
+    });
+  }
+
+  async confirm(
+    shopId: string,
+    invoiceId: string,
+    userId: string,
+    confirmedAt: string,
+    items: ConfirmItemInput[],
+  ): Promise<ConfirmSummary> {
+    return runInTransaction(this.pool, async (tx) => {
+      const invoice = await tx.get<InvoiceRow>(
+        'SELECT * FROM purchase_invoices WHERE shop_id = ? AND id = ? FOR UPDATE',
+        shopId,
+        invoiceId,
+      );
+      if (!invoice) throw new Error('NOT_FOUND:invoice');
+      if (invoice.status !== 'REVIEW') throw new Error('CONFLICT:invoice is not in REVIEW');
+
+      const usedBarcodes = new Set(
+        (
+          await tx.all<{ barcode: string }>(
+            `SELECT b.barcode FROM product_barcodes b
+             JOIN products p ON p.id = b.product_id
+             WHERE p.shop_id = ?`,
+            shopId,
+          )
+        ).map((row) => row.barcode),
+      );
+      const usedSkus = new Set(
+        (
+          await tx.all<{ sku: string }>(`SELECT sku FROM products WHERE shop_id = ? AND sku IS NOT NULL`, shopId)
+        ).map((row) => row.sku),
+      );
+
+      let productsCreated = 0;
+      let batchesCreated = 0;
+      let batchesUpdated = 0;
+
+      for (const item of items) {
+        let productId = item.productId;
+        if (item.matchStatus === 'NEW') {
+          productId = crypto.randomUUID();
+          const barcode = generateEan13(usedBarcodes);
+          usedBarcodes.add(barcode);
+          const sku = generateSku(usedSkus);
+          usedSkus.add(sku);
+          const gstRate = item.cgstPercent + item.sgstPercent;
+          const packLabel = `${item.packSize} ${item.baseUnit}`;
+          await tx.run(
+            `INSERT INTO products (
+              id, shop_id, category_id, name, sku, selling_price_paise, is_active, is_pharmacy,
+              gst_rate_percent, hsn_code, pack_size, created_at, updated_at
+            ) VALUES (?, ?, NULL, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?)`,
+            productId,
+            shopId,
+            item.productName,
+            sku,
+            item.sellingPricePaise,
+            gstRate,
+            item.hsnCode,
+            packLabel,
+            confirmedAt,
+            confirmedAt,
+          );
+          await tx.run(
+            `INSERT INTO product_barcodes (id, product_id, barcode, created_at) VALUES (?, ?, ?, ?)`,
+            crypto.randomUUID(),
+            productId,
+            barcode,
+            confirmedAt,
+          );
+          await tx.run(
+            `INSERT INTO medicine_details (
+              product_id, generic_name, manufacturer, composition, prescription_required,
+              drug_schedule, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 0, 'NONE', ?, ?)`,
+            productId,
+            item.productName,
+            'Credence Pharma',
+            item.productName,
+            confirmedAt,
+            confirmedAt,
+          );
+          productsCreated += 1;
+        }
+
+        if (!productId) throw new Error('VALIDATION_ERROR:product is required');
+
+        const costPerBase = Math.round(item.purchaseCostPaise / item.packSize);
+        const mrpPerBase = Math.round(item.mrpPaise / item.packSize);
+        const baseQuantity = item.quantity * item.packSize;
+
+        const existingBatch = await tx.get<{ id: string }>(
+          `SELECT id FROM product_batches
+           WHERE shop_id = ? AND product_id = ? AND batch_number = ?`,
+          shopId,
+          productId,
+          item.batchNo,
+        );
+
+        let batchId: string;
+        if (existingBatch) {
+          batchId = existingBatch.id;
+          await tx.run(
+            `UPDATE product_batches
+             SET purchase_price_paise = ?, selling_price_paise = ?, mrp_paise = ?, updated_at = ?
+             WHERE id = ?`,
+            costPerBase,
+            item.sellingPricePaise,
+            mrpPerBase,
+            confirmedAt,
+            batchId,
+          );
+          batchesUpdated += 1;
+        } else {
+          batchId = crypto.randomUUID();
+          await tx.run(
+            `INSERT INTO product_batches (
+              id, shop_id, product_id, batch_number, expiry_date,
+              purchase_price_paise, selling_price_paise, mrp_paise, quantity, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+            batchId,
+            shopId,
+            productId,
+            item.batchNo,
+            item.expDate,
+            costPerBase,
+            item.sellingPricePaise,
+            mrpPerBase,
+            confirmedAt,
+            confirmedAt,
+          );
+          batchesCreated += 1;
+        }
+
+        await recordStockMovement(tx, {
+          movementId: crypto.randomUUID(),
+          shopId,
+          productId,
+          batchId,
+          movementType: 'PURCHASE',
+          quantityChange: baseQuantity,
+          referenceType: 'PURCHASE_INVOICE',
+          referenceId: invoiceId,
+          createdBy: userId,
+          createdAt: confirmedAt,
+        });
+
+        await tx.run(
+          `UPDATE purchase_invoice_items
+           SET product_id = ?, cost_per_base_unit_paise = ?, base_quantity = ?,
+               selling_price_paise = ?, purchase_cost_paise = ?
+           WHERE id = ?`,
+          productId,
+          costPerBase,
+          baseQuantity,
+          item.sellingPricePaise,
+          item.purchaseCostPaise,
+          item.id,
+        );
+
+        // Runs after the product exists: for matchStatus 'NEW' it was inserted moments ago
+        // in this same transaction.
+        await applyProductSnapshot(tx, item.id, productId);
+      }
+
+      const locked = await tx.run(
+        `UPDATE purchase_invoices
+         SET status = 'CONFIRMED', confirmed_at = ?, confirmed_by = ?
+         WHERE id = ? AND shop_id = ? AND status = 'REVIEW'`,
+        confirmedAt,
+        userId,
+        invoiceId,
+        shopId,
+      );
+      if (locked.changes !== 1) {
+        throw new Error('CONFLICT:invoice is not in REVIEW');
+      }
+
+      return { productsCreated, batchesCreated, batchesUpdated };
+    });
+  }
+}
+
+async function insertInvoiceRow(db: DbClient, input: InsertInvoiceInput): Promise<void> {
+  try {
+    await db.run(
+      `INSERT INTO purchase_invoices (
+        id, shop_id, bill_no, bill_date, supplier_name, supplier_gst, buyer_gst,
+        file_name, file_path, status, total_items, subtotal_paise, cgst_paise, sgst_paise,
+        grand_total_paise, validation_warnings, created_at, created_by, failed_reason
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      input.id,
+      input.shopId,
+      input.billNo,
+      input.billDate,
+      input.supplierName,
+      input.supplierGst || null,
+      input.buyerGst || null,
+      input.fileName,
+      input.filePath,
+      input.status,
+      input.totalItems,
+      input.subtotalPaise,
+      input.cgstPaise,
+      input.sgstPaise,
+      input.grandTotalPaise,
+      input.validationWarnings.length > 0 ? JSON.stringify(input.validationWarnings) : null,
+      input.createdAt,
+      input.createdBy,
+      input.failedReason ?? null,
+    );
+  } catch (err: unknown) {
+    if (isDuplicateKeyError(err)) {
+      throw new Error('CONFLICT:duplicate invoice');
+    }
+    throw err;
+  }
+}
+
+async function insertItemRows(db: DbClient, items: InsertInvoiceItemInput[]): Promise<void> {
+  for (const item of items) {
+    await db.run(
+      `INSERT INTO purchase_invoice_items (
+        id, invoice_id, s_no, hsn_code, product_name, batch_no, exp_date,
+        mrp_paise, sale_rate_paise, purchase_cost_paise, quantity,
+        amount_paise, taxable_paise, cgst_percent, cgst_paise, sgst_percent, sgst_paise,
+        total_paise, product_id, match_status, parse_status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      item.id,
+      item.invoiceId,
+      item.sNo,
+      item.hsnCode || null,
+      item.productName,
+      item.batchNo,
+      item.expDate,
+      item.mrpPaise,
+      item.saleRatePaise,
+      item.purchaseCostPaise,
+      item.quantity,
+      item.amountPaise,
+      item.taxablePaise,
+      item.cgstPercent,
+      item.cgstPaise,
+      item.sgstPercent,
+      item.sgstPaise,
+      item.totalPaise,
+      item.productId,
+      item.matchStatus,
+      item.parseStatus,
+    );
+    await applyProductSnapshot(db, item.id, item.productId);
+  }
+}
+
+function mapInvoice(row: InvoiceRow): PurchaseInvoiceRecord {
+  let validationWarnings: string[] = [];
+  if (row.validation_warnings) {
+    try {
+      const parsed: unknown = JSON.parse(row.validation_warnings);
+      if (Array.isArray(parsed)) validationWarnings = parsed.map((value) => String(value));
+    } catch {
+      validationWarnings = [row.validation_warnings];
+    }
+  }
+
+  return {
+    id: row.id,
+    shopId: row.shop_id,
+    billNo: row.bill_no,
+    billDate: row.bill_date,
+    supplierName: row.supplier_name,
+    supplierGst: row.supplier_gst,
+    buyerGst: row.buyer_gst,
+    fileName: row.file_name,
+    filePath: row.file_path,
+    status: row.status,
+    totalItems: row.total_items,
+    subtotalPaise: Number(row.subtotal_paise),
+    cgstPaise: Number(row.cgst_paise),
+    sgstPaise: Number(row.sgst_paise),
+    grandTotalPaise: Number(row.grand_total_paise),
+    validationWarnings,
+    createdAt: row.created_at,
+    createdBy: row.created_by,
+    confirmedAt: row.confirmed_at,
+    confirmedBy: row.confirmed_by,
+    failedReason: row.failed_reason,
+  };
+}
+
+function mapItem(row: ItemRow): PurchaseInvoiceItemRecord {
+  return {
+    id: row.id,
+    invoiceId: row.invoice_id,
+    sNo: row.s_no,
+    hsnCode: row.hsn_code,
+    productName: row.product_name,
+    batchNo: row.batch_no,
+    expDate: row.exp_date,
+    mrpPaise: Number(row.mrp_paise),
+    saleRatePaise: Number(row.sale_rate_paise),
+    purchaseCostPaise: row.purchase_cost_paise == null ? null : Number(row.purchase_cost_paise),
+    costPerBaseUnitPaise:
+      row.cost_per_base_unit_paise == null ? null : Number(row.cost_per_base_unit_paise),
+    sellingPricePaise: row.selling_price_paise == null ? null : Number(row.selling_price_paise),
+    quantity: row.quantity,
+    purchaseUnit: row.purchase_unit,
+    packSize: row.pack_size,
+    baseUnit: row.base_unit,
+    baseQuantity: row.base_quantity,
+    amountPaise: Number(row.amount_paise),
+    taxablePaise: Number(row.taxable_paise),
+    cgstPercent: Number(row.cgst_percent),
+    cgstPaise: Number(row.cgst_paise),
+    sgstPercent: Number(row.sgst_percent),
+    sgstPaise: Number(row.sgst_paise),
+    totalPaise: Number(row.total_paise),
+    productId: row.product_id,
+    matchStatus: row.match_status,
+    parseStatus: row.parse_status,
+    productSku: row.product_sku,
+    productCategoryId: row.product_category_id,
+    productSellingPricePaise:
+      row.product_selling_price_paise == null ? null : Number(row.product_selling_price_paise),
+    productIsActive: row.product_is_active == null ? null : row.product_is_active === 1,
+    productIsPharmacy: row.product_is_pharmacy == null ? null : row.product_is_pharmacy === 1,
+    productGstRatePercent:
+      row.product_gst_rate_percent == null ? null : Number(row.product_gst_rate_percent),
+    productHsnCode: row.product_hsn_code,
+    productPackLabel: row.product_pack_label,
+    productCatalogName: row.product_catalog_name,
+    barcodeId: row.barcode_id,
+    qrcodeId: row.qrcode_id,
+  };
+}

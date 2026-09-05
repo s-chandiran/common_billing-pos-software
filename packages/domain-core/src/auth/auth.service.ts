@@ -1,0 +1,234 @@
+import { randomBytes } from 'node:crypto';
+import { DomainError } from '../errors/domain-error.js';
+import { evaluateLicense } from '../licensing/license-policy.js';
+import type {
+  AccessTokenPayload,
+  AuthUser,
+  LoginResult,
+  RefreshResult,
+  SessionRepository,
+  TenantRecord,
+  TenantRepository,
+  TerminalRecord,
+  TerminalRepository,
+  TokenSigner,
+  UserRepository,
+} from './auth.types.js';
+
+const REFRESH_TOKEN_BYTES = 32;
+const REFRESH_TOKEN_TTL_DAYS = 7;
+const ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
+
+export interface AuthServiceDeps {
+  userRepo: UserRepository;
+  sessionRepo: SessionRepository;
+  tenantRepo: TenantRepository;
+  terminalRepo: TerminalRepository;
+  tokenSigner: TokenSigner;
+  hashRefreshToken: (token: string) => string;
+  now?: () => Date;
+  generateId?: () => string;
+  generateRefreshToken?: () => string;
+}
+
+export class AuthService {
+  private readonly now: () => Date;
+  private readonly generateId: () => string;
+  private readonly generateRefreshToken: () => string;
+
+  constructor(private readonly deps: AuthServiceDeps) {
+    this.now = deps.now ?? (() => new Date());
+    this.generateId = deps.generateId ?? (() => crypto.randomUUID());
+    this.generateRefreshToken =
+      deps.generateRefreshToken ?? (() => randomBytes(REFRESH_TOKEN_BYTES).toString('hex'));
+  }
+
+  async login(input: {
+    tenantCode: string;
+    username: string;
+    password: string;
+    verifyPassword: (password: string, hash: string) => Promise<boolean>;
+  }): Promise<LoginResult> {
+    const tenant = await this.resolveActiveTenant(input.tenantCode);
+
+    const user = await this.deps.userRepo.findByUsernameInTenant(tenant.id, input.username);
+    if (!user || !user.isActive) {
+      throw new DomainError('UNAUTHORIZED', 'Invalid pharmacy code, username, or password');
+    }
+
+    const passwordHash = await this.deps.userRepo.getPasswordHash(user.id);
+    if (!passwordHash) {
+      throw new DomainError('UNAUTHORIZED', 'Invalid pharmacy code, username, or password');
+    }
+
+    const valid = await input.verifyPassword(input.password, passwordHash);
+    if (!valid) {
+      throw new DomainError('UNAUTHORIZED', 'Invalid pharmacy code, username, or password');
+    }
+
+    // Terminal identity is derived from the user's own shop. Taking it from
+    // the caller (or a shared constant) stamps every tenant's sales with the
+    // one terminal that constant happens to name.
+    const terminal = await this.deps.terminalRepo.findDefaultTerminalForShop(user.shopId);
+
+    return this.createSessionForUser(user, tenant, terminal);
+  }
+
+  async refresh(refreshToken: string): Promise<RefreshResult> {
+    const tokenHash = this.deps.hashRefreshToken(refreshToken);
+    const session = await this.deps.sessionRepo.findByTokenHash(tokenHash);
+
+    if (!session || session.revokedAt) {
+      throw new DomainError('UNAUTHORIZED', 'Invalid or expired refresh token');
+    }
+
+    const now = this.now();
+    if (new Date(session.expiresAt) <= now) {
+      throw new DomainError('UNAUTHORIZED', 'Invalid or expired refresh token');
+    }
+
+    const user = await this.deps.userRepo.findById(session.userId);
+    if (!user || !user.isActive) {
+      throw new DomainError('UNAUTHORIZED', 'Invalid or expired refresh token');
+    }
+
+    // Re-run tenant/license checks against *current* DB state, not just the
+    // session — a license revoked mid-session must block the next refresh,
+    // not wait for the still-valid access token to expire on its own.
+    await this.resolveActiveTenant(user.tenantId, { byId: true });
+
+    await this.deps.sessionRepo.touch(session.id, now.toISOString());
+
+    const accessToken = this.deps.tokenSigner.signAccessToken({
+      sub: user.id,
+      tenantId: user.tenantId,
+      shopId: user.shopId,
+      roleId: user.roleId,
+      roleName: user.roleName,
+      permissions: user.permissions,
+      sessionId: session.id,
+      terminalId: session.terminalId,
+    });
+
+    return { accessToken, expiresInSeconds: ACCESS_TOKEN_TTL_SECONDS };
+  }
+
+  async logout(refreshToken: string): Promise<void> {
+    const tokenHash = this.deps.hashRefreshToken(refreshToken);
+    const session = await this.deps.sessionRepo.findByTokenHash(tokenHash);
+    if (!session || session.revokedAt) return;
+
+    await this.deps.sessionRepo.revoke(session.id, this.now().toISOString());
+  }
+
+  /** Resolves a tenant (by code at login, or by id on refresh) and enforces
+   *  is_active + license state. SYSTEM tenants skip license checks entirely
+   *  so a customer's expired/revoked license can never lock the vendor out
+   *  of the admin portal that would renew it. */
+  private async resolveActiveTenant(
+    identifier: string,
+    opts: { byId: boolean } = { byId: false },
+  ): Promise<TenantRecord & { licenseWarning?: { daysRemaining: number; message: string } }> {
+    const tenant = opts.byId
+      ? await this.deps.tenantRepo.resolveTenantById(identifier)
+      : await this.deps.tenantRepo.resolveTenantByCode(identifier);
+
+    if (!tenant) {
+      throw new DomainError('UNAUTHORIZED', 'Invalid pharmacy code, username, or password');
+    }
+    if (!tenant.isActive) {
+      throw new DomainError('TENANT_DISABLED', 'This pharmacy account has been disabled. Contact support.');
+    }
+    if (tenant.isSystemTenant) {
+      return tenant;
+    }
+
+    const license = await this.deps.tenantRepo.getCurrentLicense(tenant.id);
+    const state = evaluateLicense(license, this.now());
+
+    if (state.status === 'BLOCKED') {
+      const messages: Record<typeof state.reason, string> = {
+        NO_LICENSE: 'No license has been issued for this pharmacy. Contact support.',
+        LICENSE_REVOKED: 'This pharmacy\'s license has been revoked. Contact support.',
+        LICENSE_EXPIRED: 'This pharmacy\'s license has expired. Contact support to renew.',
+        LICENSE_INVALID: 'This pharmacy\'s license record is invalid. Contact support.',
+      };
+      throw new DomainError(state.reason, messages[state.reason]);
+    }
+
+    if (state.status === 'GRACE') {
+      return {
+        ...tenant,
+        licenseWarning: {
+          daysRemaining: state.daysRemaining,
+          message: `Your license has expired. Renew within ${state.daysRemaining} day(s) to avoid service interruption.`,
+        },
+      };
+    }
+
+    return tenant;
+  }
+
+  private async createSessionForUser(
+    user: AuthUser,
+    tenant: TenantRecord & { licenseWarning?: { daysRemaining: number; message: string } },
+    terminal: TerminalRecord | null,
+  ): Promise<LoginResult> {
+    const now = this.now();
+    const refreshToken = this.generateRefreshToken();
+    const sessionId = this.generateId();
+    const expiresAt = new Date(now.getTime() + REFRESH_TOKEN_TTL_DAYS * 24 * 60 * 60 * 1000);
+
+    await this.deps.sessionRepo.create({
+      id: sessionId,
+      userId: user.id,
+      terminalId: terminal?.id ?? null,
+      tokenHash: this.deps.hashRefreshToken(refreshToken),
+      expiresAt: expiresAt.toISOString(),
+      createdAt: now.toISOString(),
+    });
+
+    const accessToken = this.deps.tokenSigner.signAccessToken({
+      sub: user.id,
+      tenantId: user.tenantId,
+      shopId: user.shopId,
+      roleId: user.roleId,
+      roleName: user.roleName,
+      permissions: user.permissions,
+      sessionId,
+      terminalId: terminal?.id ?? null,
+    });
+
+    return {
+      accessToken,
+      refreshToken,
+      expiresInSeconds: ACCESS_TOKEN_TTL_SECONDS,
+      user: {
+        id: user.id,
+        username: user.username,
+        displayName: user.displayName,
+        roleName: user.roleName,
+        permissions: user.permissions,
+      },
+      tenant: {
+        id: tenant.id,
+        code: tenant.tenantCode,
+        displayName: tenant.displayName,
+      },
+      shop: {
+        id: user.shopId,
+      },
+      terminal,
+      ...(tenant.licenseWarning ? { licenseWarning: tenant.licenseWarning } : {}),
+    };
+  }
+}
+
+export function hasPermission(permissions: string[], required: string): boolean {
+  return permissions.includes('*') || permissions.includes(required);
+}
+
+/** Normalizes a vendor-issued pharmacy code to a stable lookup key. */
+export function normalizeTenantCode(tenantCode: string): string {
+  return tenantCode.trim().toUpperCase();
+}

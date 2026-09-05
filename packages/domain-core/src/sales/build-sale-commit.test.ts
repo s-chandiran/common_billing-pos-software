@@ -1,0 +1,168 @@
+import { describe, expect, it } from 'vitest';
+import { buildSaleCommit } from './build-sale-commit.js';
+import type { CreateSaleRequest, FefoBatch, SaleBuildContext } from './sales.types.js';
+
+const allocateFefo = (batches: FefoBatch[], requestedQty: number, today: string) => {
+  const available = batches
+    .filter((b) => b.quantity > 0 && b.expiryDate >= today)
+    .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate));
+
+  const allocations = [];
+  let remaining = requestedQty;
+  for (const batch of available) {
+    if (remaining <= 0) break;
+    const take = Math.min(batch.quantity, remaining);
+    allocations.push({ batchId: batch.id, quantity: take, expiryDate: batch.expiryDate });
+    remaining -= take;
+  }
+  return remaining > 0 ? [] : allocations;
+};
+
+function baseContext(overrides: Partial<SaleBuildContext> = {}): SaleBuildContext {
+  return {
+    today: '2026-08-30',
+    invoicePrefix: 'INV',
+    products: new Map([
+      [
+        'p1',
+        {
+          id: 'p1',
+          name: 'Retail Item',
+          sellingPricePaise: 1000,
+          isPharmacy: false,
+          isActive: true,
+          gstRatePercent: 0,
+          hsnCode: null,
+          packSize: null,
+        },
+      ],
+    ]),
+    batchesByProduct: new Map(),
+    balances: new Map([['p1', 10]]),
+    ...overrides,
+  };
+}
+
+function baseRequest(overrides: Partial<CreateSaleRequest> = {}): CreateSaleRequest {
+  return {
+    shopId: 'default',
+    terminalId: 'counter-1',
+    clientTransactionId: '11111111-1111-1111-1111-111111111111',
+    requestHash: 'hash',
+    createdBy: 'user-1',
+    items: [{ productId: 'p1', quantity: 2 }],
+    payments: [{ method: 'CASH', amountPaise: 2000 }],
+    ...overrides,
+  };
+}
+
+describe('buildSaleCommit', () => {
+  it('builds retail sale with exact payment', () => {
+    const commit = buildSaleCommit(
+      baseRequest(),
+      baseContext(),
+      allocateFefo,
+      { saleId: 's1', createdAt: '2026-08-30T10:00:00.000Z', nextItemId: () => 'i1' },
+    );
+
+    expect(commit.totalPaise).toBe(2000);
+    expect(commit.taxPaise).toBe(0);
+    expect(commit.discountPaise).toBe(0);
+    expect(commit.mrpTotalPaise).toBe(2000);
+    expect(commit.items).toHaveLength(1);
+    expect(commit.items[0]?.cgstPaise).toBe(0);
+    expect(commit.items[0]?.sgstPaise).toBe(0);
+    expect(commit.movements[0]?.quantityChange).toBe(-2);
+  });
+
+  it('rejects payment mismatch', () => {
+    expect(() =>
+      buildSaleCommit(
+        baseRequest({ payments: [{ method: 'CASH', amountPaise: 1999 }] }),
+        baseContext(),
+        allocateFefo,
+        { saleId: 's1', createdAt: '2026-08-30T10:00:00.000Z', nextItemId: () => 'i1' },
+      ),
+    ).toThrow('Payment total');
+  });
+
+  it('allocates pharmacy lines via FEFO', () => {
+    const context = baseContext({
+      products: new Map([
+        [
+          'ph1',
+          {
+            id: 'ph1',
+            name: 'Med',
+            sellingPricePaise: 500,
+            isPharmacy: true,
+            isActive: true,
+            gstRatePercent: 12,
+            hsnCode: '300490',
+            packSize: '10x10',
+          },
+        ],
+      ]),
+      batchesByProduct: new Map([
+        [
+          'ph1',
+          [
+            {
+              id: 'b1',
+              productId: 'ph1',
+              batchNumber: 'A',
+              expiryDate: '2027-01-01',
+              quantity: 2,
+              sellingPricePaise: 500,
+              mrpPaise: 600,
+            },
+            {
+              id: 'b2',
+              productId: 'ph1',
+              batchNumber: 'B',
+              expiryDate: '2027-06-01',
+              quantity: 5,
+              sellingPricePaise: 500,
+              mrpPaise: 600,
+            },
+          ],
+        ],
+      ]),
+    });
+
+    const commit = buildSaleCommit(
+      baseRequest({
+        items: [{ productId: 'ph1', quantity: 3 }],
+        payments: [{ method: 'UPI', amountPaise: 1500 }],
+      }),
+      context,
+      allocateFefo,
+      {
+        saleId: 's1',
+        createdAt: '2026-08-30T10:00:00.000Z',
+        nextItemId: (() => {
+          let n = 0;
+          return () => `i${++n}`;
+        })(),
+      },
+    );
+
+    expect(commit.items).toHaveLength(2);
+    expect(commit.items[0]?.batchId).toBe('b1');
+    expect(commit.items[0]?.batchNumber).toBe('A');
+    expect(commit.items[0]?.hsnCode).toBe('300490');
+    expect(commit.items[0]?.packSize).toBe('10x10');
+    expect(commit.items[0]?.mrpPaise).toBe(1200);
+    expect(commit.items[1]?.batchId).toBe('b2');
+    expect(commit.items[1]?.batchNumber).toBe('B');
+
+    for (const item of commit.items) {
+      expect(item.cgstRatePercent).toBe(6);
+      expect(item.sgstRatePercent).toBe(6);
+      expect(
+        Math.round(item.lineTotalPaise / 1.12) + item.cgstPaise + item.sgstPaise === item.lineTotalPaise,
+      ).toBe(true);
+    }
+    expect(commit.mrpTotalPaise).toBe(1800);
+  });
+});

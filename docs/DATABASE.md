@@ -1,0 +1,750 @@
+# Database
+
+**Version:** 1.0 · **Status:** Locked contract for MVP, with tracked deltas against the as-built schema
+**Database:** SQLite 3 · **ORM:** Drizzle ORM (schema definitions/types) + `node:sqlite` runtime (raw SQL via `DatabaseSync`)
+**Mode:** Standalone Windows, offline-first · **Future modes:** LAN, cloud sync
+**Database file (production):** `C:\ProgramData\RetailPOS\database\pos.db`
+
+> **Note on source reconciliation:** the original docs set had two overlapping "02" files (`02_DATABASE_FOUNDATION.md`, the locked schema contract, and `02_DOMAIN_AND_DATABASE.md`, an as-built summary). This document merges both: the **Contract** sections define the target schema/rules; the **As-Built Status** sections record what is actually implemented, verified against migration files `001`–`012` in `apps/local-server/src/infrastructure/database/migrations/`.
+
+## 1. Purpose
+
+The database supports: generic retail/POS billing, pharmacy-specific functionality, offline-first operation, ACID sales transactions, inventory movement auditing, FEFO batch allocation, idempotent sales, multi-terminal readiness, and future LAN/cloud-sync deployment. Database design must not be coupled to Electron.
+
+## 2. Core principles (non-negotiable)
+
+1. **SQLite is the Phase 1 database** — standalone, offline-first, single-machine, low-concurrency, Windows-only. Future PostgreSQL/MySQL support must not require rewriting business services.
+2. **Business logic does not live in SQL.** SQL layer: persistence, constraints, indexes, transactions, foreign keys. Business services: tax, discounts, FEFO, expiry validation, permission decisions, invoice generation, idempotency decisions.
+3. **Money uses integer paise.** Never `REAL`/`FLOAT`/`DOUBLE`/`DECIMAL` for money. `₹125.50 → 12550`.
+4. **Inventory is movement-led.** `stock_movements` is the authoritative history; `inventory_balances` is a projection for fast reads. Never modify inventory directly without recording a movement.
+5. **Completed sales are immutable.** No `PUT`/`DELETE` on completed sales. Corrections happen through future modules (`SALE_RETURN`, `VOID`, `ADJUSTMENT`, `REFUND`) that create new records/movements.
+6. **Foreign keys are always enabled.** Every connection executes `PRAGMA foreign_keys = ON;`.
+7. **WAL mode is mandatory.** `PRAGMA journal_mode = WAL;`.
+8. **Transactions are mandatory for inventory writes.** Sales specifically use `BEGIN IMMEDIATE` to acquire the write lock before business-critical reads.
+
+### Database is the final authority
+
+Application validation (React → Zod → Fastify → service) is useful, but **database constraints are the final safety boundary**. Every critical invariant must be protected at the lowest practical layer: `NOT NULL`, `UNIQUE`, `FOREIGN KEY`, `CHECK`, `PRIMARY KEY` at the DB layer; FEFO, expiry, permission, tax, discount, sale state, payment matching, idempotency behavior at the service layer.
+
+### Connection configuration (every connection)
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+PRAGMA synchronous = NORMAL;   -- FULL may be used where stronger durability is required
+```
+
+Applied in `apps/local-server/src/infrastructure/database/connection.ts`.
+
+## 3. Database location
+
+Never store the production database inside the Electron installation directory, `Program Files`, or the project directory.
+
+```
+C:\ProgramData\RetailPOS\
+├── database\pos.db
+├── backups\
+├── logs\
+├── exports\
+└── uploads\
+```
+
+## 4. Database ownership
+
+The local-server application owns all database access. Only path: `React → Electron → Fastify → Domain Services → Repositories → SQLite`. React and Electron must never open a SQLite connection or run business SQL directly.
+
+## 5. Entity relationship overview (as-built)
+
+```
+shops ──┬── terminals
+        ├── users ── sessions
+        ├── roles ── role_permissions ── permissions
+        ├── categories ── products ──┬── product_barcodes
+        │                            ├── medicine_details
+        │                            └── product_batches
+        ├── purchase_invoices ── purchase_invoice_items
+        ├── inventory_balances (per product, per shop)
+        ├── stock_movements (immutable ledger)
+        ├── sales ──┬── sale_items
+        │           └── payments
+        ├── customers
+        ├── audit_logs (table exists, no writers)
+        ├── invoice_sequences
+        ├── idempotency_records
+        └── backups (metadata)
+```
+
+## 6. Schema — Tenancy
+
+### `shops`
+
+```sql
+CREATE TABLE shops (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    business_type TEXT NOT NULL DEFAULT 'PHARMACY',
+    tax_config_json TEXT NOT NULL DEFAULT '{}',
+    invoice_prefix TEXT NOT NULL DEFAULT 'INV',
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    -- added by 012_gst_invoice_fields.sql:
+    gst_number TEXT,
+    drug_license_number TEXT,
+    address TEXT,
+    phone TEXT,
+    -- added by 017_shop_logo.sql:
+    logo_path TEXT,
+    -- added by 024_shop_receipt_header.sql:
+    receipt_header_json TEXT NULL
+);
+```
+
+`receipt_header_json` is the per-shop **print header configuration** (extra header lines,
+per-line show/hide switches, alignment, document title, footer note) read by both receipt
+renderers. It is presentation-only: nothing queries or joins on it, which is why it is one JSON
+document rather than a column per field. `NULL`, or JSON that fails to parse, falls back to the
+defaults in `infrastructure/receipt/header-config.ts` — no backfill was needed, and a corrupt
+value can never make a bill unprintable. The identity values it decorates (`name`, `address`,
+`phone`, `gst_number`, `drug_license_number`, `logo_path`) stay as their own columns.
+
+`business_type` examples: `PHARMACY`, `RETAIL`, `GROCERY`, `FASHION`, `ELECTRONICS`. Business-specific behavior must not be hardcoded into the database layer.
+
+### `terminals`
+
+```sql
+CREATE TABLE terminals (
+    id TEXT PRIMARY KEY,
+    shop_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (shop_id) REFERENCES shops(id) ON DELETE RESTRICT
+);
+```
+
+Phase 1 seed: shop `default`, terminal `counter-1`.
+
+## 7. Schema — Auth
+
+### `users`
+
+```sql
+CREATE TABLE users (
+    id TEXT PRIMARY KEY,
+    shop_id TEXT NOT NULL,
+    username TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(shop_id, username),
+    FOREIGN KEY (shop_id) REFERENCES shops(id) ON DELETE RESTRICT
+);
+```
+
+Passwords are Argon2 hashes only — never plaintext.
+
+### `roles`, `permissions`, `role_permissions`
+
+```sql
+CREATE TABLE roles (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, description TEXT, created_at TEXT NOT NULL);
+CREATE TABLE permissions (id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, description TEXT, created_at TEXT NOT NULL);
+CREATE TABLE role_permissions (
+    role_id TEXT NOT NULL, permission_id TEXT NOT NULL,
+    PRIMARY KEY(role_id, permission_id),
+    FOREIGN KEY(role_id) REFERENCES roles(id) ON DELETE RESTRICT,
+    FOREIGN KEY(permission_id) REFERENCES permissions(id) ON DELETE RESTRICT
+);
+```
+
+Seeded roles (as-built, `seed.ts`): `SUPER_ADMIN` (`*` → all permissions), `CASHIER` (`sales.create`, `sales.view`, `customers.create`, `customers.view`), `INVENTORY_MANAGER` (`products.create/update/view`, `inventory.adjust/view`, `purchases.create`).
+
+Seeded permission codes: `sales.create`, `sales.view`, `customers.create`, `customers.view`, `products.create`, `products.update`, `products.view`, `inventory.adjust`, `inventory.view`, `purchases.create`, `reports.view`, `settings.view`, `settings.update`, `backups.create`, `backups.restore`.
+
+### `sessions`
+
+```sql
+CREATE TABLE sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    terminal_id TEXT,
+    token_hash TEXT NOT NULL UNIQUE,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT,
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE RESTRICT,
+    FOREIGN KEY(terminal_id) REFERENCES terminals(id) ON DELETE RESTRICT
+);
+```
+
+JWT access tokens are not persisted; refresh tokens are stored only as their SHA-256 hash (`token_hash`).
+
+## 8. Schema — Catalog & Pharmacy
+
+### `categories`
+
+```sql
+CREATE TABLE categories (
+    id TEXT PRIMARY KEY, shop_id TEXT NOT NULL, name TEXT NOT NULL,
+    description TEXT, is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    UNIQUE(shop_id, name),
+    FOREIGN KEY(shop_id) REFERENCES shops(id) ON DELETE RESTRICT
+);
+```
+
+### `products`
+
+```sql
+CREATE TABLE products (
+    id TEXT PRIMARY KEY, shop_id TEXT NOT NULL, category_id TEXT,
+    sku TEXT NOT NULL, name TEXT NOT NULL, description TEXT,
+    selling_price_paise INTEGER NOT NULL,
+    tax_rate_basis_points INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    -- added by 012_gst_invoice_fields.sql:
+    gst_rate_percent REAL NOT NULL DEFAULT 5 CHECK (gst_rate_percent >= 0),
+    CHECK(selling_price_paise >= 0), CHECK(tax_rate_basis_points >= 0),
+    UNIQUE(shop_id, sku),
+    FOREIGN KEY(shop_id) REFERENCES shops(id) ON DELETE RESTRICT,
+    FOREIGN KEY(category_id) REFERENCES categories(id) ON DELETE RESTRICT
+);
+```
+
+Tax rate as basis points (`18% = 1800`) avoids floating-point tax rates in the locked contract; the as-built GST implementation additionally uses `gst_rate_percent REAL` on `products` for the pharmacy GST slab (5/12/18%) — see §12. Reconciling `tax_rate_basis_points` (contract) vs `gst_rate_percent` (as-built) is **TBD — needs confirmation** on which is authoritative going forward.
+
+### `product_barcodes`
+
+```sql
+CREATE TABLE product_barcodes (
+    id TEXT PRIMARY KEY, product_id TEXT NOT NULL,
+    barcode TEXT NOT NULL UNIQUE, is_primary INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE RESTRICT
+);
+CREATE INDEX idx_product_barcodes_barcode ON product_barcodes(barcode);
+```
+
+Barcode is globally unique for Phase 1. Barcode input must be normalized (trim, validate allowed characters) identically for create/update/search/scan/import.
+
+### `medicine_details`
+
+```sql
+CREATE TABLE medicine_details (
+    product_id TEXT PRIMARY KEY,
+    generic_name TEXT, manufacturer TEXT, composition TEXT,
+    prescription_required INTEGER NOT NULL DEFAULT 0,
+    -- added by 011_pharmacy_mrp_schedule.sql:
+    drug_schedule TEXT NOT NULL DEFAULT 'NONE' CHECK (drug_schedule IN ('NONE', 'H', 'H1', 'X')),
+    FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE RESTRICT
+);
+```
+
+A product without `medicine_details` remains a normal retail product. `prescription_required` is stored but **not enforced** in the MVP billing flow — future work: block sale or require pharmacist override.
+
+### `product_batches`
+
+```sql
+CREATE TABLE product_batches (
+    id TEXT PRIMARY KEY, shop_id TEXT NOT NULL, product_id TEXT NOT NULL,
+    batch_number TEXT NOT NULL, expiry_date TEXT NOT NULL,
+    purchase_price_paise INTEGER NOT NULL, selling_price_paise INTEGER NOT NULL,
+    quantity INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    -- added by 011_pharmacy_mrp_schedule.sql:
+    mrp_paise INTEGER NOT NULL DEFAULT 0 CHECK (mrp_paise >= 0),
+    CHECK(purchase_price_paise >= 0), CHECK(selling_price_paise >= 0), CHECK(quantity >= 0),
+    UNIQUE(shop_id, product_id, batch_number),
+    FOREIGN KEY(shop_id) REFERENCES shops(id) ON DELETE RESTRICT,
+    FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE RESTRICT
+);
+CREATE INDEX idx_product_batches_product_expiry ON product_batches(shop_id, product_id, expiry_date);
+```
+
+Zod validation (`createBatchSchema`) enforces `sellingPricePaise <= mrpPaise`.
+
+## 9. Schema — Inventory
+
+### `inventory_balances` (projection)
+
+```sql
+CREATE TABLE inventory_balances (
+    shop_id TEXT NOT NULL, product_id TEXT NOT NULL,
+    quantity INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+    PRIMARY KEY(shop_id, product_id),
+    CHECK(quantity >= 0),
+    FOREIGN KEY(shop_id) REFERENCES shops(id) ON DELETE RESTRICT,
+    FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE RESTRICT
+);
+```
+
+Not the historical ledger — `stock_movements` is.
+
+### `stock_movements` (immutable ledger)
+
+```sql
+CREATE TABLE stock_movements (
+    id TEXT PRIMARY KEY, shop_id TEXT NOT NULL, product_id TEXT NOT NULL, batch_id TEXT,
+    movement_type TEXT NOT NULL,
+    quantity_before INTEGER NOT NULL, quantity_change INTEGER NOT NULL, quantity_after INTEGER NOT NULL,
+    reference_type TEXT, reference_id TEXT, user_id TEXT,
+    created_at TEXT NOT NULL,
+    CHECK(quantity_before >= 0), CHECK(quantity_after >= 0),
+    FOREIGN KEY(shop_id) REFERENCES shops(id) ON DELETE RESTRICT,
+    FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE RESTRICT,
+    FOREIGN KEY(batch_id) REFERENCES product_batches(id) ON DELETE RESTRICT,
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE RESTRICT
+);
+CREATE INDEX idx_stock_movements_product ON stock_movements(shop_id, product_id, created_at);
+CREATE INDEX idx_stock_movements_batch ON stock_movements(batch_id, created_at);
+```
+
+Full `movement_type` enum (defined in `shared-types`): `OPENING_STOCK`, `PURCHASE`, `SALE`, `SALE_RETURN`, `PURCHASE_RETURN`, `ADJUSTMENT_IN`, `ADJUSTMENT_OUT`, `DAMAGE`, `EXPIRED`, `TRANSFER_IN`, `TRANSFER_OUT`. Wired into APIs: `OPENING_STOCK`, `ADJUSTMENT_IN`, `ADJUSTMENT_OUT`, `SALE`, and `SALE_RETURN` (used by both `POST /v1/sales/:id/returns` and `POST /v1/sales/:id/void` — void has no dedicated movement type, so it reuses `SALE_RETURN` with `reference_type = 'SALE_VOID'` to stay distinguishable; migration `018`). The rest are reserved for future modules.
+
+Every stock change MUST create a movement — `recordStockMovementSync()` in `apps/local-server/src/infrastructure/database/stock-movement.ts` always inserts a movement before updating the projection, within the same transaction. Completed movement rows are never updated/deleted; mistakes are corrected with a new offsetting movement.
+
+## 10. Schema — Sales
+
+### `sales`
+
+```sql
+CREATE TABLE sales (
+    id TEXT PRIMARY KEY, shop_id TEXT NOT NULL, terminal_id TEXT NOT NULL, user_id TEXT NOT NULL,
+    invoice_number TEXT NOT NULL, client_transaction_id TEXT NOT NULL UNIQUE,
+    customer_id TEXT,
+    subtotal_paise INTEGER NOT NULL, tax_paise INTEGER NOT NULL DEFAULT 0,
+    discount_paise INTEGER NOT NULL DEFAULT 0, total_paise INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'COMPLETED',
+    notes TEXT, created_at TEXT NOT NULL,
+    -- added by 012_gst_invoice_fields.sql:
+    doctor_name TEXT, patient_name TEXT, patient_age INTEGER,
+    patient_address TEXT, patient_phone TEXT,
+    mrp_total_paise INTEGER NOT NULL DEFAULT 0 CHECK (mrp_total_paise >= 0),
+    CHECK(subtotal_paise >= 0), CHECK(tax_paise >= 0), CHECK(discount_paise >= 0), CHECK(total_paise >= 0),
+    UNIQUE(shop_id, invoice_number),
+    FOREIGN KEY(shop_id) REFERENCES shops(id) ON DELETE RESTRICT,
+    FOREIGN KEY(terminal_id) REFERENCES terminals(id) ON DELETE RESTRICT,
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE RESTRICT,
+    FOREIGN KEY(customer_id) REFERENCES customers(id) ON DELETE RESTRICT
+);
+CREATE INDEX idx_sales_created ON sales(shop_id, created_at);
+CREATE INDEX idx_sales_customer ON sales(customer_id, created_at);
+```
+
+`doctor_name`/`patient_*` are per-bill fields (walk-in patients don't require a `customers` record); `mrp_total_paise` drives the "Total MRP / savings" block on the GST invoice PDF.
+
+### `sale_items`
+
+```sql
+CREATE TABLE sale_items (
+    id TEXT PRIMARY KEY, sale_id TEXT NOT NULL, product_id TEXT NOT NULL,
+    quantity INTEGER NOT NULL, unit_price_paise INTEGER NOT NULL,
+    discount_paise INTEGER NOT NULL DEFAULT 0, tax_paise INTEGER NOT NULL DEFAULT 0,
+    line_total_paise INTEGER NOT NULL,
+    -- added by 012_gst_invoice_fields.sql:
+    batch_number TEXT, expiry_date TEXT,
+    mrp_paise INTEGER NOT NULL DEFAULT 0 CHECK (mrp_paise >= 0),
+    cgst_rate_percent REAL NOT NULL DEFAULT 0 CHECK (cgst_rate_percent >= 0),
+    cgst_paise INTEGER NOT NULL DEFAULT 0 CHECK (cgst_paise >= 0),
+    sgst_rate_percent REAL NOT NULL DEFAULT 0 CHECK (sgst_rate_percent >= 0),
+    sgst_paise INTEGER NOT NULL DEFAULT 0 CHECK (sgst_paise >= 0),
+    CHECK(quantity > 0), CHECK(unit_price_paise >= 0), CHECK(discount_paise >= 0),
+    CHECK(tax_paise >= 0), CHECK(line_total_paise >= 0),
+    FOREIGN KEY(sale_id) REFERENCES sales(id) ON DELETE RESTRICT,
+    FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE RESTRICT
+);
+CREATE INDEX idx_sale_items_sale ON sale_items(sale_id);
+```
+
+**As-built note:** `sale_items` also carries an (undocumented-in-contract) `batch_id` column used for FEFO traceability — see §13. GST is split as CGST + SGST at the line level (India intra-state GST convention); there is no `igst` column — **TBD — needs confirmation** on inter-state GST handling.
+
+### `payments`
+
+```sql
+CREATE TABLE payments (
+    id TEXT PRIMARY KEY, sale_id TEXT NOT NULL, method TEXT NOT NULL,
+    amount_paise INTEGER NOT NULL, created_at TEXT NOT NULL,
+    CHECK(amount_paise >= 0),
+    FOREIGN KEY(sale_id) REFERENCES sales(id) ON DELETE RESTRICT
+);
+CREATE INDEX idx_payments_sale ON payments(sale_id);
+```
+
+Supported MVP methods: `CASH`, `CARD`, `UPI` (enforced by Zod `paymentMethodSchema`).
+
+### `invoice_sequences`
+
+```sql
+CREATE TABLE invoice_sequences (
+    shop_id TEXT NOT NULL, year INTEGER NOT NULL, last_number INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(shop_id, year), CHECK(last_number >= 0),
+    FOREIGN KEY(shop_id) REFERENCES shops(id) ON DELETE RESTRICT
+);
+```
+
+**As-built delta:** the contract above is yearly (`shop_id, year`). The current implementation uses a **daily** sequence key `(shop_id, sequence_date)` and format `INV-YYYYMMDD-NNN` (migration `005_sales.sql`). Converge to the yearly contract in a future migration if required; until then, the daily scheme is what ships.
+
+### `idempotency_records`
+
+```sql
+CREATE TABLE idempotency_records (
+    client_transaction_id TEXT PRIMARY KEY,
+    shop_id TEXT NOT NULL, terminal_id TEXT NOT NULL,
+    request_hash TEXT NOT NULL, status TEXT NOT NULL, sale_id TEXT, response_json TEXT,
+    created_at TEXT NOT NULL, completed_at TEXT,
+    FOREIGN KEY(shop_id) REFERENCES shops(id) ON DELETE RESTRICT,
+    FOREIGN KEY(terminal_id) REFERENCES terminals(id) ON DELETE RESTRICT,
+    FOREIGN KEY(sale_id) REFERENCES sales(id) ON DELETE RESTRICT
+);
+```
+
+Allowed `status` values: `PROCESSING`, `COMPLETED`, `FAILED` — but only `PROCESSING` and
+`COMPLETED` are ever written; see §14 for why `FAILED` is unreachable by design. **As-built delta:** the table name in migration `005_sales.sql` was originally `idempotency_requests`; migration `007_rename_payments_idempotency.sql` renamed it to `idempotency_records` to match this contract — this rename is complete.
+
+### `sale_returns`, `sale_return_items`, `sale_voids`, `return_sequences` (migration `018`)
+
+```sql
+CREATE TABLE return_sequences (
+    shop_id VARCHAR(36) NOT NULL, document_type VARCHAR(16) NOT NULL, sequence_date VARCHAR(16) NOT NULL,
+    next_number INT NOT NULL DEFAULT 1 CHECK (next_number >= 1),
+    PRIMARY KEY (shop_id, document_type, sequence_date), CHECK (document_type IN ('RETURN', 'VOID')),
+    FOREIGN KEY (shop_id) REFERENCES shops(id) ON DELETE RESTRICT
+);
+
+CREATE TABLE sale_returns (
+    id VARCHAR(36) PRIMARY KEY, shop_id VARCHAR(36) NOT NULL, sale_id VARCHAR(36) NOT NULL,
+    return_number VARCHAR(64) NOT NULL UNIQUE, reason TEXT, total_refund_paise BIGINT NOT NULL CHECK (total_refund_paise >= 0),
+    created_by VARCHAR(36), created_at VARCHAR(32) NOT NULL,
+    FOREIGN KEY (shop_id) REFERENCES shops(id) ON DELETE RESTRICT,
+    FOREIGN KEY (sale_id) REFERENCES sales(id) ON DELETE RESTRICT,
+    FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+);
+
+CREATE TABLE sale_return_items (
+    id VARCHAR(36) PRIMARY KEY, sale_return_id VARCHAR(36) NOT NULL, sale_item_id VARCHAR(36) NOT NULL,
+    product_id VARCHAR(36) NOT NULL, batch_id VARCHAR(36), quantity INT NOT NULL CHECK (quantity > 0),
+    line_total_paise BIGINT NOT NULL CHECK (line_total_paise >= 0),
+    cgst_paise BIGINT NOT NULL DEFAULT 0, sgst_paise BIGINT NOT NULL DEFAULT 0, mrp_paise BIGINT NOT NULL DEFAULT 0,
+    FOREIGN KEY (sale_return_id) REFERENCES sale_returns(id) ON DELETE RESTRICT,
+    FOREIGN KEY (sale_item_id) REFERENCES sale_items(id) ON DELETE RESTRICT,
+    FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE RESTRICT,
+    FOREIGN KEY (batch_id) REFERENCES product_batches(id) ON DELETE RESTRICT
+);
+
+CREATE TABLE sale_voids (
+    id VARCHAR(36) PRIMARY KEY, shop_id VARCHAR(36) NOT NULL, sale_id VARCHAR(36) NOT NULL UNIQUE,
+    void_number VARCHAR(64) NOT NULL UNIQUE, reason TEXT, created_by VARCHAR(36), created_at VARCHAR(32) NOT NULL,
+    FOREIGN KEY (shop_id) REFERENCES shops(id) ON DELETE RESTRICT,
+    FOREIGN KEY (sale_id) REFERENCES sales(id) ON DELETE RESTRICT,
+    FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+);
+```
+
+Idempotency for both `POST /v1/sales/:id/returns` and `POST /v1/sales/:id/void` reuses the existing `idempotency_records` table/mechanism (same insert-first-with-duplicate-catch technique as sale creation) rather than adding per-table idempotency columns — `client_transaction_id` is globally unique across sale/return/void requests, which is safe since a client generates a fresh UUID per distinct operation attempt. See `BUSINESS_RULES.md` §Returns & Cancel and `tasks/task-013.md` for the design rationale (same-batch restock, return vs. void as separate endpoints, partial-return support, independent document-number sequence).
+
+### `customers`
+
+```sql
+CREATE TABLE customers (
+    id TEXT PRIMARY KEY, shop_id TEXT NOT NULL, name TEXT NOT NULL,
+    phone TEXT, email TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    -- added by 012_gst_invoice_fields.sql:
+    age INTEGER, address TEXT,
+    -- added by 021_customers_is_active.sql:
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    -- added by 025_customers_gender.sql:
+    gender ENUM('M', 'F', 'O') NULL,
+    FOREIGN KEY(shop_id) REFERENCES shops(id) ON DELETE RESTRICT
+);
+CREATE INDEX idx_customers_shop_active ON customers(shop_id, is_active);
+CREATE INDEX idx_customers_shop_phone ON customers(shop_id, phone);
+```
+
+`is_active` exists because deletion has to be soft: `sales.customer_id` is `ON DELETE RESTRICT`, so a hard `DELETE` would fail for exactly the customers who have been billed. `DELETE /v1/customers/:id` flips this flag; the directory screen filters on it and never shows inactive rows. This mirrors `products.is_active`.
+
+`idx_customers_shop_phone` is a plain index, **not** `UNIQUE` — duplicate phones are rejected by `CustomersService` (after normalizing to digits and `+`, and only against active rows), but pre-existing rows may already violate that and a `UNIQUE` constraint would fail the migration.
+
+`name` and `phone` are mandatory when creating a customer (`createCustomerSchema` requires both, and `CustomersService.createCustomer` throws `VALIDATION_ERROR` if phone normalizes to empty); `phone` stays nullable in the schema only because `updateCustomerSchema` is a partial of the same shape and a `PATCH` may omit it.
+
+`gender` ("sex code") is nullable and is only ever written by the Add/Edit customer form (`docs/screens/customers.md`) — the POS Checkout bill-time quick-add (`docs/screens/pos-checkout.md`) creates customers with name + phone only, so `gender` stays `NULL` there until someone edits the customer later.
+
+Customer association is optional during billing (`customerId` is currently accepted by the sale schema but **ignored** by `SalesService` — see `API.md`). The customers CRUD API and directory screen are live (`docs/screens/customers.md`); POS Checkout also quick-creates a customer row from name + phone at bill time, but does not link it to the sale — linking a customer to a sale via `customer_id` is still not implemented.
+
+### `audit_logs`
+
+```sql
+CREATE TABLE audit_logs (
+    id TEXT PRIMARY KEY, shop_id TEXT NOT NULL, user_id TEXT,
+    action TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT,
+    metadata_json TEXT, created_at TEXT NOT NULL,
+    FOREIGN KEY(shop_id) REFERENCES shops(id) ON DELETE RESTRICT,
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE RESTRICT
+);
+```
+
+Table exists (migration `008`); append-only; **no write paths are wired yet** (see `ARCHITECTURE.md` § Audit Logging).
+
+## 11. Money & rounding
+
+Never store or calculate money as `REAL`/`FLOAT`/`DOUBLE`. All monetary columns are `INTEGER` paise with `CHECK (>= 0)`. Sale invariant: `total_paise = subtotal_paise + tax_paise - discount_paise`, verified by the service before commit and backstopped by `CHECK (total_paise >= 0)`.
+
+Payment integrity: for a completed sale, `SUM(payments.amount_paise) == sales.total_paise` (exact match only in MVP — no partial/credit sales). Refunds are represented by separate return transactions, never negative values in the original sale.
+
+Rounding must be deterministic and centralized in `packages/shared-utils/src/money.ts` — every service uses the same rules.
+
+## 12. GST / tax model (as-built, migration `012`)
+
+The locked contract's `products.tax_rate_basis_points` was superseded in practice by a simpler GST slab model added for pharmacy compliance:
+
+- `products.gst_rate_percent` — GST slab (default `5`, e.g. 5/12/18%)
+- `sale_items.cgst_rate_percent` / `cgst_paise` and `sgst_rate_percent` / `sgst_paise` — line-level GST split, computed server-side
+- `sale_items.mrp_paise`, `sales.mrp_total_paise` — MRP vs. selling price ("savings") block on the invoice
+- `shops.gst_number`, `shops.drug_license_number`, `shops.address`, `shops.phone` — invoice header fields, editable via `PUT /v1/settings`
+- `shops.receipt_header_json` (migration `024`) — how those header fields are laid out and which of them print, for both the A4 PDF and the 80mm receipt
+
+This is a departure from the original "tax engine not yet implemented, `tax_paise` defaults to 0" MVP note in the locked contract — GST computation **is** implemented for pharmacy invoices as of migration `012`. The exact CGST/SGST split calculation (e.g. rate ÷ 2 each for intra-state) should be verified against `apps/local-server/src/domain` or `packages/domain-core` sale-commit logic if modifying tax behavior — **TBD — needs confirmation** on the precise split formula, since it was not restated in the source docs.
+
+## 13. Batch traceability & FEFO (as-built delta)
+
+The locked contract defines a many-to-many `sale_item_batches` table (one sale item may consume multiple batches). **As-built:** this table does not exist yet. Instead, FEFO allocation creates **one `sale_items` row per batch allocation** (same product may appear multiple times in `sale_items`, each row carrying its own `batch_id`, `batch_number`, `expiry_date`). This satisfies traceability today without the join table; migrating to `sale_item_batches` is planned but not scheduled.
+
+FEFO algorithm (`packages/domain-pharmacy`):
+
+1. Filter batches where `quantity > 0` and `expiryDate >= today`
+2. Sort by `expiryDate` ascending
+3. Greedily allocate until requested quantity is satisfied
+4. If stock exists but all matching batches are expired → `PRODUCT_EXPIRED`; if insufficient quantity → `INSUFFICIENT_STOCK`
+
+FEFO is re-evaluated **inside** `BEGIN IMMEDIATE` at sale commit time to handle concurrent stock changes — never select batches, release the transaction, and update later.
+
+## 14. Sale transaction (atomic)
+
+```
+BEGIN IMMEDIATE
+1. Check idempotency (idempotency_records)
+2. Load fresh product/batch data
+3. buildSaleCommit() — pricing, FEFO, payment validation
+4. Bump invoice_sequences for today
+5. Insert sales, sale_items, payments
+6. Record SALE stock movements (+ update inventory_balances)
+7. Cache response JSON in idempotency row
+COMMIT
+```
+
+Any failure → `ROLLBACK`. No partial sale state is allowed: sale, items, payments, stock movements, and invoice number all commit together or none do. Implementation: `SqliteSalesRepository.createSaleAtomic()`; `runInImmediateTransaction()` in `connection.ts`.
+
+Idempotency rules:
+
+| Case | Behavior |
+|------|----------|
+| New `clientTransactionId` | Create `PROCESSING` record → execute sale → `COMPLETED` → cache response |
+| Same ID + same request hash, `COMPLETED` | Return cached response, no second sale |
+| Same ID + different request hash | `409 CONFLICT` / `DUPLICATE_TRANSACTION` |
+| Same ID, currently `PROCESSING` | Never execute twice — wait or reject |
+| Same ID, previous attempt failed | Re-executes normally — a failed attempt leaves **no row** (see below) |
+
+Request hash: `SHA-256(normalized request body)`, stored as `request_hash`.
+
+**Failed attempts leave no idempotency row.** The `PROCESSING` row is `INSERT`ed inside the
+same transaction as the sale, so any error rolls it back along with everything else. That is
+the correct outcome — nothing was written, so retrying the same `clientTransactionId` is safe
+and is deliberately allowed (insufficient stock → restock → retry is the common case).
+Consequently `status = 'FAILED'` is **never written by the current code**, even though the
+schema still permits the value; `createSaleAtomic` / `returnSaleAtomic` / `voidSaleAtomic`
+carry no FAILED-marking catch, and the "unexpected state" `CONFLICT` branch is defensive,
+reachable only for legacy rows. Do not "fix" this by writing FAILED on a separate connection:
+that would make the branch reachable and permanently block legitimate retries.
+
+**As-built note:** the desktop POS currently regenerates a new `clientTransactionId` UUID on every Pay click rather than keeping one ID per checkout attempt — this violates the idempotency-and-UI rule in `CODING_STANDARDS.md` and should be fixed (frontend must generate the ID once and reuse it on retry).
+
+## 15. Concurrency
+
+SQLite has no `SELECT ... FOR UPDATE`. Critical writes use `BEGIN IMMEDIATE` to acquire the write lock before critical reads/writes, and atomic guarded updates:
+
+```sql
+UPDATE inventory_balances
+SET quantity = quantity - ?
+WHERE shop_id = ? AND product_id = ? AND quantity >= ?;
+```
+
+The application must verify exactly one row changed; if zero rows changed, treat it as insufficient stock — never assume a prior `SELECT` guarantees sufficient stock.
+
+**Concurrency gate test** (stock=1, 10 simultaneous sale requests with distinct `clientTransactionId`s → expect 1 success, 9 `INSUFFICIENT_STOCK`, final stock = 0) is specified as a mandatory production gate but is **not yet automated** — required before production release.
+
+## 16. Foreign key policy
+
+Default: `ON DELETE RESTRICT` everywhere. Business records that have participated in sales/movements/batches/reports must never be physically deleted — use `is_active = 0` (soft deactivation) instead. Inactive products can't be newly sold but remain visible in historical sales, reports, and stock movements.
+
+## 17. Indexing
+
+```sql
+CREATE INDEX idx_products_name ON products(shop_id, name);
+CREATE INDEX idx_products_category ON products(shop_id, category_id);
+CREATE INDEX idx_product_barcodes_barcode ON product_barcodes(barcode);
+CREATE INDEX idx_product_batches_product_expiry ON product_batches(shop_id, product_id, expiry_date);
+CREATE INDEX idx_stock_movements_product ON stock_movements(shop_id, product_id, created_at);
+CREATE INDEX idx_stock_movements_batch ON stock_movements(batch_id, created_at);
+CREATE INDEX idx_sales_created ON sales(shop_id, created_at);
+CREATE INDEX idx_sales_customer ON sales(customer_id, created_at);
+CREATE INDEX idx_sale_items_sale ON sale_items(sale_id);
+CREATE INDEX idx_payments_sale ON payments(sale_id);
+CREATE INDEX idx_sessions_user ON sessions(user_id);
+CREATE INDEX idx_sessions_expiry ON sessions(expires_at);
+```
+
+## 18. Migration history
+
+Migrations live in `apps/local-server/src/infrastructure/database/migrations/`, run automatically on server boot via `runMigrations()`, and are tracked in `_schema_migrations`. They are ordered, immutable after release, and repeat-safe.
+
+| File | Tables / changes |
+|------|-------------------|
+| `001_initial_schema.sql` | `shops`, `terminals` |
+| `002_auth_schema.sql` | `users`, `roles`, `permissions`, `role_permissions`, `sessions` |
+| `003_catalog_pharmacy.sql` | `categories`, `products`, `product_barcodes`, `medicine_details`, `product_batches` |
+| `004_inventory.sql` | `inventory_balances`, `stock_movements` |
+| `005_sales.sql` | `sales`, `sale_items`, `sale_payments`*, `idempotency_requests`*, `invoice_sequences` (daily key) |
+| `006_backups.sql` | `backups` |
+| `007_rename_payments_idempotency.sql` | Renames → `payments`, `idempotency_records` |
+| `008_customers_audit_logs.sql` | `customers`, `audit_logs`, `sales.customer_id`, idempotency `terminal_id`/`sale_id` |
+| `009_multishop_columns.sql` | `inventory_balances.shop_id`, `product_batches.shop_id` |
+| `010_sales_contract_columns.sql` | `sales.user_id`, header `tax_paise`/`discount_paise`, `sale_items.tax_paise`, `payments.created_at` |
+| `011_pharmacy_mrp_schedule.sql` | `product_batches.mrp_paise`, `medicine_details.drug_schedule` (H/H1/X) |
+| `012_gst_invoice_fields.sql` | `shops` GST/address/phone/license fields, `products.gst_rate_percent`, `customers.age/address`, `sales` doctor/patient/MRP fields, `sale_items` batch/MRP/CGST/SGST fields |
+| `013`–`017` | Purchase-invoice import fields/tables and shop logo — see migration files directly; not yet reconciled into this doc §8/§20a in full. |
+| `018_sale_returns_voids.sql` | `sale_returns`, `sale_return_items`, `sale_voids`, `return_sequences` |
+| `019`–`024` | Multi-tenancy/licensing, `customers.is_active`, purchase-item catalog snapshot + barcode/QR links, shop receipt header — see migration files directly; not yet reconciled into this doc §8/§20a in full. |
+| `025_customers_gender.sql` | `customers.gender` (`ENUM('M','F','O')`, nullable — "sex code" on the Add/Edit customer form) |
+
+\*Original names from `005`; renamed by `007`.
+
+Rules: never manually modify production schema; a released migration is never rewritten — create a new one instead. Startup sequence: open DB → verify → run pending migrations → verify schema → start API. If migration fails, the server must not start.
+
+## 19. Backup & restore integrity
+
+See `ARCHITECTURE.md` § Backup & Recovery for the operational flow. Integrity rules: never `copy(pos.db, backup.db)` while WAL-active without the checkpoint step; every backup must be verified (`PRAGMA integrity_check` + readable business-data query) before being trusted; never overwrite the production database before validating the candidate backup; a restore must create a safety backup of the current DB first.
+
+## 20. Non-negotiable data integrity rules (summary)
+
+```
+No negative stock
+No negative money
+No duplicate barcode
+No duplicate invoice number per shop
+No duplicate client transaction
+No orphan records (FK RESTRICT)
+No completed-sale modification
+No inventory change without a stock movement
+No expired pharmacy batch sale
+No plaintext passwords (Argon2id only)
+No plaintext refresh tokens (SHA-256 hash only)
+```
+
+## 20a. Purchase invoice import (as-built, migrations `015`–`016`, `022`–`023`)
+
+`purchase_invoices` and `purchase_invoice_items` store a supplier PDF import until a human confirms it. IDs are UUID `VARCHAR(36)` like the rest of the schema. Unique key is `(shop_id, supplier_name, bill_no)`. Status: `REVIEW` | `CONFIRMED` | `FAILED`.
+
+Confirm writes `stock_movements.movement_type = 'PURCHASE'` (no separate `inventory_movements` table) and increments `product_batches` / `inventory_balances` in the same transaction via `recordStockMovement`. Batch dedup uses the existing unique key `(shop_id, product_id, batch_number)`.
+
+### Catalog snapshot columns (`022_purchase_item_product_snapshot.sql`, `023_purchase_item_barcode_qrcode.sql`)
+
+`purchase_invoice_items` carries a point-in-time copy of the linked `products` row:
+
+```sql
+product_sku                 VARCHAR(255) NULL,
+product_category_id         VARCHAR(36)  NULL,  -- no FK: a deleted category must not rewrite history
+product_selling_price_paise BIGINT       NULL,
+product_is_active           TINYINT(1)   NULL,
+product_is_pharmacy         TINYINT(1)   NULL,
+product_gst_rate_percent    REAL         NULL,
+product_hsn_code            VARCHAR(16)  NULL,
+product_pack_label          VARCHAR(64)  NULL,  -- products.pack_size, a label like "10 TAB"
+product_catalog_name        VARCHAR(255) NULL   -- products.name (023)
+```
+
+**Snapshot, not a join.** These are written by `applyProductSnapshot()` in
+`purchases.repository.ts` at every point `product_id` changes — on upload auto-match, on
+`PUT /v1/purchases/import/:id/items`, and inside the confirm transaction (which covers
+products created moments earlier for `matchStatus = 'NEW'`). Editing a product later must
+never change what a past invoice says was bought, so nothing re-reads `products` for these.
+When an item stops being matched the whole snapshot is set back to NULL, so a stale copy is
+never left behind.
+
+Every column is `product_`-prefixed because three collide by name with existing columns that
+mean something different: `hsn_code` / `selling_price_paise` on the line item are the
+PDF-parsed and reviewer-entered values, and `pack_size INT` is units per pack rather than the
+catalog's `VARCHAR(64)` label. The catalog name is the fourth such collision and takes the
+longer `product_catalog_name`, because `product_name` is already the *vendor's* text as parsed
+off the PDF — the value a reviewer compares the catalog name against.
+
+`products.shop_id` is not copied (reachable via `purchase_invoices.shop_id`) and neither are
+`products.created_at` / `updated_at`. Every other `products` column is now snapshotted.
+
+### Code links (`023_purchase_item_barcode_qrcode.sql`)
+
+```sql
+CREATE TABLE product_qrcodes (       -- the QR sibling of product_barcodes; starts empty
+  id         VARCHAR(36)  PRIMARY KEY NOT NULL,
+  product_id VARCHAR(36)  NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+  qrcode     VARCHAR(512) NOT NULL,
+  created_at VARCHAR(32)  NOT NULL,
+  UNIQUE KEY uq_product_qrcodes_qrcode (qrcode)
+) ENGINE=InnoDB;
+
+-- on purchase_invoice_items:
+barcode_id VARCHAR(36) NULL REFERENCES product_barcodes(id) ON DELETE RESTRICT,
+qrcode_id  VARCHAR(36) NULL REFERENCES product_qrcodes(id)  ON DELETE RESTRICT
+```
+
+**These two are the exception to "snapshot, not a join."** They are real foreign keys, not
+`product_`-prefixed value copies, so editing a barcode's value later *does* change what a past
+invoice line resolves to. `ON DELETE RESTRICT` keeps the reference from dangling, and costs
+nothing in practice: `fk_pii_product` already pins the product with `RESTRICT`, so a product
+used on a purchase invoice can never be deleted and its codes can never cascade away.
+
+`applyProductSnapshot()` sets and clears them alongside the snapshot columns. A product may
+carry several barcodes (`product_barcodes` is 1:many), so both links pick the oldest
+deterministically — `ORDER BY created_at, id LIMIT 1`, the same rule as the `023` backfill.
+
+**Known gap:** nothing writes `product_qrcodes` yet — there is no QR-code CRUD in the catalog
+repository, routes, or UI, so `qrcode_id` is always NULL in practice. `barcode_id` is populated
+from barcodes created through the existing product-create / `addProductBarcode` paths.
+
+Line-item `purchase_unit` / `pack_size` / `base_unit` stay NULL until the review screen. `base_quantity = quantity × pack_size`. `sale_rate_paise` is copied to `purchase_cost_paise` on upload; the reviewer must confirm that is the net wholesale cost.
+
+## 21. Forbidden patterns
+
+- Floating-point numbers for financial calculations
+- Direct `UPDATE inventory_balances` without a corresponding movement in the same transaction
+- Hard-deleting products/categories/customers after transactional use
+- `UPDATE`/`DELETE` on completed `sales` or `stock_movements`
+- Retrying a sale with a newly generated `clientTransactionId` merely because the HTTP response was lost
+- React or Electron opening a SQLite connection directly
+- Business decisions (FEFO, tax, permission checks) inside a repository or controller
+- `copy(pos.db, backup.db)` without the WAL checkpoint + verify sequence
+- Assuming `SELECT ... FOR UPDATE`-style row locking is available in SQLite
+- Swallowing database errors (`catch {}`) instead of propagating a structured error
+- Logging passwords, JWTs, refresh tokens, card numbers, or CVVs
+
+## 22. Required database/integrity tests (minimum set)
+
+Foreign key violation rejected · negative stock rejected (`CHECK`) · duplicate barcode rejected (`UNIQUE`) · duplicate `client_transaction_id` returns cached response · different body + same transaction ID → `409` · FEFO consumes earliest expiry first · expired batch cannot be sold · 10 concurrent sales against stock=1 → exactly 1 success, stock=0 · crash/rollback leaves no partial sale · reconciliation (`SUM(stock_movements) == inventory_balances`) passes · backup `integrity_check` passes · restore round-trip preserves pre-backup data and excludes post-backup data · session revocation blocks refresh · permission denial produces zero mutation · money precision holds across representative paise values · application restart preserves all records · migration failure prevents server start · multi-shop isolation (future LAN).
+
+## 23. Open gaps vs. the locked contract
+
+| Contract item | Status |
+|----------------|--------|
+| `sale_item_batches` join table | Pending — FEFO works via one `sale_items` row per batch, `batch_id` set |
+| `invoice_sequences(shop_id, year)` | Pending — daily `(shop_id, sequence_date)` ships today |
+| `users` via `user_roles` join (multi-role) | Deferred — `users` has a direct role FK; multi-role not required yet |
+| Concurrency gate test (§15) | Pending — required before production |
+| Backup `integrity_check` in verify flow | Partial |
+| Audit log writes on mutations | Pending — table exists, no writers |
+| `tax_rate_basis_points` vs. `gst_rate_percent` reconciliation | TBD — needs confirmation |
+| Inter-state GST (IGST) handling | TBD — needs confirmation, not addressed in source material |
+
+**This document is the database contract for the implementation. Code that violates rules in §2, §14–§17, §20–§21 should be treated as a defect, not an architectural variation.**

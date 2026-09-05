@@ -1,0 +1,94 @@
+export type { RepositoryPort, UnitOfWork } from './ports/unit-of-work.js';
+export { DomainError } from './errors/domain-error.js';
+export { AuthService, hasPermission, normalizeTenantCode } from './auth/auth.service.js';
+export { CatalogService } from './catalog/catalog.service.js';
+export type {
+  AccessTokenPayload,
+  AuthUser,
+  CurrentLicenseRecord,
+  LicenseWarning,
+  LoginResult,
+  RefreshResult,
+  SessionRecord,
+  SessionRepository,
+  TenantRecord,
+  TenantRepository,
+  TerminalRecord,
+  TerminalRepository,
+  TokenSigner,
+  UserRepository,
+} from './auth/auth.types.js';
+export { CustomersService, normalizePhone } from './customers/customers.service.js';
+export type {
+  CreateCustomerInput,
+  Customer,
+  CustomersRepository,
+  GenderCode,
+  ListCustomersOptions,
+  UpdateCustomerInput,
+} from './customers/customers.types.js';
+export { evaluateLicense } from './licensing/license-policy.js';
+export type { CurrentLicense, LicenseState } from './licensing/license-policy.js';
+export { InventoryService } from './inventory/inventory.service.js';
+export type {
+  AdjustmentInput,
+  InventoryBalance,
+  InventoryRepository,
+  OpeningStockInput,
+  RecordMovementInput,
+  StockMovement,
+} from './inventory/inventory.types.js';
+export { ReportsService } from './reports/reports.service.js';
+export type {
+  DailySalesReport,
+  DashboardAnalytics,
+  DashboardLowStockItem,
+  DashboardPaymentMethod,
+  DashboardRecentSale,
+  DashboardTopProduct,
+  DashboardTrendPoint,
+  InventoryReport,
+  InventoryReportItem,
+  PaymentBreakdown,
+  ReportsRepository,
+  SalesSummaryReport,
+} from './reports/reports.types.js';
+export { SalesService } from './sales/sales.service.js';
+export { buildSaleCommit, formatInvoiceNumber } from './sales/build-sale-commit.js';
+export { buildReturnCommit, formatReturnNumber, formatVoidNumber } from './sales/build-return-commit.js';
+export { splitGst } from './sales/gst.js';
+export type { GstSplit } from './sales/gst.js';
+export type {
+  CreateSaleRequest,
+  FefoAllocator,
+  FefoBatch,
+  IdempotencyRecord,
+  ReturnCommitLine,
+  ReturnCommitPayload,
+  ReturnSaleItemRequest,
+  ReturnSaleRequest,
+  ReturnSaleResult,
+  SaleBuildContext,
+  SaleCommitItem,
+  SaleCommitPayload,
+  SaleItemForReturn,
+  SaleProductContext,
+  SaleResult,
+  SalesRepository,
+  VoidSaleRequest,
+  VoidSaleResult,
+} from './sales/sales.types.js';
+export type {
+  CatalogRepository,
+  Category,
+  CreateBatchInput,
+  CreateCategoryInput,
+  CreateProductInput,
+  MedicineDetails,
+  PharmacyImportAction,
+  PharmacyImportLineInput,
+  PharmacyImportLineResult,
+  PharmacyImportSummary,
+  Product,
+  ProductBatch,
+} from './catalog/catalog.types.js';

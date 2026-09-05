@@ -1,0 +1,78 @@
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: retail-pos-db
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: pos_hospital
+      MYSQL_USER: pos_app
+      MYSQL_PASSWORD: ${DB_PASSWORD:-change-me}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-change-me-root}
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    ports:
+      - "3311:3306"
+    volumes:
+      - retail_pos_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-upos_app", "-pchange-me"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/local-server/Dockerfile
+    container_name: retail-pos-api
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3000
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_USER: pos_app
+      DB_PASSWORD: ${DB_PASSWORD:-change-me}
+      DB_NAME: pos_hospital
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-in-production-min-16-chars}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-admin123}
+      BACKUP_DIR: /app/apps/local-server/data/backups
+      LOG_LEVEL: info
+      FRONTEND_ORIGIN: http://localhost:3080
+    ports:
+      - "3005:3000"
+    volumes:
+      - retail_pos_backups:/app/apps/local-server/data/backups
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        VITE_API_BASE_URL: /api
+    container_name: retail-pos-web
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "3080:80"
+
+  adminer:
+    image: adminer:latest
+    container_name: retail-pos-adminer
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      ADMINER_DEFAULT_SERVER: mysql
+    ports:
+      - "8081:8080"
+
+volumes:
+  retail_pos_mysql_data:
+  retail_pos_backups:

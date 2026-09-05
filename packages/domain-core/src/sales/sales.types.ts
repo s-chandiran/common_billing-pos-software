@@ -1,0 +1,244 @@
+import type { PaymentMethod, Paise, SaleStatus } from '@retail-pos/shared-types';
+
+export interface FefoBatch {
+  id: string;
+  productId: string;
+  batchNumber: string;
+  expiryDate: string;
+  quantity: number;
+  sellingPricePaise: Paise;
+  mrpPaise: Paise;
+}
+
+export interface FefoAllocation {
+  batchId: string;
+  quantity: number;
+  expiryDate: string;
+}
+
+export type FefoAllocator = (
+  batches: FefoBatch[],
+  requestedQty: number,
+  today: string,
+) => FefoAllocation[];
+
+export interface SaleLineRequest {
+  productId: string;
+  quantity: number;
+  unitPricePaise?: Paise;
+  discountPaise?: Paise;
+}
+
+export interface SalePaymentRequest {
+  method: PaymentMethod;
+  amountPaise: Paise;
+}
+
+export interface CreateSaleRequest {
+  shopId: string;
+  terminalId: string | null;
+  clientTransactionId: string;
+  requestHash: string;
+  createdBy: string | null;
+  items: SaleLineRequest[];
+  payments: SalePaymentRequest[];
+  notes?: string | null;
+  doctorName?: string | null;
+  patientName?: string | null;
+  patientAge?: number | null;
+  patientAddress?: string | null;
+  patientPhone?: string | null;
+}
+
+export interface SaleProductContext {
+  id: string;
+  name: string;
+  sellingPricePaise: Paise;
+  isPharmacy: boolean;
+  isActive: boolean;
+  gstRatePercent: number;
+  hsnCode: string | null;
+  packSize: string | null;
+}
+
+export interface SaleBuildContext {
+  today: string;
+  invoicePrefix: string;
+  products: Map<string, SaleProductContext>;
+  batchesByProduct: Map<string, FefoBatch[]>;
+  balances: Map<string, number>;
+}
+
+export interface SaleCommitItem {
+  id: string;
+  productId: string;
+  productName: string;
+  batchId: string | null;
+  batchNumber: string | null;
+  expiryDate: string | null;
+  hsnCode: string | null;
+  packSize: string | null;
+  quantity: number;
+  unitPricePaise: Paise;
+  discountPaise: Paise;
+  lineTotalPaise: Paise;
+  mrpPaise: Paise;
+  cgstRatePercent: number;
+  cgstPaise: Paise;
+  sgstRatePercent: number;
+  sgstPaise: Paise;
+}
+
+export interface SaleCommitMovement {
+  productId: string;
+  batchId: string | null;
+  quantityChange: number;
+}
+
+export interface SaleCommitPayload {
+  saleId: string;
+  shopId: string;
+  terminalId: string | null;
+  clientTransactionId: string;
+  requestHash: string;
+  invoicePrefix: string;
+  sequenceDate: string;
+  createdBy: string | null;
+  createdAt: string;
+  notes: string | null;
+  doctorName: string | null;
+  patientName: string | null;
+  patientAge: number | null;
+  patientAddress: string | null;
+  patientPhone: string | null;
+  subtotalPaise: Paise;
+  taxPaise: Paise;
+  discountPaise: Paise;
+  totalPaise: Paise;
+  mrpTotalPaise: Paise;
+  items: SaleCommitItem[];
+  payments: SalePaymentRequest[];
+  movements: SaleCommitMovement[];
+}
+
+export interface SaleResult {
+  id: string;
+  invoiceNumber: string;
+  clientTransactionId: string;
+  status: SaleStatus;
+  subtotalPaise: Paise;
+  totalPaise: Paise;
+  mrpTotalPaise: Paise;
+  items: Array<{
+    id: string;
+    productId: string;
+    productName: string;
+    batchId: string | null;
+    batchNumber: string | null;
+    expiryDate: string | null;
+    hsnCode: string | null;
+    packSize: string | null;
+    quantity: number;
+    unitPricePaise: Paise;
+    discountPaise: Paise;
+    lineTotalPaise: Paise;
+    mrpPaise: Paise;
+    cgstRatePercent: number;
+    cgstPaise: Paise;
+    sgstRatePercent: number;
+    sgstPaise: Paise;
+  }>;
+  payments: SalePaymentRequest[];
+  createdAt: string;
+}
+
+export interface IdempotencyRecord {
+  clientTransactionId: string;
+  shopId: string;
+  requestHash: string;
+  status: 'PROCESSING' | 'COMPLETED' | 'FAILED';
+  responseJson: string | null;
+}
+
+/** One requested return line: how much of a specific original sale line to return. */
+export interface ReturnSaleItemRequest {
+  saleItemId: string;
+  quantity: number;
+}
+
+export interface ReturnSaleRequest {
+  shopId: string;
+  saleId: string;
+  clientTransactionId: string;
+  requestHash: string;
+  createdBy: string | null;
+  reason: string | null;
+  items: ReturnSaleItemRequest[];
+}
+
+/** An original sale line plus how much of it has already been returned, as loaded
+ *  from the DB — the building block buildReturnCommit validates requested quantities against. */
+export interface SaleItemForReturn {
+  id: string;
+  productId: string;
+  batchId: string | null;
+  quantity: number;
+  alreadyReturnedQuantity: number;
+  lineTotalPaise: Paise;
+  mrpPaise: Paise;
+  cgstPaise: Paise;
+  sgstPaise: Paise;
+}
+
+export interface ReturnCommitLine {
+  saleItemId: string;
+  productId: string;
+  batchId: string | null;
+  quantity: number;
+  lineTotalPaise: Paise;
+  cgstPaise: Paise;
+  sgstPaise: Paise;
+  mrpPaise: Paise;
+}
+
+export interface ReturnCommitPayload {
+  lines: ReturnCommitLine[];
+  totalRefundPaise: Paise;
+  /** True once every line on the sale has been fully returned (across this and prior returns). */
+  isFullReturn: boolean;
+}
+
+export interface ReturnSaleResult {
+  id: string;
+  returnNumber: string;
+  saleId: string;
+  totalRefundPaise: Paise;
+  items: ReturnCommitLine[];
+  createdAt: string;
+}
+
+export interface VoidSaleRequest {
+  shopId: string;
+  saleId: string;
+  clientTransactionId: string;
+  requestHash: string;
+  createdBy: string | null;
+  reason: string | null;
+}
+
+export interface VoidSaleResult {
+  id: string;
+  voidNumber: string;
+  saleId: string;
+  createdAt: string;
+}
+
+export interface SalesRepository {
+  findIdempotency(clientTransactionId: string): Promise<IdempotencyRecord | null>;
+  createSaleAtomic(
+    request: CreateSaleRequest,
+    allocateFefo: FefoAllocator,
+  ): Promise<SaleResult>;
+  returnSaleAtomic(request: ReturnSaleRequest): Promise<ReturnSaleResult>;
+  voidSaleAtomic(request: VoidSaleRequest): Promise<VoidSaleResult>;
+}

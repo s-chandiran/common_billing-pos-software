@@ -1,0 +1,16 @@
+node_modules/
+dist/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+!.env.example
+coverage/
+.DS_Store
+*.log
+data/
+apps/local-server/data/purchase-invoices/*.pdf
+
+# Local-only, never pushed.
+.claude/settings.local.json

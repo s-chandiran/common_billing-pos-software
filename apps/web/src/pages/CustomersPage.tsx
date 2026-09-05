@@ -1,0 +1,367 @@
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import {
+  createCustomer,
+  deleteCustomer,
+  listCustomers,
+  updateCustomer,
+  type Customer,
+  type CustomerInput,
+  type GenderCode,
+} from '../api/pos-api.js';
+import { ApiError } from '../api/client.js';
+import { getAccessToken, userHasPermission } from '../lib/session.js';
+
+const SEARCH_DEBOUNCE_MS = 250;
+
+const GENDER_LABELS: Record<GenderCode, string> = { M: 'Male', F: 'Female', O: 'Other' };
+
+interface CustomerFormState {
+  name: string;
+  phone: string;
+  email: string;
+  age: string;
+  address: string;
+  gender: GenderCode | '';
+}
+
+const EMPTY_FORM: CustomerFormState = {
+  name: '',
+  phone: '',
+  email: '',
+  age: '',
+  address: '',
+  gender: '',
+};
+
+function toInput(form: CustomerFormState): CustomerInput {
+  const age = form.age.trim();
+  return {
+    name: form.name.trim(),
+    phone: form.phone.trim(),
+    email: form.email.trim() || null,
+    age: age ? Number(age) : null,
+    address: form.address.trim() || null,
+    gender: form.gender || null,
+  };
+}
+
+function formFrom(customer: Customer): CustomerFormState {
+  return {
+    name: customer.name,
+    phone: customer.phone ?? '',
+    email: customer.email ?? '',
+    age: customer.age != null ? String(customer.age) : '',
+    address: customer.address ?? '',
+    gender: customer.gender ?? '',
+  };
+}
+
+function errorMessage(err: unknown, fallback: string): string {
+  return err instanceof ApiError || err instanceof Error ? err.message : fallback;
+}
+
+export function CustomersPage() {
+  const token = getAccessToken();
+  const canWrite = userHasPermission('customers.create');
+
+  const [customers, setCustomers] = useState<Customer[]>([]);
+  const [search, setSearch] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [status, setStatus] = useState<string | null>(null);
+
+  const [addOpen, setAddOpen] = useState(false);
+  const [editTarget, setEditTarget] = useState<Customer | null>(null);
+  const [form, setForm] = useState<CustomerFormState>(EMPTY_FORM);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  // Guards against a slow earlier search overwriting a newer one.
+  const searchRequestId = useRef(0);
+
+  useEffect(() => {
+    if (!token) {
+      setLoading(false);
+      setError('Your session has expired. Reload the page and sign in again.');
+      return;
+    }
+
+    const requestId = ++searchRequestId.current;
+    const term = search.trim();
+    const timer = setTimeout(() => {
+      listCustomers(token, term ? { q: term } : {})
+        .then((rows) => {
+          if (searchRequestId.current !== requestId) return;
+          setCustomers(rows);
+          setError(null);
+        })
+        .catch((err) => {
+          if (searchRequestId.current !== requestId) return;
+          setError(errorMessage(err, 'Failed to load customers'));
+        })
+        .finally(() => {
+          if (searchRequestId.current === requestId) setLoading(false);
+        });
+    }, SEARCH_DEBOUNCE_MS);
+
+    return () => clearTimeout(timer);
+  }, [token, search]);
+
+  async function refresh() {
+    if (!token) return;
+    const term = search.trim();
+    // Bump the id so an in-flight debounced search can't clobber this result.
+    const requestId = ++searchRequestId.current;
+    const rows = await listCustomers(token, term ? { q: term } : {});
+    if (searchRequestId.current === requestId) setCustomers(rows);
+  }
+
+  function openAdd() {
+    setForm(EMPTY_FORM);
+    setFormError(null);
+    setAddOpen(true);
+  }
+
+  function openEdit(customer: Customer) {
+    setForm(formFrom(customer));
+    setFormError(null);
+    setEditTarget(customer);
+  }
+
+  function closeForms() {
+    setAddOpen(false);
+    setEditTarget(null);
+    setFormError(null);
+  }
+
+  async function handleSubmit(event: FormEvent) {
+    event.preventDefault();
+    if (!token) return;
+
+    const input = toInput(form);
+    if (!input.name) {
+      setFormError('Customer name is required');
+      return;
+    }
+    if (!input.phone) {
+      setFormError('Customer phone is required');
+      return;
+    }
+
+    setSaving(true);
+    setFormError(null);
+    try {
+      if (editTarget) {
+        await updateCustomer(token, editTarget.id, input);
+        setStatus(`Updated ${input.name}`);
+      } else {
+        await createCustomer(token, input);
+        setStatus(`Added ${input.name}`);
+      }
+      closeForms();
+      await refresh();
+    } catch (err) {
+      setFormError(errorMessage(err, 'Could not save customer'));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleDelete(customer: Customer) {
+    if (!token) return;
+    if (!window.confirm(`Remove "${customer.name}" from the directory?`)) return;
+    setError(null);
+    try {
+      await deleteCustomer(token, customer.id);
+      setStatus(`Removed ${customer.name}`);
+      await refresh();
+    } catch (err) {
+      setError(errorMessage(err, 'Delete failed'));
+    }
+  }
+
+  const formOpen = addOpen || editTarget !== null;
+
+  return (
+    <div className="dashboard-page">
+      <div className="dashboard-header">
+        <div>
+          <h2>Customers</h2>
+          <p className="muted">Your customer directory — search, add and keep contact details current.</p>
+        </div>
+        {canWrite ? (
+          <div className="header-actions">
+            <button type="button" onClick={openAdd} disabled={saving}>
+              Add customer
+            </button>
+          </div>
+        ) : null}
+      </div>
+
+      {canWrite ? null : <p className="muted">Your role can view customers but cannot add or edit them.</p>}
+
+      <section className="panel">
+        <label>
+          Search
+          <input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search by name, phone or email"
+            autoComplete="off"
+          />
+        </label>
+      </section>
+
+      {error ? <p className="error import-feedback">{error}</p> : null}
+      {status ? <p className="status import-feedback">{status}</p> : null}
+
+      <section className="panel">
+        <h3>Directory ({customers.length})</h3>
+        {loading ? (
+          <p className="muted">Loading customers…</p>
+        ) : customers.length === 0 ? (
+          <p className="muted list-empty">
+            {search.trim() ? `No customers match “${search.trim()}”.` : 'No customers yet.'}
+          </p>
+        ) : (
+          <div className="table-wrap">
+            <table className="dashboard-table catalog-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Phone</th>
+                  <th>Gender</th>
+                  <th>Email</th>
+                  <th>Age</th>
+                  <th>Address</th>
+                  {canWrite ? <th>Actions</th> : null}
+                </tr>
+              </thead>
+              <tbody>
+                {customers.map((customer) => (
+                  <tr key={customer.id}>
+                    <td>{customer.name}</td>
+                    <td>{customer.phone ?? '—'}</td>
+                    <td>{customer.gender ? GENDER_LABELS[customer.gender] : '—'}</td>
+                    <td>{customer.email ?? '—'}</td>
+                    <td>{customer.age ?? '—'}</td>
+                    <td>{customer.address ?? '—'}</td>
+                    {canWrite ? (
+                      <td>
+                        <div className="row-actions">
+                          <button
+                            type="button"
+                            className="ghost icon-btn"
+                            title="Edit customer"
+                            aria-label={`Edit ${customer.name}`}
+                            onClick={() => openEdit(customer)}
+                          >
+                            ✎
+                          </button>
+                          <button
+                            type="button"
+                            className="ghost icon-btn danger"
+                            title="Remove customer"
+                            aria-label={`Remove ${customer.name}`}
+                            onClick={() => void handleDelete(customer)}
+                          >
+                            🗑
+                          </button>
+                        </div>
+                      </td>
+                    ) : null}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {formOpen ? (
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label={editTarget ? 'Edit customer' : 'Add customer'}
+        >
+          <div className="modal">
+            <div className="modal-header-row">
+              <h3>{editTarget ? 'Edit customer' : 'Add customer'}</h3>
+              <button type="button" className="ghost" onClick={closeForms} aria-label="Close">
+                ✕
+              </button>
+            </div>
+            <form className="product-form" onSubmit={handleSubmit}>
+              <label>
+                Name
+                <input
+                  value={form.name}
+                  onChange={(e) => setForm({ ...form, name: e.target.value })}
+                  required
+                  disabled={saving}
+                  autoFocus
+                />
+              </label>
+              <label>
+                Phone
+                <input
+                  value={form.phone}
+                  onChange={(e) => setForm({ ...form, phone: e.target.value })}
+                  required
+                  disabled={saving}
+                />
+              </label>
+              <label>
+                Gender
+                <select
+                  value={form.gender}
+                  onChange={(e) => setForm({ ...form, gender: e.target.value as GenderCode | '' })}
+                  disabled={saving}
+                >
+                  <option value="">—</option>
+                  <option value="M">Male</option>
+                  <option value="F">Female</option>
+                  <option value="O">Other</option>
+                </select>
+              </label>
+              <label>
+                Email
+                <input
+                  type="email"
+                  value={form.email}
+                  onChange={(e) => setForm({ ...form, email: e.target.value })}
+                  disabled={saving}
+                />
+              </label>
+              <label>
+                Age
+                <input
+                  type="number"
+                  min="0"
+                  max="150"
+                  step="1"
+                  value={form.age}
+                  onChange={(e) => setForm({ ...form, age: e.target.value })}
+                  disabled={saving}
+                />
+              </label>
+              <label>
+                Address
+                <input
+                  value={form.address}
+                  onChange={(e) => setForm({ ...form, address: e.target.value })}
+                  disabled={saving}
+                />
+              </label>
+              {formError ? <p className="error">{formError}</p> : null}
+              <button type="submit" disabled={saving}>
+                {saving ? 'Saving…' : editTarget ? 'Save changes' : 'Add customer'}
+              </button>
+            </form>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}

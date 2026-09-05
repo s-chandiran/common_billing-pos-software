@@ -1,0 +1,298 @@
+import type { FastifyInstance } from 'fastify';
+import { CatalogService, DomainError } from '@retail-pos/domain-core';
+import { validateBatchExpiryDate } from '@retail-pos/domain-pharmacy';
+import {
+  createBatchSchema,
+  createCategorySchema,
+  createProductSchema,
+  pharmacyImportSchema,
+  productSearchSchema,
+  updateProductSchema,
+} from '@retail-pos/shared-validation';
+import { toPaise } from '@retail-pos/shared-utils';
+import type { DatabaseConnection } from '../infrastructure/database/connection.js';
+import { isSessionRevoked } from '../infrastructure/database/repositories/auth.repository.js';
+import { SqliteCatalogRepository } from '../infrastructure/database/repositories/catalog.repository.js';
+import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
+import { parseProductPdf } from '../application/product-pdf-import.js';
+import { AppError } from '../shared/errors/app-error.js';
+import {
+  authorize,
+  createAuthenticateMiddleware,
+  requireShopId,
+} from '../shared/middleware/auth.middleware.js';
+
+function mapDomainError(err: unknown): never {
+  if (err instanceof DomainError) throw err;
+  const msg = String(err);
+  if (msg.includes('CONFLICT:')) {
+    throw AppError.conflict(msg.replace('CONFLICT:', '').trim());
+  }
+  throw err;
+}
+
+export async function registerCatalogRoutes(
+  app: FastifyInstance,
+  db: DatabaseConnection,
+  jwtSecret: string,
+): Promise<void> {
+  const catalogRepo = new SqliteCatalogRepository(db.db, db.pool);
+  const catalogService = new CatalogService({
+    catalogRepo,
+    validateExpiryDate: validateBatchExpiryDate,
+  });
+
+  const tokenSigner = createTokenSigner(jwtSecret);
+  const authenticate = createAuthenticateMiddleware(
+    (token) => tokenSigner.verifyAccessToken(token),
+    (sessionId) => isSessionRevoked(db.db, sessionId),
+  );
+
+  const shopId = requireShopId;
+
+  // --- Categories ---
+  app.get(
+    '/v1/categories',
+    { preHandler: [authenticate, authorize('products.view')] },
+    async (request, reply) => {
+      const categories = await catalogService.listCategories(shopId(request));
+      reply.send({ success: true, data: categories, requestId: request.id });
+    },
+  );
+
+  app.post(
+    '/v1/categories',
+    { preHandler: [authenticate, authorize('products.create')] },
+    async (request, reply) => {
+      const body = createCategorySchema.parse(request.body);
+      try {
+        const category = await catalogService.createCategory({
+          shopId: shopId(request),
+          name: body.name,
+          parentId: body.parentId ?? null,
+        });
+        reply.status(201).send({ success: true, data: category, requestId: request.id });
+      } catch (err) {
+        mapDomainError(err);
+      }
+    },
+  );
+
+  // --- Products ---
+  app.get(
+    '/v1/products',
+    { preHandler: [authenticate, authorize('products.view')] },
+    async (request, reply) => {
+      const products = await catalogService.listProducts(shopId(request));
+      reply.send({ success: true, data: products, requestId: request.id });
+    },
+  );
+
+  app.get(
+    '/v1/products/search',
+    { preHandler: [authenticate, authorize('sales.create')] },
+    async (request, reply) => {
+      const query = productSearchSchema.parse(request.query);
+      if (!query.q && !query.barcode) {
+        throw AppError.validation('Provide q or barcode query parameter');
+      }
+      try {
+        const products = await catalogService.searchProducts(shopId(request), {
+          ...(query.q ? { q: query.q } : {}),
+          ...(query.barcode ? { barcode: query.barcode } : {}),
+          ...(query.limit ? { limit: query.limit } : {}),
+        });
+        reply.send({ success: true, data: products, requestId: request.id });
+      } catch (err) {
+        mapDomainError(err);
+      }
+    },
+  );
+
+  app.get(
+    '/v1/products/:id',
+    { preHandler: [authenticate, authorize('products.view')] },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      try {
+        const product = await catalogService.getProduct(shopId(request), id);
+        reply.send({ success: true, data: product, requestId: request.id });
+      } catch (err) {
+        mapDomainError(err);
+      }
+    },
+  );
+
+  app.post(
+    '/v1/products/import/pdf',
+    { preHandler: [authenticate, authorize('products.create')] },
+    async (request, reply) => {
+      const file = await request.file();
+      if (!file) {
+        throw AppError.validation('PDF file is required (multipart field "file")');
+      }
+
+      const isPdf =
+        file.mimetype === 'application/pdf' || file.filename.toLowerCase().endsWith('.pdf');
+      if (!isPdf) {
+        throw AppError.validation('Only PDF invoices can be imported');
+      }
+
+      let buffer: Buffer;
+      try {
+        buffer = await file.toBuffer();
+      } catch {
+        throw AppError.validation('PDF must be 10MB or smaller');
+      }
+
+      try {
+        const parsed = await parseProductPdf(buffer);
+        const summary = await catalogService.importPharmacyLines(shopId(request), parsed.lines);
+        reply.status(201).send({
+          success: true,
+          data: {
+            ...summary,
+            parseWarnings: parsed.warnings,
+            linesSkipped: parsed.linesSkipped,
+            linesFound: parsed.linesFound,
+          },
+          requestId: request.id,
+        });
+      } catch (err) {
+        mapDomainError(err);
+      }
+    },
+  );
+
+  app.post(
+    '/v1/products/import',
+    { preHandler: [authenticate, authorize('products.create')] },
+    async (request, reply) => {
+      const lines = pharmacyImportSchema.parse(request.body);
+      try {
+        const summary = await catalogService.importPharmacyLines(
+          shopId(request),
+          lines.map((line) => ({
+            name: line.name,
+            batchNumber: line.batchNumber,
+            expiryDate: line.expiryDate,
+            mrpPaise: toPaise(line.mrp),
+            purchasePricePaise: toPaise(line.saleRate),
+            sellingPricePaise: toPaise(line.mrp),
+            quantity: line.quantity,
+            ...(line.freeQuantity ? { freeQuantity: line.freeQuantity } : {}),
+            ...(line.hsnCode ? { hsnCode: line.hsnCode } : {}),
+            ...(line.packSize ? { packSize: line.packSize } : {}),
+            ...(line.gstRatePercent !== undefined ? { gstRatePercent: line.gstRatePercent } : {}),
+          })),
+        );
+        reply.status(201).send({ success: true, data: summary, requestId: request.id });
+      } catch (err) {
+        mapDomainError(err);
+      }
+    },
+  );
+
+  app.post(
+    '/v1/products',
+    { preHandler: [authenticate, authorize('products.create')] },
+    async (request, reply) => {
+      const body = createProductSchema.parse(request.body);
+      try {
+        const product = await catalogService.createProduct({
+          shopId: shopId(request),
+          categoryId: body.categoryId ?? null,
+          name: body.name,
+          sku: body.sku ?? null,
+          sellingPricePaise: body.sellingPricePaise,
+          ...(body.barcodes ? { barcodes: body.barcodes } : {}),
+          ...(body.isPharmacy !== undefined ? { isPharmacy: body.isPharmacy } : {}),
+          ...(body.gstRatePercent !== undefined ? { gstRatePercent: body.gstRatePercent } : {}),
+          ...(body.hsnCode !== undefined ? { hsnCode: body.hsnCode } : {}),
+          ...(body.packSize !== undefined ? { packSize: body.packSize } : {}),
+          ...(body.medicine
+            ? {
+                medicine: {
+                  genericName: body.medicine.genericName ?? null,
+                  manufacturer: body.medicine.manufacturer ?? null,
+                  composition: body.medicine.composition ?? null,
+                  prescriptionRequired: body.medicine.prescriptionRequired ?? false,
+                  drugSchedule: body.medicine.drugSchedule ?? 'NONE',
+                },
+              }
+            : {}),
+        });
+        reply.status(201).send({ success: true, data: product, requestId: request.id });
+      } catch (err) {
+        mapDomainError(err);
+      }
+    },
+  );
+
+  app.patch(
+    '/v1/products/:id',
+    { preHandler: [authenticate, authorize('products.update')] },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const body = updateProductSchema.parse(request.body);
+      const updatedAt = new Date().toISOString();
+      try {
+        const patch: Parameters<typeof catalogRepo.updateProduct>[2] = {};
+        if (body.name !== undefined) patch.name = body.name;
+        if (body.sku !== undefined) patch.sku = body.sku;
+        if (body.categoryId !== undefined) patch.categoryId = body.categoryId;
+        if (body.sellingPricePaise !== undefined) patch.sellingPricePaise = body.sellingPricePaise;
+        // TODO: no web UI exists yet to edit gstRatePercent from the catalog admin screen —
+        // API-level support is complete and correct, wiring a form is future work.
+        if (body.gstRatePercent !== undefined) patch.gstRatePercent = body.gstRatePercent;
+        if (body.hsnCode !== undefined) patch.hsnCode = body.hsnCode;
+        if (body.packSize !== undefined) patch.packSize = body.packSize;
+        if (body.isActive !== undefined) patch.isActive = body.isActive;
+
+        const product = await catalogRepo.updateProduct(shopId(request), id, patch, updatedAt);
+        if (!product) throw new DomainError('NOT_FOUND', 'Product not found');
+        reply.send({ success: true, data: product, requestId: request.id });
+      } catch (err) {
+        mapDomainError(err);
+      }
+    },
+  );
+
+  // --- Batches ---
+  app.get(
+    '/v1/products/:productId/batches',
+    { preHandler: [authenticate, authorize('products.view')] },
+    async (request, reply) => {
+      const { productId } = request.params as { productId: string };
+      await catalogService.getProduct(shopId(request), productId);
+      const batches = await catalogService.listBatches(productId);
+      reply.send({ success: true, data: batches, requestId: request.id });
+    },
+  );
+
+  app.post(
+    '/v1/products/:productId/batches',
+    { preHandler: [authenticate, authorize('products.create')] },
+    async (request, reply) => {
+      const { productId } = request.params as { productId: string };
+      const body = createBatchSchema.parse(request.body);
+
+      await catalogService.getProduct(shopId(request), productId);
+
+      try {
+        const batch = await catalogService.createBatch({
+          productId,
+          batchNumber: body.batchNumber,
+          expiryDate: body.expiryDate,
+          purchasePricePaise: body.purchasePricePaise,
+          sellingPricePaise: body.sellingPricePaise,
+          mrpPaise: body.mrpPaise,
+          quantity: body.quantity,
+        });
+        reply.status(201).send({ success: true, data: batch, requestId: request.id });
+      } catch (err) {
+        mapDomainError(err);
+      }
+    },
+  );
+}
