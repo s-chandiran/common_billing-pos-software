@@ -15,11 +15,13 @@
     "db:migrate": "tsx src/infrastructure/database/migrate.ts",
     "db:seed": "tsx src/infrastructure/database/seed.ts",
     "import:invoice": "tsx scripts/import-invoice.ts",
-    "reset:invoice": "tsx scripts/reset-purchase-invoice.ts"
+    "reset:invoice": "tsx scripts/reset-purchase-invoice.ts",
+    "fix:stock-ledger": "tsx scripts/backfill-stock-ledger.ts"
   },
   "dependencies": {
     "@fastify/cors": "^10.0.2",
     "@fastify/multipart": "^10.1.1",
+    "@fastify/rate-limit": "^10.2.2",
     "@node-rs/argon2": "^2.0.2",
     "@retail-pos/domain-core": "*",
     "@retail-pos/domain-pharmacy": "*",

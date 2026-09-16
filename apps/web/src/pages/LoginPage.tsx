@@ -5,9 +5,10 @@ import { saveSession } from '../lib/session.js';
 
 interface LoginPageProps {
   onLoggedIn: (licenseWarning?: { daysRemaining: number; message: string }) => void;
+  onSignUp: () => void;
 }
 
-export function LoginPage({ onLoggedIn }: LoginPageProps) {
+export function LoginPage({ onLoggedIn, onSignUp }: LoginPageProps) {
   const [tenantCode, setTenantCode] = useState('');
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('admin123');
@@ -88,6 +89,18 @@ export function LoginPage({ onLoggedIn }: LoginPageProps) {
         <button type="submit" disabled={loading}>
           {loading ? 'Signing in…' : 'Sign in'}
         </button>
+
+        <p>
+          <a
+            href="#"
+            onClick={(e) => {
+              e.preventDefault();
+              onSignUp();
+            }}
+          >
+            New pharmacy? Start your 14-day free trial
+          </a>
+        </p>
       </form>
     </div>
   );

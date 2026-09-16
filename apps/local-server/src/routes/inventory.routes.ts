@@ -4,10 +4,11 @@ import { adjustmentSchema, openingStockSchema } from '@retail-pos/shared-validat
 import type { DatabaseConnection } from '../infrastructure/database/connection.js';
 import { isSessionRevoked } from '../infrastructure/database/repositories/auth.repository.js';
 import { SqliteInventoryRepository } from '../infrastructure/database/repositories/inventory.repository.js';
+import { SqlTenantRepository } from '../infrastructure/database/repositories/tenant.repository.js';
 import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
 import {
   authorize,
-  createAuthenticateMiddleware,
+  createProtectedPreHandlers,
   requireShopId,
 } from '../shared/middleware/auth.middleware.js';
 
@@ -20,9 +21,10 @@ export async function registerInventoryRoutes(
   const inventoryService = new InventoryService({ inventoryRepo });
 
   const tokenSigner = createTokenSigner(jwtSecret);
-  const authenticate = createAuthenticateMiddleware(
+  const protectedPreHandlers = createProtectedPreHandlers(
     (token) => tokenSigner.verifyAccessToken(token),
     (sessionId) => isSessionRevoked(db.db, sessionId),
+    new SqlTenantRepository(db.db),
   );
 
   const shopId = requireShopId;
@@ -30,7 +32,7 @@ export async function registerInventoryRoutes(
 
   app.get(
     '/v1/inventory/stock',
-    { preHandler: [authenticate, authorize('inventory.view')] },
+    { preHandler: [...protectedPreHandlers, authorize('inventory.view')] },
     async (request, reply) => {
       const stock = await inventoryService.listStock(shopId(request));
       reply.send({ success: true, data: stock, requestId: request.id });
@@ -39,7 +41,7 @@ export async function registerInventoryRoutes(
 
   app.get(
     '/v1/inventory/products/:productId/movements',
-    { preHandler: [authenticate, authorize('inventory.view')] },
+    { preHandler: [...protectedPreHandlers, authorize('inventory.view')] },
     async (request, reply) => {
       const { productId } = request.params as { productId: string };
       const movements = await inventoryService.listMovements(shopId(request), productId);
@@ -49,7 +51,7 @@ export async function registerInventoryRoutes(
 
   app.post(
     '/v1/inventory/opening-stock',
-    { preHandler: [authenticate, authorize('inventory.adjust')] },
+    { preHandler: [...protectedPreHandlers, authorize('inventory.adjust')] },
     async (request, reply) => {
       const body = openingStockSchema.parse(request.body);
       const movement = await inventoryService.addOpeningStock({
@@ -66,7 +68,7 @@ export async function registerInventoryRoutes(
 
   app.post(
     '/v1/inventory/adjustments',
-    { preHandler: [authenticate, authorize('inventory.adjust')] },
+    { preHandler: [...protectedPreHandlers, authorize('inventory.adjust')] },
     async (request, reply) => {
       const body = adjustmentSchema.parse(request.body);
       const movement = await inventoryService.adjustStock({
@@ -85,7 +87,7 @@ export async function registerInventoryRoutes(
   // Internal reconciliation endpoint — admin only via wildcard permission
   app.get(
     '/v1/inventory/products/:productId/reconcile',
-    { preHandler: [authenticate, authorize('inventory.view')] },
+    { preHandler: [...protectedPreHandlers, authorize('inventory.view')] },
     async (request, reply) => {
       const { productId } = request.params as { productId: string };
       const result = await inventoryService.reconcileProduct(shopId(request), productId);

@@ -411,7 +411,11 @@ export class SqliteSalesRepository implements SalesRepository {
         }
 
         if (commit.isFullReturn) {
-          await tx.run(`UPDATE sales SET status = 'CANCELLED' WHERE id = ?`, request.saleId);
+          await tx.run(
+            `UPDATE sales SET status = 'CANCELLED' WHERE id = ? AND shop_id = ?`,
+            request.saleId,
+            request.shopId,
+          );
         }
 
         const result: ReturnSaleResult = {
@@ -500,7 +504,11 @@ export class SqliteSalesRepository implements SalesRepository {
           });
         }
 
-        await tx.run(`UPDATE sales SET status = 'VOID' WHERE id = ?`, request.saleId);
+        await tx.run(
+          `UPDATE sales SET status = 'VOID' WHERE id = ? AND shop_id = ?`,
+          request.saleId,
+          request.shopId,
+        );
 
         const result: VoidSaleResult = {
           id: voidId,
@@ -689,8 +697,11 @@ export class SqliteSalesRepository implements SalesRepository {
           selling_price_paise: number;
           mrp_paise: number;
         }>(
+          // FOR UPDATE: lock candidate batches so two concurrent sales can't both read the same
+          // batch as available and one lose to a late, generic INSUFFICIENT_STOCK at allocation
+          // time — the second transaction now queues here instead of racing recordStockMovement.
           `SELECT id, product_id, batch_number, expiry_date, quantity, selling_price_paise, mrp_paise
-           FROM product_batches WHERE shop_id = ? AND product_id = ?`,
+           FROM product_batches WHERE shop_id = ? AND product_id = ? FOR UPDATE`,
           request.shopId,
           productId,
         );

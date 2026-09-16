@@ -41,7 +41,8 @@ export type ErrorCode =
   | 'LICENSE_INVALID'
   | 'NO_ACTIVE_TERMINAL'
   | 'AMBIGUOUS_USER_SHOP'
-  | 'SYSTEM_TENANT_PROTECTED';
+  | 'SYSTEM_TENANT_PROTECTED'
+  | 'TRIAL_NOT_RENEWABLE';
 
 export interface ApiErrorBody {
   code: ErrorCode;

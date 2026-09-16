@@ -8,12 +8,6 @@ interface CreateTenantPageProps {
   onCancel: () => void;
 }
 
-function oneYearFromNow(): string {
-  const d = new Date();
-  d.setFullYear(d.getFullYear() + 1);
-  return d.toISOString();
-}
-
 export function CreateTenantPage({ onCreated, onCancel }: CreateTenantPageProps) {
   const [tenantCode, setTenantCode] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -40,7 +34,6 @@ export function CreateTenantPage({ onCreated, onCancel }: CreateTenantPageProps)
         contactEmail: contactEmail || null,
         adminUsername,
         adminPassword,
-        licenseExpiresAt: oneYearFromNow(),
       });
       onCreated(tenant.id);
     } catch (err) {
@@ -62,6 +55,9 @@ export function CreateTenantPage({ onCreated, onCancel }: CreateTenantPageProps)
   return (
     <div style={{ padding: 24, maxWidth: 480 }}>
       <h1 style={{ fontSize: 20 }}>New tenant</h1>
+      <p style={{ fontSize: 13, color: '#64748b' }}>
+        Every new tenant starts on a 14-day free trial license, issued automatically.
+      </p>
       <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         {field('Pharmacy Code (e.g. APOLLO001)', tenantCode, setTenantCode)}
         {field('Pharmacy Name', displayName, setDisplayName)}

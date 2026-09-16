@@ -43,6 +43,12 @@ export interface Product {
    * Pharmacy: sum of non-expired batch quantities. Other products: inventory_balances.
    */
   availableQuantity?: number;
+  /**
+   * Lifetime units ever added to stock (sum of positive stock_movements —
+   * opening stock, purchases, adjustments in, transfers in, sale returns).
+   * Compare against availableQuantity to see how much has been sold/used.
+   */
+  totalReceivedQuantity?: number;
   createdAt: string;
   updatedAt: string;
 }

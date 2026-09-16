@@ -17,11 +17,16 @@ import { ProductQrLabel } from '../../components/ProductQrLabel.js';
 const PAGE_SIZE = 10;
 
 // Phase 1 of import: every row is inserted as a new product with these
-// defaults so Confirm can run without manual matching/unit decisions.
-// Editing these per row is a separate, later task.
+// defaults so Confirm can run without manual matching decisions. Purchase
+// unit/base unit/pack size/purchase cost are editable per row (see
+// ReviewRow) — these are just the starting values before a reviewer corrects
+// them against the real invoice/product.
 const DEFAULT_PURCHASE_UNIT: PurchaseUnit = 'UNIT';
 const DEFAULT_BASE_UNIT: PurchaseBaseUnit = 'UNIT';
 const DEFAULT_PACK_SIZE = 1;
+
+const PURCHASE_UNITS: PurchaseUnit[] = ['STRIP', 'BOTTLE', 'BOX', 'TUBE', 'SACHET', 'UNIT'];
+const PURCHASE_BASE_UNITS: PurchaseBaseUnit[] = ['TABLET', 'ML', 'G', 'CAPSULE', 'UNIT'];
 
 interface PurchaseImportReviewPageProps {
   importId: string;
@@ -80,6 +85,7 @@ export function PurchaseImportReviewPage({ importId, onBack }: PurchaseImportRev
   const [status, setStatus] = useState<string | null>(null);
   const [page, setPage] = useState(0);
   const [editingIds, setEditingIds] = useState<Set<string>>(new Set());
+  const [showLabels, setShowLabels] = useState(false);
 
   useEffect(() => {
     if (!token) return;
@@ -88,6 +94,7 @@ export function PurchaseImportReviewPage({ importId, onBack }: PurchaseImportRev
         setView(invoice);
         setItems(invoice.items.map(withImportDefaults));
         setPage(0);
+        setShowLabels(false);
       })
       .catch((err) => setError(err instanceof ApiError ? err.message : 'Failed to load invoice'))
       .finally(() => setLoading(false));
@@ -111,10 +118,25 @@ export function PurchaseImportReviewPage({ importId, onBack }: PurchaseImportRev
     | 'saleRatePaise'
     | 'quantity'
     | 'cgstPercent'
-    | 'sgstPercent';
+    | 'sgstPercent'
+    | 'purchaseUnit'
+    | 'baseUnit'
+    | 'packSize'
+    | 'purchaseCostPaise';
 
   function editReviewField(id: string, patch: Partial<Pick<PurchaseInvoiceItemView, EditableField>>) {
-    setItems((current) => current.map((item) => (item.id === id ? { ...item, ...patch } : item)));
+    setItems((current) =>
+      current.map((item) => {
+        if (item.id !== id) return item;
+        const next = { ...item, ...patch };
+        // quantity/packSize both drive baseQuantity — keep it in sync with
+        // whichever one just changed, same as withImportDefaults on load.
+        if ('quantity' in patch || 'packSize' in patch) {
+          next.baseQuantity = next.quantity * (next.packSize ?? 0);
+        }
+        return next;
+      }),
+    );
     setStatus(null);
   }
 
@@ -234,6 +256,7 @@ export function PurchaseImportReviewPage({ importId, onBack }: PurchaseImportRev
       setView(refreshed);
       setItems(refreshed.items.map(withImportDefaults));
       setEditingIds(new Set());
+      setShowLabels(false);
     } catch (err) {
       setError(err instanceof ApiError || err instanceof Error ? err.message : 'Confirm failed');
     } finally {
@@ -275,6 +298,11 @@ export function PurchaseImportReviewPage({ importId, onBack }: PurchaseImportRev
               </button>
             </>
           ) : null}
+          {confirmed && printLabelItems.length > 0 ? (
+            <button type="button" className="ghost" onClick={() => setShowLabels((current) => !current)}>
+              {showLabels ? 'Hide QR labels' : 'Print QR labels'}
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -302,7 +330,7 @@ export function PurchaseImportReviewPage({ importId, onBack }: PurchaseImportRev
       {error ? <p className="error">{error}</p> : null}
       {status ? <p className="status">{status}</p> : null}
 
-      {printLabelItems.length > 0 ? (
+      {showLabels && printLabelItems.length > 0 ? (
         <section className="panel">
           <h3>QR labels for imported items</h3>
           <p className="muted">Print these and stick them on the pack. Scan at Counter to add the item.</p>
@@ -331,6 +359,10 @@ export function PurchaseImportReviewPage({ importId, onBack }: PurchaseImportRev
                 <th>MRP (Pack)</th>
                 <th>Sale Rate</th>
                 <th>Quantity</th>
+                <th>Purchase Unit</th>
+                <th>Base Unit</th>
+                <th>Pack Size</th>
+                <th>Purchase Cost</th>
                 <th>Amount</th>
                 <th>Taxable Amount</th>
                 <th>CGST %</th>
@@ -360,6 +392,10 @@ export function PurchaseImportReviewPage({ importId, onBack }: PurchaseImportRev
                 {/* Spans S No .. Sale Rate, including the 4 catalog-snapshot columns. */}
                 <td colSpan={11}>Total — all {items.length} rows ({totals.ok} OK, {totals.review} review)</td>
                 <td>{totals.quantity}</td>
+                <td />
+                <td />
+                <td />
+                <td />
                 <td>{rupees(totals.amountPaise)}</td>
                 <td>{rupees(totals.taxablePaise)}</td>
                 <td />
@@ -427,7 +463,19 @@ function ReviewRow({
     patch: Partial<
       Pick<
         PurchaseInvoiceItemView,
-        'productName' | 'hsnCode' | 'batchNo' | 'expDate' | 'mrpPaise' | 'saleRatePaise' | 'quantity' | 'cgstPercent' | 'sgstPercent'
+        | 'productName'
+        | 'hsnCode'
+        | 'batchNo'
+        | 'expDate'
+        | 'mrpPaise'
+        | 'saleRatePaise'
+        | 'quantity'
+        | 'cgstPercent'
+        | 'sgstPercent'
+        | 'purchaseUnit'
+        | 'baseUnit'
+        | 'packSize'
+        | 'purchaseCostPaise'
       >
     >,
   ) => void;
@@ -537,6 +585,72 @@ function ReviewRow({
           />
         ) : (
           item.quantity
+        )}
+      </td>
+      <td>
+        {editing ? (
+          <select
+            value={item.purchaseUnit ?? ''}
+            disabled={disabled}
+            aria-label="Purchase unit"
+            onChange={(e) => onEditField({ purchaseUnit: e.target.value as PurchaseUnit })}
+          >
+            {PURCHASE_UNITS.map((unit) => (
+              <option key={unit} value={unit}>
+                {unit}
+              </option>
+            ))}
+          </select>
+        ) : (
+          (item.purchaseUnit ?? '—')
+        )}
+      </td>
+      <td>
+        {editing ? (
+          <select
+            value={item.baseUnit ?? ''}
+            disabled={disabled}
+            aria-label="Base unit"
+            onChange={(e) => onEditField({ baseUnit: e.target.value as PurchaseBaseUnit })}
+          >
+            {PURCHASE_BASE_UNITS.map((unit) => (
+              <option key={unit} value={unit}>
+                {unit}
+              </option>
+            ))}
+          </select>
+        ) : (
+          (item.baseUnit ?? '—')
+        )}
+      </td>
+      <td>
+        {editing ? (
+          <input
+            type="number"
+            step="1"
+            min="1"
+            value={item.packSize ?? ''}
+            disabled={disabled}
+            aria-label="Pack size"
+            onChange={(e) => onEditField({ packSize: Math.max(1, Math.round(Number(e.target.value) || 1)) })}
+          />
+        ) : (
+          (item.packSize ?? '—')
+        )}
+      </td>
+      <td>
+        {editing ? (
+          <input
+            type="number"
+            step="0.01"
+            min="0"
+            value={rupees(item.purchaseCostPaise)}
+            disabled={disabled}
+            aria-label="Purchase cost"
+            onChange={(e) => onEditField({ purchaseCostPaise: Math.max(0, rupeesToPaise(e.target.value)) })}
+          />
+        ) : (
+          rupees(item.purchaseCostPaise)
         )}
       </td>
       <td>{rupees(item.amountPaise)}</td>

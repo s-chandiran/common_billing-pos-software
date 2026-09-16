@@ -8,10 +8,11 @@ import {
 import type { DatabaseConnection } from '../infrastructure/database/connection.js';
 import { isSessionRevoked } from '../infrastructure/database/repositories/auth.repository.js';
 import { MysqlCustomersRepository } from '../infrastructure/database/repositories/customers.repository.js';
+import { SqlTenantRepository } from '../infrastructure/database/repositories/tenant.repository.js';
 import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
 import {
   authorize,
-  createAuthenticateMiddleware,
+  createProtectedPreHandlers,
   requireShopId,
 } from '../shared/middleware/auth.middleware.js';
 
@@ -31,16 +32,17 @@ export async function registerCustomersRoutes(
   const customersService = new CustomersService({ customersRepo });
 
   const tokenSigner = createTokenSigner(jwtSecret);
-  const authenticate = createAuthenticateMiddleware(
+  const protectedPreHandlers = createProtectedPreHandlers(
     (token) => tokenSigner.verifyAccessToken(token),
     (sessionId) => isSessionRevoked(db.db, sessionId),
+    new SqlTenantRepository(db.db),
   );
 
   const shopId = requireShopId;
 
   app.get(
     '/v1/customers',
-    { preHandler: [authenticate, authorize(CAN_VIEW)] },
+    { preHandler: [...protectedPreHandlers, authorize(CAN_VIEW)] },
     async (request, reply) => {
       const query = customerSearchSchema.parse(request.query);
       const customers = await customersService.listCustomers(shopId(request), {
@@ -54,7 +56,7 @@ export async function registerCustomersRoutes(
 
   app.get(
     '/v1/customers/:id',
-    { preHandler: [authenticate, authorize(CAN_VIEW)] },
+    { preHandler: [...protectedPreHandlers, authorize(CAN_VIEW)] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const customer = await customersService.getCustomer(shopId(request), id);
@@ -64,7 +66,7 @@ export async function registerCustomersRoutes(
 
   app.post(
     '/v1/customers',
-    { preHandler: [authenticate, authorize(CAN_WRITE)] },
+    { preHandler: [...protectedPreHandlers, authorize(CAN_WRITE)] },
     async (request, reply) => {
       const body = createCustomerSchema.parse(request.body);
       const customer = await customersService.createCustomer({
@@ -82,7 +84,7 @@ export async function registerCustomersRoutes(
 
   app.patch(
     '/v1/customers/:id',
-    { preHandler: [authenticate, authorize(CAN_WRITE)] },
+    { preHandler: [...protectedPreHandlers, authorize(CAN_WRITE)] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const body = updateCustomerSchema.parse(request.body);
@@ -105,7 +107,7 @@ export async function registerCustomersRoutes(
   // customer could never be hard-deleted. See migration 021.
   app.delete(
     '/v1/customers/:id',
-    { preHandler: [authenticate, authorize(CAN_WRITE)] },
+    { preHandler: [...protectedPreHandlers, authorize(CAN_WRITE)] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const customer = await customersService.deleteCustomer(shopId(request), id);

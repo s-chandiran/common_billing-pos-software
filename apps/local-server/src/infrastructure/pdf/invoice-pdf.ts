@@ -1,15 +1,20 @@
 import PdfPrinter from 'pdfmake';
 import { formatPaise } from '@retail-pos/shared-utils';
 import { buildHeaderLines, DEFAULT_RECEIPT_HEADER, type ReceiptHeaderConfig } from '../receipt/header-config.js';
+import { INVOICE_FONT, invoiceFonts } from './pdf-fonts.js';
 
-const fonts = {
-  Helvetica: {
-    normal: 'Helvetica',
-    bold: 'Helvetica-Bold',
-    italics: 'Helvetica-Oblique',
-    bolditalics: 'Helvetica-BoldOblique',
-  },
-};
+/**
+ * Amounts inside the item table and the GST summary print as bare numbers —
+ * `360.60`, not `₹360.60` — exactly like the reference pharmacy bill. Two
+ * reasons, both load-bearing: a currency symbol repeated 60 times on a bill
+ * carries no information, and dropping it gives every money column a character
+ * back, which is width the Medicine Name column gets instead. The symbol is
+ * kept where an amount is read on its own: the meta grid's Total Amount, the
+ * totals block, and the savings line.
+ */
+function amount(paise: number): string {
+  return formatPaise(paise, '');
+}
 
 export interface InvoicePdfShop {
   name: string;
@@ -95,10 +100,15 @@ function wrappableName(name: string): string {
     .join('');
 }
 
+// Always rendered in IST regardless of the server process's own timezone
+// (e.g. a Docker container defaulting to UTC) — without an explicit
+// `timeZone`, `toLocaleString` falls back to the host's local zone, which
+// silently shifted every printed bill's time off the actual India sale time.
 function formatDateTime(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
     day: '2-digit',
     month: 'short',
     year: 'numeric',
@@ -179,15 +189,21 @@ function buildHeaderBlock(shop: InvoicePdfShop, cfg: ReceiptHeaderConfig): unkno
  * Settings can switch off. Empty patient fields print as "-" rather than
  * collapsing, so the grid keeps its shape across bills.
  */
+function hasPatientData(patient: InvoicePdfPatient): boolean {
+  return Boolean(patient.name || patient.age !== null || patient.address || patient.phone || patient.doctorName);
+}
+
 function buildMetaGrid(bill: InvoicePdfBill, patient: InvoicePdfPatient, totals: InvoicePdfTotals, cfg: ReceiptHeaderConfig): unknown {
   const cell = (label: string, value: string, emphasise = false) => [
     { text: label, style: 'metaLabel' },
     { text: value, style: emphasise ? 'metaValueStrong' : 'metaValue' },
   ];
 
+  const showPatientBlock = cfg.showPatientBlock && hasPatientData(patient);
+
   const rows = [
     [...cell('Bill No.', bill.invoiceNumber), ...cell('Order Date', formatDateTime(bill.createdAt))],
-    ...(cfg.showPatientBlock
+    ...(showPatientBlock
       ? [
           [...cell('Patient Name', patient.name ?? '-'), ...cell('Patient Contact Number', patient.phone ?? '-')],
           [
@@ -237,7 +253,6 @@ export async function buildInvoicePdf(data: InvoicePdfData): Promise<Buffer> {
     [
       { text: '#', style: 'tableHeader' },
       { text: 'Medicine Name', style: 'tableHeader' },
-      { text: 'HSN', style: 'tableHeader' },
       { text: 'MRP', style: 'tableHeader' },
       { text: 'Qty', style: 'tableHeader' },
       { text: 'Price/Strip', style: 'tableHeader' },
@@ -253,21 +268,19 @@ export async function buildInvoicePdf(data: InvoicePdfData): Promise<Buffer> {
     itemTableBody.push([
       { text: String(index + 1) },
       { text: wrappableName(item.productName), noWrap: false },
-      { text: item.hsnCode ?? '-', alignment: 'center' },
-      { text: formatPaise(item.mrpPaise), alignment: 'right' },
+      { text: amount(item.mrpPaise), alignment: 'right' },
       { text: String(item.quantity), alignment: 'center' },
-      { text: formatPaise(item.unitPricePaise), alignment: 'right' },
+      { text: amount(item.unitPricePaise), alignment: 'right' },
       { text: item.cgstRatePercent.toFixed(1), alignment: 'right' },
-      { text: formatPaise(item.cgstPaise), alignment: 'right' },
+      { text: amount(item.cgstPaise), alignment: 'right' },
       { text: item.sgstRatePercent.toFixed(1), alignment: 'right' },
-      { text: formatPaise(item.sgstPaise), alignment: 'right' },
-      { text: formatPaise(item.lineTotalPaise), alignment: 'right' },
+      { text: amount(item.sgstPaise), alignment: 'right' },
+      { text: amount(item.lineTotalPaise), alignment: 'right' },
     ]);
-    const packBit = item.packSize ? `    Pack: ${item.packSize}` : '';
     itemTableBody.push([
       {
-        text: `Batch: ${item.batchNumber ?? '-'}    Exp: ${item.expiryDate ?? '-'}${packBit}`,
-        colSpan: 11,
+        text: `Batch: ${item.batchNumber ?? '-'}    Exp: ${item.expiryDate ?? '-'}`,
+        colSpan: 10,
         fontSize: 8,
         italics: true,
         color: '#555555',
@@ -281,12 +294,22 @@ export async function buildInvoicePdf(data: InvoicePdfData): Promise<Buffer> {
       {},
       {},
       {},
-      {},
     ]);
   });
 
   const docDefinition = {
-    defaultStyle: { font: 'Helvetica', fontSize: 9, color: INK },
+    defaultStyle: { font: INVOICE_FONT, fontSize: 9, color: INK },
+    // Bills run to several sheets once a basket is large, and a loose sheet has
+    // to be placeable — "Page 2 of 4" plus the bill number is what makes that
+    // possible. pdfmake resolves pageCount only after layout, so this has to be
+    // a footer function rather than content.
+    footer: (currentPage: number, pageCount: number) => ({
+      columns: [
+        { text: bill.invoiceNumber, style: 'pageFoot' },
+        { text: `Page ${currentPage} of ${pageCount}`, style: 'pageFoot', alignment: 'right' },
+      ],
+      margin: [40, 8, 40, 0],
+    }),
     styles: {
       shopName: { fontSize: 15, bold: true, color: INK },
       tagline: { fontSize: 9, color: MUTED, margin: [0, 1, 0, 0] },
@@ -301,6 +324,7 @@ export async function buildInvoicePdf(data: InvoicePdfData): Promise<Buffer> {
       metaValueStrong: { fontSize: 11, bold: true, color: ACCENT },
       sectionTitle: { fontSize: 10, bold: true },
       tableHeader: { bold: true, fillColor: '#eeeeee' },
+      pageFoot: { fontSize: 7.5, color: MUTED },
     },
     content: [
       ...buildHeaderBlock(shop, headerConfig),
@@ -313,10 +337,30 @@ export async function buildInvoicePdf(data: InvoicePdfData): Promise<Buffer> {
         // of shredding them down the column.
         table: {
           headerRows: 1,
-          widths: [14, '*', 30, 36, 20, 40, 24, 36, 24, 36, 42],
+          // Sized to the widest realistic value each column holds (Sub Total
+          // must fit `99999.99` at 8pt without wrapping); everything left over
+          // goes to Medicine Name.
+          widths: [13, '*', 38, 17, 38, 20, 33, 20, 33, 42],
           body: itemTableBody,
         },
-        layout: 'lightHorizontalLines',
+        layout: {
+          // Each medicine occupies two body rows — the priced line and the
+          // Batch/Exp/Pack line under it. Suppressing the rule *above* a batch
+          // row (body rows go header=0, item=1, batch=2, item=3, batch=4 …)
+          // binds the pair into one visible block, so a wrapped product name
+          // can no longer be misread as belonging to the batch above it.
+          hLineWidth: (i: number) => (i > 0 && i % 2 === 0 ? 0 : 0.5),
+          vLineWidth: () => 0.5,
+          hLineColor: () => RULE,
+          vLineColor: () => RULE,
+          // Tighter gutters than pdfmake's 4pt default: the eight numeric
+          // columns each hand 2pt back to Medicine Name, which is the only
+          // flexible column, so long tablet names wrap over fewer lines.
+          paddingLeft: () => 3,
+          paddingRight: () => 3,
+          paddingTop: () => 2,
+          paddingBottom: () => 2,
+        },
         fontSize: 8,
         margin: [0, 10, 0, 10],
       },
@@ -328,8 +372,8 @@ export async function buildInvoicePdf(data: InvoicePdfData): Promise<Buffer> {
               table: {
                 widths: ['*', 'auto'],
                 body: [
-                  ['Total MRP', { text: formatPaise(totals.mrpTotalPaise), alignment: 'right' }],
-                  ['Discount / Savings', { text: formatPaise(discountPaise), alignment: 'right' }],
+                  ['Total MRP', { text: amount(totals.mrpTotalPaise), alignment: 'right' }],
+                  ['Discount / Savings', { text: amount(discountPaise), alignment: 'right' }],
                   [
                     { text: 'Total', bold: true },
                     { text: formatPaise(totals.totalPaise), alignment: 'right', bold: true },
@@ -358,15 +402,20 @@ export async function buildInvoicePdf(data: InvoicePdfData): Promise<Buffer> {
               { text: 'SGST Amount', style: 'tableHeader' },
             ],
             [
-              formatPaise(totals.taxableTotalPaise),
+              amount(totals.taxableTotalPaise),
               { text: `${gstRatePercent(totals.cgstTotalPaise, totals.taxableTotalPaise)} %`, alignment: 'right' },
-              { text: formatPaise(totals.cgstTotalPaise), alignment: 'right' },
+              { text: amount(totals.cgstTotalPaise), alignment: 'right' },
               { text: `${gstRatePercent(totals.sgstTotalPaise, totals.taxableTotalPaise)} %`, alignment: 'right' },
-              { text: formatPaise(totals.sgstTotalPaise), alignment: 'right' },
+              { text: amount(totals.sgstTotalPaise), alignment: 'right' },
             ],
           ],
         },
-        layout: 'lightHorizontalLines',
+        layout: {
+          hLineWidth: () => 0.5,
+          vLineWidth: () => 0.5,
+          hLineColor: () => RULE,
+          vLineColor: () => RULE,
+        },
       },
       discountPaise > 0
         ? {
@@ -388,7 +437,8 @@ export async function buildInvoicePdf(data: InvoicePdfData): Promise<Buffer> {
     ],
   };
 
-  const printer = new PdfPrinter(fonts);
+  // Buffers, not paths — see the FontDictionary note in pdf-fonts.ts.
+  const printer = new PdfPrinter(invoiceFonts() as unknown as ConstructorParameters<typeof PdfPrinter>[0]);
   const pdfDoc = printer.createPdfKitDocument(docDefinition);
 
   return await new Promise<Buffer>((resolve, reject) => {

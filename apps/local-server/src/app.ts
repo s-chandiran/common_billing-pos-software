@@ -1,5 +1,6 @@
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
+import rateLimit from '@fastify/rate-limit';
 import { loadConfig } from './config/index.js';
 import { createDatabaseConnection } from './infrastructure/database/connection.js';
 import { runMigrations } from './infrastructure/database/migrate.js';
@@ -51,6 +52,8 @@ export async function buildApp() {
     credentials: true,
   });
   await app.register(import('@fastify/multipart'), { limits: { fileSize: 10 * 1024 * 1024 } });
+  // global: false — only routes that opt in via `{ config: { rateLimit: {...} } }` are throttled.
+  await app.register(rateLimit, { global: false });
 
   registerErrorHandler(app);
 

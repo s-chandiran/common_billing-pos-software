@@ -353,6 +353,11 @@ export class PurchasesRepository {
 
         if (!productId) throw new Error('VALIDATION_ERROR:product is required');
 
+        // Bounded rounding (≤0.5 paise per base unit), not float drift: a per-unit paise value
+        // can't always divide the pack cost exactly. `purchase_invoice_items.purchase_cost_paise`
+        // (below) keeps the exact, authoritative pack-level amount — treat that column, not
+        // cost_per_base_unit_paise * base_quantity, as the source of truth for invoice totals
+        // and financial reconciliation.
         const costPerBase = Math.round(item.purchaseCostPaise / item.packSize);
         const mrpPerBase = Math.round(item.mrpPaise / item.packSize);
         const baseQuantity = item.quantity * item.packSize;

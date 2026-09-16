@@ -77,6 +77,56 @@ export interface SessionRepository {
   touch(sessionId: string, lastUsedAt: string): Promise<void>;
 }
 
+export interface PasswordResetTokenRecord {
+  id: string;
+  userId: string;
+  tokenHash: string;
+  expiresAt: string;
+  usedAt: string | null;
+  createdAt: string;
+}
+
+export interface CreatePasswordResetTokenInput {
+  id: string;
+  userId: string;
+  tokenHash: string;
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface PasswordResetTokenRepository {
+  create(token: CreatePasswordResetTokenInput): Promise<void>;
+  /** Reads the token row and holds it for the rest of the caller's transaction,
+   *  so two concurrent redemptions of one token serialize instead of both
+   *  passing the used_at check. */
+  findByTokenHashForUpdate(tokenHash: string): Promise<PasswordResetTokenRecord | null>;
+  markUsed(id: string, usedAt: string): Promise<void>;
+  /** Issuing a new token invalidates the user's earlier unused ones. */
+  invalidateUnusedForUser(userId: string, usedAt: string): Promise<void>;
+}
+
+/** The repositories that must participate in one transaction together. Handed
+ *  out by TransactionRunner.run(), all backed by the same transaction-bound
+ *  executor. */
+export interface AuthUnitOfWork {
+  users: UserRepository;
+  sessions: SessionRepository;
+  passwordResets: PasswordResetTokenRepository;
+}
+
+/** Lets this layer say "run these repository calls as one atomic unit" without
+ *  knowing what the database is. The implementation (and every mention of
+ *  MySQL, pools and transactions) lives in the server package — domain-core
+ *  must never import a driver.
+ *
+ *  The caller owns the transaction boundary: repository methods and
+ *  provisioning helpers invoked inside run() must never open one of their own,
+ *  or work that is meant to commit together ends up split across transactions
+ *  (e.g. a pharmacy provisioned successfully whose signup then failed). */
+export interface TransactionRunner {
+  run<T>(fn: (uow: AuthUnitOfWork) => Promise<T>): Promise<T>;
+}
+
 export interface TokenSigner {
   signAccessToken(payload: AccessTokenPayload): string;
   verifyAccessToken(token: string): AccessTokenPayload | null;

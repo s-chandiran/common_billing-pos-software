@@ -12,6 +12,7 @@ import {
 import type { DatabaseConnection } from '../infrastructure/database/connection.js';
 import { isSessionRevoked } from '../infrastructure/database/repositories/auth.repository.js';
 import { SqliteSalesRepository } from '../infrastructure/database/repositories/sales.repository.js';
+import { SqlTenantRepository } from '../infrastructure/database/repositories/tenant.repository.js';
 import { hashReturnRequest, hashSaleRequest, hashVoidRequest } from '../infrastructure/sales/request-hash.js';
 import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
 import { getShopSettings } from '../application/settings.service.js';
@@ -21,7 +22,7 @@ import { buildReceiptHtml } from '../infrastructure/receipt/receipt-html.js';
 import { AppError } from '../shared/errors/app-error.js';
 import {
   authorize,
-  createAuthenticateMiddleware,
+  createProtectedPreHandlers,
   requireShopId,
   requireTerminalId,
 } from '../shared/middleware/auth.middleware.js';
@@ -72,9 +73,10 @@ export async function registerSalesRoutes(
   });
 
   const tokenSigner = createTokenSigner(jwtSecret);
-  const authenticate = createAuthenticateMiddleware(
+  const protectedPreHandlers = createProtectedPreHandlers(
     (token) => tokenSigner.verifyAccessToken(token),
     (sessionId) => isSessionRevoked(db.db, sessionId),
+    new SqlTenantRepository(db.db),
   );
 
   // Bill list behind the Sales screen. Gated on `sales.view` — the same
@@ -83,7 +85,7 @@ export async function registerSalesRoutes(
   // reports.view, and must still be able to reprint their own bills).
   app.get(
     '/v1/sales',
-    { preHandler: [authenticate, authorize('sales.view')] },
+    { preHandler: [...protectedPreHandlers, authorize('sales.view')] },
     async (request, reply) => {
       const query = saleSearchSchema.parse(request.query);
       const { rows, total } = await salesRepo.listSales(requireShopId(request), {
@@ -105,7 +107,7 @@ export async function registerSalesRoutes(
 
   app.post(
     '/v1/sales',
-    { preHandler: [authenticate, authorize('sales.create')] },
+    { preHandler: [...protectedPreHandlers, authorize('sales.create')] },
     async (request, reply) => {
       const body = createSaleSchema.parse(request.body);
       const requestHash = hashSaleRequest(body);
@@ -137,7 +139,7 @@ export async function registerSalesRoutes(
 
   app.post(
     '/v1/sales/:id/returns',
-    { preHandler: [authenticate, authorize('sales.return')] },
+    { preHandler: [...protectedPreHandlers, authorize('sales.return')] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const body = createReturnSchema.parse(request.body);
@@ -159,7 +161,7 @@ export async function registerSalesRoutes(
 
   app.post(
     '/v1/sales/:id/void',
-    { preHandler: [authenticate, authorize('sales.void')] },
+    { preHandler: [...protectedPreHandlers, authorize('sales.void')] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const body = voidSaleSchema.parse(request.body);
@@ -235,7 +237,7 @@ export async function registerSalesRoutes(
 
   app.get(
     '/v1/sales/:id/invoice.pdf',
-    { preHandler: [authenticate, authorize('sales.view')] },
+    { preHandler: [...protectedPreHandlers, authorize('sales.view')] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const { download } = request.query as { download?: string };
@@ -259,7 +261,7 @@ export async function registerSalesRoutes(
   // stays the download/archive format.
   app.get(
     '/v1/sales/:id/invoice.html',
-    { preHandler: [authenticate, authorize('sales.view')] },
+    { preHandler: [...protectedPreHandlers, authorize('sales.view')] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const view = await loadInvoiceView(requireShopId(request), id);
@@ -271,7 +273,7 @@ export async function registerSalesRoutes(
   // The 80mm thermal-roll slip — a different document, for roll printers.
   app.get(
     '/v1/sales/:id/receipt.html',
-    { preHandler: [authenticate, authorize('sales.view')] },
+    { preHandler: [...protectedPreHandlers, authorize('sales.view')] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const view = await loadInvoiceView(requireShopId(request), id);

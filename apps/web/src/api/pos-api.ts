@@ -171,6 +171,25 @@ export function login(tenantCode: string, username: string, password: string) {
   });
 }
 
+export interface SignupInput {
+  tenantCode: string;
+  displayName: string;
+  adminUsername: string;
+  adminPassword: string;
+  contactName?: string | undefined;
+  contactPhone?: string | undefined;
+  contactEmail?: string | undefined;
+}
+
+/** Self-service pharmacy signup — returns the same shape as login() since the
+ *  new pharmacy is logged straight in on success. */
+export function signup(input: SignupInput) {
+  return apiRequest<LoginResult>('/v1/auth/signup', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
 export function searchProducts(
   token: string,
   params: { q?: string; barcode?: string; limit?: number },
@@ -228,6 +247,10 @@ export interface CatalogProduct {
   hsnCode?: string | null;
   packSize?: string | null;
   barcodes: string[];
+  /** Units currently sellable (non-expired batch stock for pharmacy, inventory_balances otherwise). */
+  availableQuantity?: number;
+  /** Lifetime units ever added to stock (purchases, opening stock, adjustments in, returns). */
+  totalReceivedQuantity?: number;
 }
 
 export interface PharmacyImportLineInput {
@@ -272,6 +295,23 @@ export function getDashboardAnalytics(token: string) {
 
 export function listProducts(token: string) {
   return apiRequest<CatalogProduct[]>('/v1/products', { token });
+}
+
+export interface ProductBatch {
+  id: string;
+  productId: string;
+  batchNumber: string;
+  expiryDate: string;
+  purchasePricePaise: number;
+  sellingPricePaise: number;
+  mrpPaise: number;
+  quantity: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function listProductBatches(token: string, productId: string) {
+  return apiRequest<ProductBatch[]>(`/v1/products/${productId}/batches`, { token });
 }
 
 export interface UpdateProductInput {

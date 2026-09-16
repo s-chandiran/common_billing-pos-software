@@ -1,6 +1,7 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { hasPermission, type AccessTokenPayload } from '@retail-pos/domain-core';
+import { hasPermission, type AccessTokenPayload, type TenantRepository } from '@retail-pos/domain-core';
 import { AppError } from '../errors/app-error.js';
+import { createLicenseGuardMiddleware } from './license-guard.middleware.js';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -30,6 +31,20 @@ export function createAuthenticateMiddleware(
 
     request.auth = payload;
   };
+}
+
+/** For POS-protected routes only: authenticate() followed by the per-request
+ *  license guard (see license-guard.middleware.ts). Never apply this to
+ *  /v1/admin/* (the SYSTEM tenant already skips license checks by design)
+ *  or /v1/auth/* (login/refresh already run the full evaluateLicense() check
+ *  themselves — adding this here would double-check and could reject a
+ *  request for a reason login() already reports with a friendlier message). */
+export function createProtectedPreHandlers(
+  verifyAccessToken: (token: string) => AccessTokenPayload | null,
+  isSessionRevoked: (sessionId: string) => Promise<boolean>,
+  tenantRepo: TenantRepository,
+) {
+  return [createAuthenticateMiddleware(verifyAccessToken, isSessionRevoked), createLicenseGuardMiddleware(tenantRepo)];
 }
 
 /** The caller's shop, or a hard 401. Never fall back to a literal shop id here:

@@ -42,6 +42,8 @@ export function PosPage() {
   const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [lastInvoice, setLastInvoice] = useState<string | null>(null);
   const [lastSaleId, setLastSaleId] = useState<string | null>(null);
+  const [lastTotalPaise, setLastTotalPaise] = useState<number | null>(null);
+  const [paymentModalOpen, setPaymentModalOpen] = useState(false);
   const [receiptBusy, setReceiptBusy] = useState<'print' | 'pdf' | null>(null);
   const [suggestions, setSuggestions] = useState<ProductSearchResult[]>([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
@@ -83,7 +85,7 @@ export function PosPage() {
   function tryAddProduct(product: ProductSearchResult) {
     const available = sellableQuantity(product.availableQuantity);
     if (available <= 0) {
-      setError(`Stock not found for ${product.name}`);
+      setError(`"${product.name}" is out of stock — it cannot be added to this bill.`);
       setStatus(null);
       setBarcode('');
       setSuggestions([]);
@@ -103,7 +105,7 @@ export function PosPage() {
     });
 
     if (!added) {
-      setError(`Only ${available} in stock for ${product.name}`);
+      setError(`Only ${available} unit(s) of "${product.name}" in stock — already in the cart.`);
       setStatus(null);
       barcodeRef.current?.focus();
       return;
@@ -236,6 +238,8 @@ export function PosPage() {
       setCustomerPhone('');
       setLastInvoice(sale.invoiceNumber);
       setLastSaleId(sale.id);
+      setLastTotalPaise(totalPaise);
+      setPaymentModalOpen(true);
       setStatus(`Sale complete — ${sale.invoiceNumber}`);
       barcodeRef.current?.focus();
     } catch (err) {
@@ -273,11 +277,16 @@ export function PosPage() {
     }
   }
 
+  function handleClosePaymentModal() {
+    setPaymentModalOpen(false);
+    barcodeRef.current?.focus();
+  }
+
   const totalPaise = cartTotalPaise(cart);
 
   return (
     <div className="pos-content">
-      {lastInvoice ? (
+      {lastInvoice && !paymentModalOpen ? (
         <div className="pos-toolbar">
           <span className="pill">Last: {lastInvoice}</span>
           {lastSaleId ? (
@@ -300,6 +309,42 @@ export function PosPage() {
               </button>
             </div>
           ) : null}
+        </div>
+      ) : null}
+
+      {paymentModalOpen && lastInvoice ? (
+        <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Payment received">
+          <div className="modal">
+            <div className="modal-header-row">
+              <h3>Payment received</h3>
+            </div>
+            <p className="pos-modal-invoice">
+              Invoice <strong>{lastInvoice}</strong>
+              {lastTotalPaise != null ? <> · {formatPaise(lastTotalPaise)}</> : null}
+            </p>
+            {error ? <p className="error">{error}</p> : null}
+            <div className="receipt-actions">
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => void handlePrintReceipt()}
+                disabled={receiptBusy !== null}
+              >
+                {receiptBusy === 'print' ? 'Preparing…' : 'Print'}
+              </button>
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => void handleDownloadPdf()}
+                disabled={receiptBusy !== null}
+              >
+                {receiptBusy === 'pdf' ? 'Preparing…' : 'Download PDF'}
+              </button>
+              <button type="button" onClick={handleClosePaymentModal} disabled={receiptBusy !== null} autoFocus>
+                Close
+              </button>
+            </div>
+          </div>
         </div>
       ) : null}
 
@@ -378,7 +423,11 @@ export function PosPage() {
             <button
               type="button"
               className="ghost"
-              onClick={() => setCart(clearCart())}
+              onClick={() => {
+                setCart(clearCart());
+                setError(null);
+                setStatus(null);
+              }}
               disabled={cart.lines.length === 0}
             >
               Clear
@@ -415,11 +464,13 @@ export function PosPage() {
                         <div className="qty-controls">
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
                               setCart((current) =>
                                 updateQuantity(current, line.productId, line.quantity - 1),
-                              )
-                            }
+                              );
+                              setError(null);
+                              setStatus(null);
+                            }}
                           >
                             −
                           </button>
@@ -427,14 +478,16 @@ export function PosPage() {
                           <button
                             type="button"
                             disabled={!canAddUnit(cart, line.productId, line.availableQuantity)}
-                            onClick={() =>
+                            onClick={() => {
                               setCart((current) => {
                                 if (!canAddUnit(current, line.productId, line.availableQuantity)) {
                                   return current;
                                 }
                                 return updateQuantity(current, line.productId, line.quantity + 1);
-                              })
-                            }
+                              });
+                              setError(null);
+                              setStatus(null);
+                            }}
                           >
                             +
                           </button>

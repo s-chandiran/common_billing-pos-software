@@ -23,12 +23,30 @@ function esc(value: unknown): string {
     .replace(/'/g, '&#39;');
 }
 
+/**
+ * Quote a value for use inside a CSS string literal. HTML escaping is the wrong
+ * tool here: `<style>` has no entity parsing, so `esc()`'s `&quot;` would print
+ * literally, and its output could still close the element. This escapes the
+ * backslash, both quotes and any newline, and strips anything that could end the
+ * style block — the only value it currently guards is a server-generated invoice
+ * number, but the `@page` rule must not become a hole if that ever changes.
+ */
+function cssString(value: string): string {
+  return `"${value
+    .replace(/[\\"']/g, '\\$&')
+    .replace(/[\r\n]/g, ' ')
+    .replace(/<\/?style/gi, '')}"`;
+}
+
 // Same format as the PDF's header/meta dates, so the two documents never show a
 // bill as issued at different times.
+// Always rendered in IST regardless of the server process's own timezone —
+// see the matching comment in invoice-pdf.ts.
 function formatDateTime(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
     day: '2-digit',
     month: 'short',
     year: 'numeric',
@@ -42,9 +60,26 @@ function gstRatePercent(taxPaise: number, taxableTotalPaise: number): string {
   return ((taxPaise / taxableTotalPaise) * 100).toFixed(1);
 }
 
+/**
+ * Bare number, no currency symbol — the item table and GST summary must match
+ * `amount()` in invoice-pdf.ts column for column, or the printed page and the
+ * downloaded PDF of the same bill stop looking like the same document. The
+ * symbol stays on the standalone amounts (Total Amount, totals block, savings).
+ */
+function amount(paise: number): string {
+  return formatPaise(paise, '');
+}
+
+// Same rule as the PDF's buildMetaGrid: a bill with no patient info collected
+// shouldn't print a block of bare "-" placeholders.
+function hasPatientData(patient: InvoicePdfData['patient']): boolean {
+  return Boolean(patient.name || patient.age !== null || patient.address || patient.phone || patient.doctorName);
+}
+
 export function buildInvoiceHtml(data: InvoicePdfData): string {
   const { shop, bill, patient, items, totals } = data;
   const cfg: ReceiptHeaderConfig = shop.header ?? DEFAULT_RECEIPT_HEADER;
+  const showPatientBlock = cfg.showPatientBlock && hasPatientData(patient);
   const discountPaise = Math.max(0, totals.mrpTotalPaise - totals.totalPaise);
   const lines = buildHeaderLines(shop, cfg);
 
@@ -59,7 +94,7 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
 
   const metaRows = [
     `<tr>${cell('Bill No.', bill.invoiceNumber)}${cell('Order Date', formatDateTime(bill.createdAt))}</tr>`,
-    ...(cfg.showPatientBlock
+    ...(showPatientBlock
       ? [
           `<tr>${cell('Patient Name', patient.name ?? '-')}${cell('Patient Contact Number', patient.phone ?? '-')}</tr>`,
           `<tr>${cell(
@@ -81,25 +116,23 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
 
   const itemRows = items
     .map((item, index) => {
-      const packBit = item.packSize ? `    Pack: ${esc(item.packSize)}` : '';
       return `
         <tr>
           <td>${index + 1}</td>
           <td class="name">${esc(item.productName)}</td>
-          <td class="c">${esc(item.hsnCode ?? '-')}</td>
-          <td class="r">${esc(formatPaise(item.mrpPaise))}</td>
+          <td class="r">${esc(amount(item.mrpPaise))}</td>
           <td class="c">${esc(item.quantity)}</td>
-          <td class="r">${esc(formatPaise(item.unitPricePaise))}</td>
+          <td class="r">${esc(amount(item.unitPricePaise))}</td>
           <td class="r">${esc(item.cgstRatePercent.toFixed(1))}</td>
-          <td class="r">${esc(formatPaise(item.cgstPaise))}</td>
+          <td class="r">${esc(amount(item.cgstPaise))}</td>
           <td class="r">${esc(item.sgstRatePercent.toFixed(1))}</td>
-          <td class="r">${esc(formatPaise(item.sgstPaise))}</td>
-          <td class="r">${esc(formatPaise(item.lineTotalPaise))}</td>
+          <td class="r">${esc(amount(item.sgstPaise))}</td>
+          <td class="r">${esc(amount(item.lineTotalPaise))}</td>
         </tr>
         <tr class="batch-row">
-          <td colspan="11">Batch: ${esc(item.batchNumber ?? '-')}    Exp: ${esc(
+          <td colspan="10">Batch: ${esc(item.batchNumber ?? '-')}    Exp: ${esc(
             item.expiryDate ?? '-',
-          )}${packBit}</td>
+          )}</td>
         </tr>`;
     })
     .join('');
@@ -112,11 +145,25 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
 <meta charset="utf-8" />
 <title>${esc(bill.invoiceNumber)}</title>
 <style>
-  @page { size: A4; margin: 12mm; }
+  /* Page numbering, to match the PDF's "Page X of Y" footer. The @page margin
+     boxes below are the only standards-compliant way to number a paged document
+     — CSS counters cannot see the page count from normal flow. Firefox, Safari
+     and headless paged-media engines honour this; Chromium still does not
+     implement margin boxes, so a bill printed from Chrome shows numbers only if
+     the user ticks "Headers and footers" in the print dialog. The PDF download
+     is the format with guaranteed numbering. */
+  @page {
+    size: A4;
+    margin: 12mm;
+    @bottom-left { content: ${cssString(bill.invoiceNumber)}; font-size: 7.5pt; color: #64748b; }
+    @bottom-right { content: "Page " counter(page) " of " counter(pages); font-size: 7.5pt; color: #64748b; }
+  }
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    font-family: Helvetica, Arial, "Segoe UI", sans-serif;
+    /* Roboto first: it is the face the PDF embeds, so the printed page and the
+       downloaded PDF of the same bill set identically wherever it is installed. */
+    font-family: Roboto, "Segoe UI", Arial, Helvetica, sans-serif;
     font-size: 9pt;
     color: #102a43;
   }
@@ -143,26 +190,39 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
   .meta th { background: #f8fafc; font-size: 8pt; font-weight: 700; color: #64748b; width: 1%; white-space: nowrap; }
   .meta td { font-size: 9pt; }
   .meta td.strong { font-size: 11pt; font-weight: 700; color: #0f766e; }
-  .items { margin: 10px 0; font-size: 8pt; }
+  /* table-layout: fixed + the colgroup below reproduce the PDF's fixed column
+     widths, so the printed page and the downloaded PDF break product names at
+     the same places instead of the browser re-dividing the row on its own. */
+  .items { margin: 10px 0; font-size: 8pt; table-layout: fixed; }
   .items th {
     text-align: left;
     font-weight: 700;
     background: #eeeeee;
-    padding: 3px 2px;
-    border-bottom: 0.5px solid #e2e8f0;
+    padding: 2px 3px;
+    border: 0.5px solid #e2e8f0;
   }
-  .items td { padding: 3px 2px; border-bottom: 0.5px solid #eef2f6; vertical-align: top; }
-  .items td.name { word-break: break-word; }
+  .items td { padding: 2px 3px; border: 0.5px solid #eef2f6; vertical-align: top; }
+  /* Medicine Name is the only column that may wrap; it takes every point the
+     numeric columns give back, so long tablet names print in full. */
+  .items td.name, .items th.name { overflow-wrap: anywhere; }
   .items .r { text-align: right; white-space: nowrap; }
   .items .c { text-align: center; white-space: nowrap; }
-  .items .batch-row td { font-size: 8pt; font-style: italic; color: #555; border-bottom: none; }
+  /* The Batch/Exp/Pack line belongs to the priced row above it: no rule between
+     the two, so a wrapped name can't be misread as part of the previous item. */
+  .items .batch-row td { font-size: 8pt; font-style: italic; color: #555; border-top: none; }
+  .items tbody tr:not(.batch-row) td { border-top: 0.5px solid #e2e8f0; }
+  /* Keep an item and its batch line on the same sheet. */
+  .items tbody tr { break-inside: avoid; }
+  .items tbody tr:not(.batch-row) { break-after: avoid; }
+  /* Repeat the column headings on every printed sheet of a long bill. */
+  .items thead { display: table-header-group; }
   .totals { width: 45%; margin-left: auto; }
   .totals td { padding: 2px 0; }
   .totals td.r { text-align: right; }
   .totals tr.grand td { font-weight: 700; }
   .section-title { font-size: 10pt; font-weight: 700; margin: 12px 0 4px; }
-  .gst th { text-align: left; font-weight: 700; background: #eeeeee; padding: 3px 4px; }
-  .gst td { padding: 3px 4px; border-bottom: 0.5px solid #eef2f6; }
+  .gst th { text-align: left; font-weight: 700; background: #eeeeee; padding: 3px 4px; border: 0.5px solid #e2e8f0; }
+  .gst td { padding: 3px 4px; border: 0.5px solid #eef2f6; }
   .gst .r { text-align: right; }
   .savings { margin-top: 8px; font-style: italic; }
   .signatory { text-align: right; margin-top: 40px; }
@@ -188,11 +248,22 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
   <table class="meta">${metaRows}</table>
 
   <table class="items">
+    <colgroup>
+      <col style="width:2.5%" />
+      <col style="width:50.7%" />
+      <col style="width:7.4%" />
+      <col style="width:3.3%" />
+      <col style="width:7.4%" />
+      <col style="width:3.9%" />
+      <col style="width:6.4%" />
+      <col style="width:3.9%" />
+      <col style="width:6.4%" />
+      <col style="width:8.1%" />
+    </colgroup>
     <thead>
       <tr>
         <th>#</th>
-        <th>Medicine Name</th>
-        <th>HSN</th>
+        <th class="name">Medicine Name</th>
         <th>MRP</th>
         <th>Qty</th>
         <th>Price/Strip</th>
@@ -207,8 +278,8 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
   </table>
 
   <table class="totals">
-    <tr><td>Total MRP</td><td class="r">${esc(formatPaise(totals.mrpTotalPaise))}</td></tr>
-    <tr><td>Discount / Savings</td><td class="r">${esc(formatPaise(discountPaise))}</td></tr>
+    <tr><td>Total MRP</td><td class="r">${esc(amount(totals.mrpTotalPaise))}</td></tr>
+    <tr><td>Discount / Savings</td><td class="r">${esc(amount(discountPaise))}</td></tr>
     <tr class="grand"><td>Total</td><td class="r">${esc(formatPaise(totals.totalPaise))}</td></tr>
   </table>
 
@@ -225,11 +296,11 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
     </thead>
     <tbody>
       <tr>
-        <td>${esc(formatPaise(totals.taxableTotalPaise))}</td>
+        <td>${esc(amount(totals.taxableTotalPaise))}</td>
         <td class="r">${esc(gstRatePercent(totals.cgstTotalPaise, totals.taxableTotalPaise))} %</td>
-        <td class="r">${esc(formatPaise(totals.cgstTotalPaise))}</td>
+        <td class="r">${esc(amount(totals.cgstTotalPaise))}</td>
         <td class="r">${esc(gstRatePercent(totals.sgstTotalPaise, totals.taxableTotalPaise))} %</td>
-        <td class="r">${esc(formatPaise(totals.sgstTotalPaise))}</td>
+        <td class="r">${esc(amount(totals.sgstTotalPaise))}</td>
       </tr>
     </tbody>
   </table>

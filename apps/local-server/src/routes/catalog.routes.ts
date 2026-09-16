@@ -13,12 +13,13 @@ import { toPaise } from '@retail-pos/shared-utils';
 import type { DatabaseConnection } from '../infrastructure/database/connection.js';
 import { isSessionRevoked } from '../infrastructure/database/repositories/auth.repository.js';
 import { SqliteCatalogRepository } from '../infrastructure/database/repositories/catalog.repository.js';
+import { SqlTenantRepository } from '../infrastructure/database/repositories/tenant.repository.js';
 import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
 import { parseProductPdf } from '../application/product-pdf-import.js';
 import { AppError } from '../shared/errors/app-error.js';
 import {
   authorize,
-  createAuthenticateMiddleware,
+  createProtectedPreHandlers,
   requireShopId,
 } from '../shared/middleware/auth.middleware.js';
 
@@ -43,9 +44,10 @@ export async function registerCatalogRoutes(
   });
 
   const tokenSigner = createTokenSigner(jwtSecret);
-  const authenticate = createAuthenticateMiddleware(
+  const protectedPreHandlers = createProtectedPreHandlers(
     (token) => tokenSigner.verifyAccessToken(token),
     (sessionId) => isSessionRevoked(db.db, sessionId),
+    new SqlTenantRepository(db.db),
   );
 
   const shopId = requireShopId;
@@ -53,7 +55,7 @@ export async function registerCatalogRoutes(
   // --- Categories ---
   app.get(
     '/v1/categories',
-    { preHandler: [authenticate, authorize('products.view')] },
+    { preHandler: [...protectedPreHandlers, authorize('products.view')] },
     async (request, reply) => {
       const categories = await catalogService.listCategories(shopId(request));
       reply.send({ success: true, data: categories, requestId: request.id });
@@ -62,7 +64,7 @@ export async function registerCatalogRoutes(
 
   app.post(
     '/v1/categories',
-    { preHandler: [authenticate, authorize('products.create')] },
+    { preHandler: [...protectedPreHandlers, authorize('products.create')] },
     async (request, reply) => {
       const body = createCategorySchema.parse(request.body);
       try {
@@ -81,7 +83,7 @@ export async function registerCatalogRoutes(
   // --- Products ---
   app.get(
     '/v1/products',
-    { preHandler: [authenticate, authorize('products.view')] },
+    { preHandler: [...protectedPreHandlers, authorize('products.view')] },
     async (request, reply) => {
       const products = await catalogService.listProducts(shopId(request));
       reply.send({ success: true, data: products, requestId: request.id });
@@ -90,7 +92,7 @@ export async function registerCatalogRoutes(
 
   app.get(
     '/v1/products/search',
-    { preHandler: [authenticate, authorize('sales.create')] },
+    { preHandler: [...protectedPreHandlers, authorize('sales.create')] },
     async (request, reply) => {
       const query = productSearchSchema.parse(request.query);
       if (!query.q && !query.barcode) {
@@ -111,7 +113,7 @@ export async function registerCatalogRoutes(
 
   app.get(
     '/v1/products/:id',
-    { preHandler: [authenticate, authorize('products.view')] },
+    { preHandler: [...protectedPreHandlers, authorize('products.view')] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       try {
@@ -125,7 +127,7 @@ export async function registerCatalogRoutes(
 
   app.post(
     '/v1/products/import/pdf',
-    { preHandler: [authenticate, authorize('products.create')] },
+    { preHandler: [...protectedPreHandlers, authorize('products.create')] },
     async (request, reply) => {
       const file = await request.file();
       if (!file) {
@@ -166,7 +168,7 @@ export async function registerCatalogRoutes(
 
   app.post(
     '/v1/products/import',
-    { preHandler: [authenticate, authorize('products.create')] },
+    { preHandler: [...protectedPreHandlers, authorize('products.create')] },
     async (request, reply) => {
       const lines = pharmacyImportSchema.parse(request.body);
       try {
@@ -195,7 +197,7 @@ export async function registerCatalogRoutes(
 
   app.post(
     '/v1/products',
-    { preHandler: [authenticate, authorize('products.create')] },
+    { preHandler: [...protectedPreHandlers, authorize('products.create')] },
     async (request, reply) => {
       const body = createProductSchema.parse(request.body);
       try {
@@ -231,7 +233,7 @@ export async function registerCatalogRoutes(
 
   app.patch(
     '/v1/products/:id',
-    { preHandler: [authenticate, authorize('products.update')] },
+    { preHandler: [...protectedPreHandlers, authorize('products.update')] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const body = updateProductSchema.parse(request.body);
@@ -261,7 +263,7 @@ export async function registerCatalogRoutes(
   // --- Batches ---
   app.get(
     '/v1/products/:productId/batches',
-    { preHandler: [authenticate, authorize('products.view')] },
+    { preHandler: [...protectedPreHandlers, authorize('products.view')] },
     async (request, reply) => {
       const { productId } = request.params as { productId: string };
       await catalogService.getProduct(shopId(request), productId);
@@ -272,7 +274,7 @@ export async function registerCatalogRoutes(
 
   app.post(
     '/v1/products/:productId/batches',
-    { preHandler: [authenticate, authorize('products.create')] },
+    { preHandler: [...protectedPreHandlers, authorize('products.create')] },
     async (request, reply) => {
       const { productId } = request.params as { productId: string };
       const body = createBatchSchema.parse(request.body);

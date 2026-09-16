@@ -14,7 +14,18 @@ export interface TenantSummary {
     id: string;
     expiresAt: string;
     status: 'ACTIVE' | 'REVOKED';
+    planCode: string | null;
+    pricePaise: number | null;
+    paymentNote: string | null;
   } | null;
+}
+
+export interface LicensePlan {
+  code: string;
+  displayName: string;
+  durationDays: number;
+  pricePaise: number;
+  renewable: boolean;
 }
 
 export function adminLogin(tenantCode: string, username: string, password: string) {
@@ -42,7 +53,6 @@ export function createTenant(
     contactEmail?: string | null;
     adminUsername: string;
     adminPassword: string;
-    licenseExpiresAt: string;
   },
 ) {
   return apiRequest<TenantSummary>('/v1/admin/tenants', {
@@ -72,5 +82,17 @@ export function revokeLicense(token: string, tenantId: string, licenseId: string
   return apiRequest<TenantSummary>(`/v1/admin/tenants/${tenantId}/licenses/${licenseId}/revoke`, {
     method: 'POST',
     token,
+  });
+}
+
+export function listPlans(token: string) {
+  return apiRequest<LicensePlan[]>('/v1/admin/plans', { token });
+}
+
+export function renewLicense(token: string, tenantId: string, planCode: string, paymentNote?: string) {
+  return apiRequest<TenantSummary>(`/v1/admin/tenants/${tenantId}/renew`, {
+    method: 'POST',
+    token,
+    body: JSON.stringify({ planCode, paymentNote }),
   });
 }

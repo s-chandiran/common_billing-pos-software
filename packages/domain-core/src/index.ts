@@ -4,13 +4,18 @@ export { AuthService, hasPermission, normalizeTenantCode } from './auth/auth.ser
 export { CatalogService } from './catalog/catalog.service.js';
 export type {
   AccessTokenPayload,
+  AuthUnitOfWork,
   AuthUser,
+  CreatePasswordResetTokenInput,
   CurrentLicenseRecord,
   LicenseWarning,
   LoginResult,
+  PasswordResetTokenRecord,
+  PasswordResetTokenRepository,
   RefreshResult,
   SessionRecord,
   SessionRepository,
+  TransactionRunner,
   TenantRecord,
   TenantRepository,
   TerminalRecord,

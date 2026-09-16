@@ -57,7 +57,10 @@ export function buildSaleCommit(
     } else {
       const balance = context.balances.get(line.productId) ?? 0;
       if (balance < line.quantity) {
-        throw new DomainError('INSUFFICIENT_STOCK', `Insufficient stock for ${product.name}`);
+        throw new DomainError(
+          'INSUFFICIENT_STOCK',
+          `Insufficient stock for "${product.name}": ${line.quantity} requested, ${balance} available.`,
+        );
       }
 
       const unitPricePaise = line.unitPricePaise ?? product.sellingPricePaise;
@@ -160,9 +163,16 @@ function buildPharmacyLines(
       .reduce((sum, b) => sum + b.quantity, 0);
 
     if (hasStock && sellableQuantity === 0) {
-      throw new DomainError('PRODUCT_EXPIRED', `No non-expired stock available for ${product.name}`);
+      throw new DomainError(
+        'PRODUCT_EXPIRED',
+        `No non-expired stock available for "${product.name}" — every batch on hand has passed its expiry date.`,
+      );
     }
-    throw new DomainError('INSUFFICIENT_STOCK', `Insufficient stock for ${product.name}`);
+    throw new DomainError(
+      'INSUFFICIENT_STOCK',
+      `Insufficient stock for "${product.name}": ${line.quantity} requested, ${sellableQuantity} available` +
+        `${hasStock && sellableQuantity < line.quantity ? ' (expired batches excluded)' : ''}.`,
+    );
   }
 
   const batchMap = new Map(batches.map((b) => [b.id, b]));

@@ -69,27 +69,109 @@ export class SqliteReportsRepository implements ReportsRepository {
   }
 
   async getInventoryReport(shopId: string): Promise<InventoryReport> {
-    const rows = await this.db.all<{
+    const today = new Date().toISOString().slice(0, 10);
+
+    // Pharmacy products carry no single price: each batch was bought/priced
+    // separately, and `products.selling_price_paise` is only ever set once,
+    // at first import — it goes stale the moment a later purchase brings the
+    // same product in at a different rate. Valuing off batches (unexpired,
+    // quantity > 0) prices each unit at what it actually cost, instead of
+    // quantity(all batches) × whatever price happened to be on the product row.
+    //
+    // "Inventory Value" is a landed-cost figure — money tied up in stock,
+    // i.e. quantity × purchase_price_paise (what the pharmacy paid per unit)
+    // grossed up by the product's GST% — not a retail/MRP valuation. This is
+    // what makes the dashboard figure reconcile exactly with a freshly
+    // confirmed purchase invoice's own GST-inclusive "Total": the invoice's
+    // pre-tax total is quantity × purchase rate summed across lines (same as
+    // this query's pre-GST batch_value_paise), and its CGST/SGST rows are
+    // that same total's GST% applied on top. A prior version of this query
+    // used selling_price_paise instead, which values stock at what it would
+    // sell for; that overstated "money tied up" by the retail markup (often
+    // 4-5x for pharmacy goods). Retail products (below) still use
+    // selling_price_paise because products.purchase price for a non-batch
+    // retail item is never captured anywhere in this schema.
+    //
+    // The batch sum alone is not "sellable", though — a pharmacy sale also
+    // has to clear inventory_balances (see availableQuantity's min(batch,
+    // ledger) in catalog.repository.ts). A batch can carry quantity with no
+    // matching ledger row at all (old test fixtures / ad-hoc SQL — the
+    // documented "mirror-image" stock bug in .claude/CLAUDE.md), which reads
+    // as in-stock here but is actually 0 sellable and would inflate this
+    // total with phantom value. Cap each product's valued quantity at its
+    // ledger balance, scaling valuePaise down proportionally when it does —
+    // in the healthy case (batch sum == ledger) this is a no-op.
+    const pharmacyRows = await this.db.all<{
       product_id: string;
-      quantity: number;
       product_name: string;
+      batch_quantity: number;
+      batch_value_paise: number;
+      ledger_quantity: number | null;
+      gst_rate_percent: number;
+    }>(
+      `SELECT b.product_id, p.name as product_name, b.batch_quantity, b.batch_value_paise,
+              ib.quantity as ledger_quantity, p.gst_rate_percent
+       FROM (
+         SELECT product_id, SUM(quantity) as batch_quantity, SUM(quantity * purchase_price_paise) as batch_value_paise
+         FROM product_batches
+         WHERE shop_id = ? AND quantity > 0 AND expiry_date >= ?
+         GROUP BY product_id
+       ) b
+       JOIN products p ON p.id = b.product_id AND p.shop_id = ?
+       LEFT JOIN inventory_balances ib ON ib.product_id = b.product_id AND ib.shop_id = ?
+       WHERE p.is_pharmacy = 1`,
+      shopId,
+      today,
+      shopId,
+      shopId,
+    );
+
+    // Retail products have no batches at all — inventory_balances is the only
+    // stock source, so the product-level price is the only price there is.
+    const retailRows = await this.db.all<{
+      product_id: string;
+      product_name: string;
+      quantity: number;
       selling_price_paise: number;
     }>(
-      `SELECT ib.product_id, ib.quantity, p.name as product_name, p.selling_price_paise
+      `SELECT ib.product_id, p.name as product_name, ib.quantity, p.selling_price_paise
        FROM inventory_balances ib
        JOIN products p ON p.id = ib.product_id AND p.shop_id = ib.shop_id
-       WHERE ib.shop_id = ? AND ib.quantity > 0
+       WHERE ib.shop_id = ? AND ib.quantity > 0 AND p.is_pharmacy = 0
        ORDER BY p.name`,
       shopId,
     );
 
-    const items = rows.map((row) => ({
-      productId: row.product_id,
-      productName: row.product_name,
-      quantity: sqlInt(row.quantity),
-      unitPricePaise: sqlInt(row.selling_price_paise),
-      valuePaise: sqlInt(row.quantity) * sqlInt(row.selling_price_paise),
-    }));
+    const items = [
+      ...pharmacyRows.map((row) => {
+        const batchQuantity = sqlInt(row.batch_quantity);
+        const batchValuePaise = sqlInt(row.batch_value_paise);
+        const ledgerQuantity = sqlInt(row.ledger_quantity);
+        const quantity = Math.min(batchQuantity, ledgerQuantity);
+        const taxableValuePaise =
+          batchQuantity > 0 ? Math.round((batchValuePaise * quantity) / batchQuantity) : 0;
+        // Gross up to landed cost (see comment above the query) — matches a
+        // freshly confirmed purchase invoice's own GST-inclusive total.
+        const gstPaise = Math.round((taxableValuePaise * row.gst_rate_percent) / 100);
+        const valuePaise = taxableValuePaise + gstPaise;
+        return {
+          productId: row.product_id,
+          productName: row.product_name,
+          quantity,
+          // Weighted average landed cost across that product's batches —
+          // valuePaise remains the authoritative figure when batch prices differ.
+          unitPricePaise: quantity > 0 ? Math.round(valuePaise / quantity) : 0,
+          valuePaise,
+        };
+      }),
+      ...retailRows.map((row) => ({
+        productId: row.product_id,
+        productName: row.product_name,
+        quantity: sqlInt(row.quantity),
+        unitPricePaise: sqlInt(row.selling_price_paise),
+        valuePaise: sqlInt(row.quantity) * sqlInt(row.selling_price_paise),
+      })),
+    ].sort((a, b) => a.productName.localeCompare(b.productName));
 
     const totalValuePaise = items.reduce((sum, item) => sum + item.valuePaise, 0);
 

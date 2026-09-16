@@ -2,7 +2,7 @@ import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { AuthService } from '@retail-pos/domain-core';
-import { loginSchema, updateShopSettingsSchema } from '@retail-pos/shared-validation';
+import { loginSchema, signupTenantSchema, updateShopSettingsSchema } from '@retail-pos/shared-validation';
 import { z } from 'zod';
 import type { DatabaseConnection } from '../infrastructure/database/connection.js';
 import {
@@ -16,6 +16,7 @@ import { verifyPassword } from '../infrastructure/auth/password.js';
 import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
 import { hashRefreshToken } from '../infrastructure/database/seed.js';
 import { getShopSettings, updateShopSettings, updateShopLogo } from '../application/settings.service.js';
+import { createTenant } from '../application/tenant-admin.service.js';
 import { AppError } from '../shared/errors/app-error.js';
 import {
   authorize,
@@ -87,21 +88,109 @@ export async function registerAuthRoutes(
     (sessionId) => isSessionRevoked(db.db, sessionId),
   );
 
-  app.post('/v1/auth/login', async (request, reply) => {
-    const body = loginSchema.parse(request.body);
-    const result = await authService.login({
-      tenantCode: body.tenantCode ?? DEFAULT_TENANT_CODE,
-      username: body.username,
-      password: body.password,
-      verifyPassword,
-    });
+  app.post(
+    '/v1/auth/login',
+    {
+      config: {
+        rateLimit: {
+          max: 5,
+          timeWindow: '15 minutes',
+          // Body isn't parsed yet at the default 'onRequest' hook — run at 'preHandler' so
+          // keyGenerator can read the attempted username.
+          hook: 'preHandler',
+          keyGenerator: (request) => {
+            // Keyed by IP + attempted username/tenant so one flooded account can't lock out
+            // every other login sharing the same NAT'd IP (e.g. terminals in one pharmacy).
+            const body = request.body as { username?: unknown; tenantCode?: unknown } | undefined;
+            const username = typeof body?.username === 'string' ? body.username.toLowerCase() : '';
+            const tenantCode = typeof body?.tenantCode === 'string' ? body.tenantCode : DEFAULT_TENANT_CODE;
+            return `${request.ip}:${tenantCode}:${username}`;
+          },
+          errorResponseBuilder: (request) => ({
+            success: false,
+            error: {
+              code: 'TOO_MANY_ATTEMPTS',
+              message: 'Too many login attempts. Please wait before trying again.',
+            },
+            requestId: request.id,
+          }),
+        },
+      },
+    },
+    async (request, reply) => {
+      const body = loginSchema.parse(request.body);
+      const result = await authService.login({
+        tenantCode: body.tenantCode ?? DEFAULT_TENANT_CODE,
+        username: body.username,
+        password: body.password,
+        verifyPassword,
+      });
 
-    reply.status(200).send({
-      success: true,
-      data: result,
-      requestId: request.id,
-    });
-  });
+      reply.status(200).send({
+        success: true,
+        data: result,
+        requestId: request.id,
+      });
+    },
+  );
+
+  // Public self-service signup. Unverified for now (no email/OTP) — that
+  // lands later, tied to the paid-plan upgrade path — so this is the only
+  // unauthenticated route able to create a tenant, and relies on the rate
+  // limit below plus provisionTenant()'s duplicate-tenantCode check to blunt
+  // scripted abuse. Always issues a TRIAL license (14 days, license_plans);
+  // trial length is never client-supplied.
+  app.post(
+    '/v1/auth/signup',
+    {
+      config: {
+        rateLimit: {
+          max: 5,
+          timeWindow: '15 minutes',
+          hook: 'preHandler',
+          keyGenerator: (request) => {
+            const body = request.body as { tenantCode?: unknown } | undefined;
+            const tenantCode = typeof body?.tenantCode === 'string' ? body.tenantCode : '';
+            return `${request.ip}:${tenantCode}`;
+          },
+          errorResponseBuilder: (request) => ({
+            success: false,
+            error: {
+              code: 'TOO_MANY_ATTEMPTS',
+              message: 'Too many signup attempts. Please wait before trying again.',
+            },
+            requestId: request.id,
+          }),
+        },
+      },
+    },
+    async (request, reply) => {
+      const body = signupTenantSchema.parse(request.body);
+      await createTenant(db.pool, {
+        tenantCode: body.tenantCode,
+        displayName: body.displayName,
+        contactName: body.contactName,
+        contactPhone: body.contactPhone,
+        contactEmail: body.contactEmail,
+        adminUsername: body.adminUsername,
+        adminPassword: body.adminPassword,
+      });
+
+      // Log the new pharmacy straight in, same result shape as /v1/auth/login.
+      const result = await authService.login({
+        tenantCode: body.tenantCode,
+        username: body.adminUsername,
+        password: body.adminPassword,
+        verifyPassword,
+      });
+
+      reply.status(201).send({
+        success: true,
+        data: result,
+        requestId: request.id,
+      });
+    },
+  );
 
   app.post('/v1/auth/refresh', async (request, reply) => {
     const body = refreshSchema.parse(request.body);

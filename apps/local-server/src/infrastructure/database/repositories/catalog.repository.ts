@@ -421,19 +421,37 @@ export class SqliteCatalogRepository implements CatalogRepository {
         mrp_paise: number;
       }>(
         `SELECT batch_number, expiry_date, mrp_paise FROM product_batches
-         WHERE product_id = ? AND quantity > 0 AND expiry_date >= ?
+         WHERE shop_id = ? AND product_id = ? AND quantity > 0 AND expiry_date >= ?
          ORDER BY expiry_date ASC LIMIT 1`,
+        row.shop_id,
         row.id,
         today,
       );
 
       const stock = await this.db.get<{ qty: number }>(
         `SELECT COALESCE(SUM(quantity), 0) AS qty FROM product_batches
-         WHERE product_id = ? AND quantity > 0 AND expiry_date >= ?`,
+         WHERE shop_id = ? AND product_id = ? AND quantity > 0 AND expiry_date >= ?`,
+        row.shop_id,
         row.id,
         today,
       );
-      availableQuantity = Math.trunc(Number(stock?.qty ?? 0));
+      const batchQuantity = Math.trunc(Number(stock?.qty ?? 0));
+
+      // A pharmacy sale has to pass BOTH gates: FEFO allocates out of product_batches, then
+      // recordStockMovement decrements inventory_balances. Reporting only the batch sum lets
+      // the POS advertise stock the sale path will refuse — the item adds to the cart, prices
+      // correctly, and the whole bill fails at Charge with a shortage on a product the screen
+      // still shows as in stock. Taking the lower of the two makes "available" mean sellable,
+      // so an unledgered batch reads as out of stock at scan time instead of at checkout.
+      const ledger = await this.db.get<{ qty: number }>(
+        `SELECT COALESCE(quantity, 0) AS qty FROM inventory_balances
+         WHERE shop_id = ? AND product_id = ?`,
+        row.shop_id,
+        row.id,
+      );
+      const ledgerQuantity = Math.trunc(Number(ledger?.qty ?? 0));
+
+      availableQuantity = Math.min(batchQuantity, ledgerQuantity);
     } else {
       const stock = await this.db.get<{ qty: number }>(
         `SELECT COALESCE(quantity, 0) AS qty FROM inventory_balances
@@ -443,6 +461,14 @@ export class SqliteCatalogRepository implements CatalogRepository {
       );
       availableQuantity = Math.trunc(Number(stock?.qty ?? 0));
     }
+
+    const received = await this.db.get<{ qty: number }>(
+      `SELECT COALESCE(SUM(quantity_change), 0) AS qty FROM stock_movements
+       WHERE shop_id = ? AND product_id = ? AND quantity_change > 0`,
+      row.shop_id,
+      row.id,
+    );
+    const totalReceivedQuantity = Math.trunc(Number(received?.qty ?? 0));
 
     return {
       id: row.id,
@@ -458,6 +484,7 @@ export class SqliteCatalogRepository implements CatalogRepository {
       packSize: row.pack_size ?? null,
       barcodes: barcodes.map((b) => b.barcode),
       availableQuantity,
+      totalReceivedQuantity,
       ...(medicine ? { medicine } : {}),
       ...(earliestBatch
         ? {

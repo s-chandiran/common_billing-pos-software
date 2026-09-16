@@ -463,22 +463,27 @@ input {
   table-layout: fixed;
 }
 
+/* 11 columns: expand toggle, S No, Name, HSN, Pack, GST, Barcode, Price,
+   Quantity, Remaining, Actions. Widths must be kept in sync with the number
+   of <th>s in ProductsPage.tsx's catalog table — a column added/removed
+   there without a matching update here leaves the tail column(s) at 0
+   width, squeezing headers/icons together. */
 .catalog-table th:nth-child(1),
 .catalog-table td:nth-child(1) {
-  width: 30%;
-  white-space: normal;
-  word-break: break-word;
-  line-height: 1.35;
+  width: 3%;
 }
 
 .catalog-table th:nth-child(2),
 .catalog-table td:nth-child(2) {
-  width: 8%;
+  width: 4%;
 }
 
 .catalog-table th:nth-child(3),
 .catalog-table td:nth-child(3) {
-  width: 8%;
+  width: 23%;
+  white-space: normal;
+  word-break: break-word;
+  line-height: 1.35;
 }
 
 .catalog-table th:nth-child(4),
@@ -488,24 +493,65 @@ input {
 
 .catalog-table th:nth-child(5),
 .catalog-table td:nth-child(5) {
-  width: 17%;
-  white-space: normal;
-  word-break: break-word;
+  width: 7%;
 }
 
 .catalog-table th:nth-child(6),
 .catalog-table td:nth-child(6) {
-  width: 10%;
+  width: 6%;
 }
 
 .catalog-table th:nth-child(7),
 .catalog-table td:nth-child(7) {
-  width: 9%;
+  width: 13%;
+  white-space: normal;
+  word-break: break-word;
 }
 
 .catalog-table th:nth-child(8),
 .catalog-table td:nth-child(8) {
-  width: 11%;
+  width: 9%;
+}
+
+.catalog-table th:nth-child(9),
+.catalog-table td:nth-child(9) {
+  width: 8%;
+}
+
+.catalog-table th:nth-child(10),
+.catalog-table td:nth-child(10) {
+  width: 8%;
+}
+
+.catalog-table th:nth-child(11),
+.catalog-table td:nth-child(11) {
+  width: 12%;
+}
+
+.batch-accordion-row td {
+  background: #f8fafc;
+  padding: 12px 8px 16px 32px;
+}
+
+.batch-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+  background: #fff;
+  border: 1px solid #edf2f7;
+}
+
+.batch-table th,
+.batch-table td {
+  padding: 6px 8px;
+  text-align: left;
+  border-bottom: 1px solid #edf2f7;
+}
+
+.batch-table th {
+  color: #627d98;
+  font-size: 0.7rem;
+  text-transform: uppercase;
 }
 
 /* Bills list has 9 columns; catalog-table is sized for Inventory's 8 and would
@@ -965,6 +1011,11 @@ button.ghost {
 }
 
 .modal-header-row h3 {
+  margin: 0;
+}
+
+.pos-modal-invoice {
+  font-size: 1.05rem;
   margin: 0;
 }
 

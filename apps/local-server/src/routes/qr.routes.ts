@@ -6,12 +6,13 @@ import type { DatabaseConnection } from '../infrastructure/database/connection.j
 import { isSessionRevoked } from '../infrastructure/database/repositories/auth.repository.js';
 import { SqliteCatalogRepository } from '../infrastructure/database/repositories/catalog.repository.js';
 import { SqliteInventoryRepository } from '../infrastructure/database/repositories/inventory.repository.js';
+import { SqlTenantRepository } from '../infrastructure/database/repositories/tenant.repository.js';
 import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
 import { signQrViewToken, verifyQrViewToken } from '../infrastructure/auth/qr-token.js';
 import { AppError } from '../shared/errors/app-error.js';
 import {
   authorize,
-  createAuthenticateMiddleware,
+  createProtectedPreHandlers,
   requireShopId,
 } from '../shared/middleware/auth.middleware.js';
 
@@ -71,16 +72,17 @@ export async function registerQrRoutes(
   const catalogService = new CatalogService({ catalogRepo });
 
   const tokenSigner = createTokenSigner(jwtSecret);
-  const authenticate = createAuthenticateMiddleware(
+  const protectedPreHandlers = createProtectedPreHandlers(
     (token) => tokenSigner.verifyAccessToken(token),
     (sessionId) => isSessionRevoked(db.db, sessionId),
+    new SqlTenantRepository(db.db),
   );
 
   const shopId = requireShopId;
 
   app.get(
     '/v1/products/:id/qr',
-    { preHandler: [authenticate, authorize('products.view')] },
+    { preHandler: [...protectedPreHandlers, authorize('products.view')] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       try {

@@ -6,6 +6,7 @@ import { ApiError } from '../../api/client.js';
 interface TenantDetailPageProps {
   tenantId: string;
   onBack: () => void;
+  onRenew: (tenantId: string) => void;
 }
 
 function oneYearFromNow(): string {
@@ -14,7 +15,7 @@ function oneYearFromNow(): string {
   return d.toISOString();
 }
 
-export function TenantDetailPage({ tenantId, onBack }: TenantDetailPageProps) {
+export function TenantDetailPage({ tenantId, onBack, onRenew }: TenantDetailPageProps) {
   const [tenant, setTenant] = useState<TenantSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -63,6 +64,7 @@ export function TenantDetailPage({ tenantId, onBack }: TenantDetailPageProps) {
       {tenant.currentLicense ? (
         <p>
           {tenant.currentLicense.status} — expires {new Date(tenant.currentLicense.expiresAt).toLocaleString()}
+          {tenant.currentLicense.planCode ? ` (${tenant.currentLicense.planCode})` : ''}
         </p>
       ) : (
         <p>No license issued yet.</p>
@@ -74,10 +76,19 @@ export function TenantDetailPage({ tenantId, onBack }: TenantDetailPageProps) {
         <button
           type="button"
           disabled={busy}
-          onClick={() => run(() => issueLicense(token, tenant.id, oneYearFromNow(), 'Renewed via admin portal'))}
+          onClick={() => onRenew(tenant.id)}
           style={{ padding: '8px 14px', borderRadius: 8, border: 'none', background: '#0f172a', color: '#fff' }}
         >
-          Issue 1-year license
+          Renew license
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => run(() => issueLicense(token, tenant.id, oneYearFromNow(), 'Manual override via admin portal'))}
+          style={{ padding: '8px 14px', borderRadius: 8, border: '1px solid #cbd5e1', background: '#fff' }}
+          title="Support use only — bypasses the plan catalogue and does not record a plan or price"
+        >
+          Manual override (1 year)
         </button>
         {tenant.currentLicense && tenant.currentLicense.status === 'ACTIVE' ? (
           <button

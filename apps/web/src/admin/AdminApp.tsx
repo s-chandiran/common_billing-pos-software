@@ -3,9 +3,10 @@ import { AdminLoginPage } from './pages/AdminLoginPage.js';
 import { TenantListPage } from './pages/TenantListPage.js';
 import { CreateTenantPage } from './pages/CreateTenantPage.js';
 import { TenantDetailPage } from './pages/TenantDetailPage.js';
+import { RenewLicensePage } from './pages/RenewLicensePage.js';
 import { clearAdminSession, getAdminToken, getAdminUser, hasTenantManagePermission } from './lib/admin-session.js';
 
-type AdminView = 'tenants' | 'create-tenant' | { tenantDetail: string };
+type AdminView = 'tenants' | 'create-tenant' | { tenantDetail: string } | { renewLicense: string };
 
 export function AdminApp() {
   const [authed, setAuthed] = useState(() => Boolean(getAdminToken()));
@@ -66,8 +67,19 @@ export function AdminApp() {
         />
       ) : null}
 
-      {typeof view === 'object' ? (
-        <TenantDetailPage tenantId={view.tenantDetail} onBack={() => setView('tenants')} />
+      {typeof view === 'object' && 'tenantDetail' in view ? (
+        <TenantDetailPage
+          tenantId={view.tenantDetail}
+          onBack={() => setView('tenants')}
+          onRenew={(tenantId) => setView({ renewLicense: tenantId })}
+        />
+      ) : null}
+
+      {typeof view === 'object' && 'renewLicense' in view ? (
+        <RenewLicensePage
+          tenantId={view.renewLicense}
+          onDone={() => setView({ tenantDetail: view.renewLicense })}
+        />
       ) : null}
     </div>
   );

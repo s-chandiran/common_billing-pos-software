@@ -1,12 +1,15 @@
-import { randomBytes, randomUUID } from 'node:crypto';
-import { hash } from '@node-rs/argon2';
+import { randomUUID } from 'node:crypto';
+import { hashPassword } from '../infrastructure/auth/password.js';
+import {
+  generateLicenseKey,
+  getPlanRow,
+  provisionTenant,
+  type LicensePlanRow,
+} from './tenant-provisioning.service.js';
 import { AppError } from '../shared/errors/app-error.js';
 import type { DbClient } from '../infrastructure/database/connection.js';
 import { runInTransaction } from '../infrastructure/database/connection.js';
 import type { Pool } from 'mysql2/promise';
-
-const TENANT_ADMIN_ROLE_ID = 'role-super-admin';
-const DEFAULT_TERMINAL_NAME = 'Counter 1';
 
 export interface TenantSummary {
   id: string;
@@ -21,7 +24,18 @@ export interface TenantSummary {
     id: string;
     expiresAt: string;
     status: 'ACTIVE' | 'REVOKED';
+    planCode: string | null;
+    pricePaise: number | null;
+    paymentNote: string | null;
   } | null;
+}
+
+export interface LicensePlanSummary {
+  code: string;
+  displayName: string;
+  durationDays: number;
+  pricePaise: number;
+  renewable: boolean;
 }
 
 interface TenantRow {
@@ -39,11 +53,14 @@ interface LicenseRow {
   id: string;
   expires_at: string;
   status: 'ACTIVE' | 'REVOKED';
+  plan_code: string | null;
+  price_paise: number | null;
+  payment_note: string | null;
 }
 
 async function getCurrentLicenseRow(db: DbClient, tenantId: string): Promise<LicenseRow | null> {
   const row = await db.get<LicenseRow>(
-    `SELECT id, expires_at, status FROM licenses
+    `SELECT id, expires_at, status, plan_code, price_paise, payment_note FROM licenses
      WHERE tenant_id = ?
      ORDER BY issued_at DESC, created_at DESC, id DESC
      LIMIT 1`,
@@ -63,7 +80,14 @@ function toSummary(row: TenantRow, license: LicenseRow | null): TenantSummary {
     isActive: row.is_active === 1,
     isSystemTenant: row.is_system_tenant === 1,
     currentLicense: license
-      ? { id: license.id, expiresAt: license.expires_at, status: license.status }
+      ? {
+          id: license.id,
+          expiresAt: license.expires_at,
+          status: license.status,
+          planCode: license.plan_code,
+          pricePaise: license.price_paise,
+          paymentNote: license.payment_note,
+        }
       : null,
   };
 }
@@ -92,10 +116,6 @@ export async function getTenantDetail(db: DbClient, tenantId: string): Promise<T
   return toSummary(row, license);
 }
 
-function generateLicenseKey(): string {
-  return randomBytes(16).toString('hex');
-}
-
 async function assertNotSystemTenant(db: DbClient, tenantId: string, action: string): Promise<void> {
   const row = await db.get<{ is_system_tenant: number }>(
     'SELECT is_system_tenant FROM tenants WHERE id = ?',
@@ -111,7 +131,11 @@ async function assertNotSystemTenant(db: DbClient, tenantId: string, action: str
 
 /** Creates a tenant, its first shop, a default terminal, its first admin
  *  user, and an initial license — all inside one transaction, since a
- *  partial failure would otherwise leave an orphaned, unusable tenant. */
+ *  partial failure would otherwise leave an orphaned, unusable tenant.
+ *
+ *  This function owns the transaction; the actual rows are written by
+ *  provisionTenant(), which is transaction-neutral so self-service signup can
+ *  reuse it inside a wider transaction of its own. */
 export async function createTenant(
   pool: Pool,
   input: {
@@ -122,103 +146,30 @@ export async function createTenant(
     contactEmail?: string | null | undefined;
     adminUsername: string;
     adminPassword: string;
-    licenseExpiresAt: string;
   },
 ): Promise<TenantSummary> {
-  const normalizedCode = input.tenantCode.trim().toUpperCase();
-
-  const tenantId = randomUUID();
-  const shopId = randomUUID();
-  const terminalId = randomUUID();
-  const userId = randomUUID();
-  const licenseId = randomUUID();
-
-  const passwordHash = await hash(input.adminPassword, {
-    memoryCost: 19456,
-    timeCost: 2,
-    parallelism: 1,
-  });
+  const passwordHash = await hashPassword(input.adminPassword);
 
   return runInTransaction(pool, async (db) => {
-    const now = new Date().toISOString();
-
-    const existing = await db.get<{ id: string }>(
-      'SELECT id FROM tenants WHERE tenant_code = ?',
-      normalizedCode,
-    );
-    if (existing) {
-      throw AppError.conflict(`Pharmacy code "${normalizedCode}" is already in use`);
-    }
-
-    await db.run(
-      `INSERT INTO tenants (id, tenant_code, display_name, contact_name, contact_phone, contact_email, is_active, is_system_tenant, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?, ?)`,
-      tenantId,
-      normalizedCode,
-      input.displayName,
-      input.contactName ?? null,
-      input.contactPhone ?? null,
-      input.contactEmail ?? null,
-      now,
-      now,
-    );
-
-    await db.run(
-      `INSERT INTO shops (id, tenant_id, name, business_type, tax_config_json, invoice_prefix, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      shopId,
-      tenantId,
-      input.displayName,
-      'PHARMACY',
-      JSON.stringify({ defaultTaxPercent: 0 }),
-      'INV',
-      now,
-      now,
-    );
-
-    await db.run(
-      `INSERT INTO terminals (id, shop_id, name, is_active, created_at)
-       VALUES (?, ?, ?, 1, ?)`,
-      terminalId,
-      shopId,
-      DEFAULT_TERMINAL_NAME,
-      now,
-    );
-
-    await db.run(
-      `INSERT INTO users (id, shop_id, username, password_hash, display_name, role_id, is_active, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-      userId,
-      shopId,
-      input.adminUsername,
+    const provisioned = await provisionTenant(db, {
+      tenantCode: input.tenantCode,
+      displayName: input.displayName,
+      contactName: input.contactName,
+      contactPhone: input.contactPhone,
+      contactEmail: input.contactEmail,
+      adminUsername: input.adminUsername,
       passwordHash,
-      `${input.displayName} Admin`,
-      TENANT_ADMIN_ROLE_ID,
-      now,
-      now,
-    );
+    });
 
-    await db.run(
-      `INSERT INTO licenses (id, tenant_id, license_key, issued_at, expires_at, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`,
-      licenseId,
-      tenantId,
-      generateLicenseKey(),
-      now,
-      input.licenseExpiresAt,
-      now,
-      now,
-    );
-
-    const license = await getCurrentLicenseRow(db, tenantId);
+    const license = await getCurrentLicenseRow(db, provisioned.tenantId);
     return toSummary(
       {
-        id: tenantId,
-        tenant_code: normalizedCode,
-        display_name: input.displayName,
-        contact_name: input.contactName ?? null,
-        contact_phone: input.contactPhone ?? null,
-        contact_email: input.contactEmail ?? null,
+        id: provisioned.tenantId,
+        tenant_code: provisioned.tenantCode,
+        display_name: provisioned.displayName,
+        contact_name: provisioned.contactName,
+        contact_phone: provisioned.contactPhone,
+        contact_email: provisioned.contactEmail,
         is_active: 1,
         is_system_tenant: 0,
       },
@@ -268,6 +219,80 @@ export async function issueLicense(
       input.notes ?? null,
       now,
       now,
+    );
+
+    const detail = await getTenantDetail(db, tenantId);
+    if (!detail) throw AppError.notFound('Tenant not found');
+    return detail;
+  });
+}
+
+export async function listActivePlans(db: DbClient): Promise<LicensePlanSummary[]> {
+  const rows = await db.all<LicensePlanRow>(
+    'SELECT code, display_name, duration_days, price_paise, is_active FROM license_plans WHERE is_active = 1 ORDER BY duration_days ASC',
+  );
+  return rows.map((row) => ({
+    code: row.code,
+    displayName: row.display_name,
+    durationDays: row.duration_days,
+    pricePaise: row.price_paise,
+    renewable: row.code !== 'TRIAL',
+  }));
+}
+
+/** Manual UPI/cash renewal — no payment gateway. Extends from
+ *  max(now, currentExpiry) by the plan's duration, snapshotting the plan's
+ *  current price onto the new license row so a later price change never
+ *  rewrites what a historical license was actually charged. Append-only,
+ *  same pattern as issueLicense() — never updates a prior license row. */
+export async function renewLicense(
+  pool: Pool,
+  tenantId: string,
+  input: { planCode: string; paymentNote?: string | null | undefined },
+): Promise<TenantSummary> {
+  if (input.planCode === 'TRIAL') {
+    throw new AppError('TRIAL_NOT_RENEWABLE', 'The trial plan cannot be renewed.', 409);
+  }
+
+  return runInTransaction(pool, async (db) => {
+    const tenant = await db.get<{ id: string; is_system_tenant: number }>(
+      'SELECT id, is_system_tenant FROM tenants WHERE id = ? FOR UPDATE',
+      tenantId,
+    );
+    if (!tenant) {
+      throw AppError.notFound('Tenant not found');
+    }
+    if (tenant.is_system_tenant === 1) {
+      throw new AppError('SYSTEM_TENANT_PROTECTED', 'The SYSTEM tenant cannot receive a license.', 409);
+    }
+
+    const plan = await getPlanRow(db, input.planCode);
+    if (!plan) {
+      throw AppError.notFound(`License plan "${input.planCode}" not found or inactive`);
+    }
+
+    const now = new Date();
+    const currentLicense = await getCurrentLicenseRow(db, tenantId);
+    const currentExpiry = currentLicense ? new Date(currentLicense.expires_at) : now;
+    const base = currentExpiry.getTime() > now.getTime() ? currentExpiry : now;
+    const newExpiresAt = new Date(
+      base.getTime() + plan.duration_days * 24 * 60 * 60 * 1000,
+    ).toISOString();
+    const nowIso = now.toISOString();
+
+    await db.run(
+      `INSERT INTO licenses (id, tenant_id, license_key, issued_at, expires_at, status, plan_code, price_paise, payment_note, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?)`,
+      randomUUID(),
+      tenantId,
+      generateLicenseKey(),
+      nowIso,
+      newExpiresAt,
+      plan.code,
+      plan.price_paise,
+      input.paymentNote ?? null,
+      nowIso,
+      nowIso,
     );
 
     const detail = await getTenantDetail(db, tenantId);

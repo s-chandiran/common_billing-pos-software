@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Fragment, useEffect, useRef, useState, type FormEvent } from 'react';
 import { formatPaise, toPaise } from '@retail-pos/shared-utils';
 import {
   importProducts,
   importProductsFromPdf,
+  listProductBatches,
   listProducts,
   updateProduct,
   type CatalogProduct,
+  type ProductBatch,
   type ProductImportSummary,
   type ProductPdfImportSummary,
 } from '../api/pos-api.js';
@@ -28,6 +30,21 @@ const SAMPLE = `[
 
 function money(paise: number): string {
   return formatPaise(Number(paise) || 0);
+}
+
+/** Same invoice-column shape as Purchases → Review import, computed live from the
+ *  current batch quantity/prices rather than the original invoice snapshot, so it
+ *  stays correct after sales reduce stock or a batch's price is edited. GST % is
+ *  split evenly into CGST/SGST, matching how sale line items are taxed elsewhere. */
+function batchInvoiceLine(batch: ProductBatch, gstRatePercent: number) {
+  const amountPaise = batch.purchasePricePaise * batch.quantity;
+  const taxablePaise = amountPaise;
+  const cgstPercent = gstRatePercent / 2;
+  const sgstPercent = gstRatePercent / 2;
+  const cgstPaise = Math.round((taxablePaise * cgstPercent) / 100);
+  const sgstPaise = Math.round((taxablePaise * sgstPercent) / 100);
+  const totalPaise = taxablePaise + cgstPaise + sgstPaise;
+  return { amountPaise, taxablePaise, cgstPercent, cgstPaise, sgstPercent, sgstPaise, totalPaise };
 }
 
 export function ProductsPage() {
@@ -58,6 +75,11 @@ export function ProductsPage() {
 
   const [addFormOpen, setAddFormOpen] = useState(false);
   const [addJsonOpen, setAddJsonOpen] = useState(false);
+
+  const [expandedProductId, setExpandedProductId] = useState<string | null>(null);
+  const [batchesByProduct, setBatchesByProduct] = useState<Record<string, ProductBatch[]>>({});
+  const [batchesLoadingId, setBatchesLoadingId] = useState<string | null>(null);
+  const [batchesError, setBatchesError] = useState<string | null>(null);
 
   const [labelTarget, setLabelTarget] = useState<CatalogProduct | null>(null);
   const [editTarget, setEditTarget] = useState<CatalogProduct | null>(null);
@@ -116,6 +138,25 @@ export function ProductsPage() {
     if (!token) return;
     const list = await listProducts(token);
     setProducts(list);
+  }
+
+  async function toggleExpand(productId: string) {
+    if (expandedProductId === productId) {
+      setExpandedProductId(null);
+      return;
+    }
+    setExpandedProductId(productId);
+    if (batchesByProduct[productId] || !token) return;
+    setBatchesError(null);
+    setBatchesLoadingId(productId);
+    try {
+      const batches = await listProductBatches(token, productId);
+      setBatchesByProduct((current) => ({ ...current, [productId]: batches }));
+    } catch (err) {
+      setBatchesError(err instanceof ApiError || err instanceof Error ? err.message : 'Failed to load batches');
+    } finally {
+      setBatchesLoadingId(null);
+    }
   }
 
   useEffect(() => {
@@ -472,66 +513,103 @@ export function ProductsPage() {
             <table className="dashboard-table catalog-table">
               <thead>
                 <tr>
+                  <th aria-label="Expand" />
+                  <th>S No</th>
                   <th>Name</th>
                   <th>HSN</th>
                   <th>Pack</th>
                   <th>GST</th>
                   <th>Barcode</th>
                   <th>Price</th>
-                  <th>Type</th>
+                  <th>Quantity</th>
+                  <th>Remaining</th>
                   <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
-                {products.map((product) => {
+                {products.map((product, index) => {
                   const barcode = product.barcodes[0];
+                  const expanded = expandedProductId === product.id;
                   return (
-                    <tr key={product.id}>
-                      <td>{product.name}</td>
-                      <td>{product.hsnCode ?? '—'}</td>
-                      <td>{product.packSize ?? '—'}</td>
-                      <td>{product.gstRatePercent != null ? `${product.gstRatePercent}%` : '—'}</td>
-                      <td>{barcode ?? '—'}</td>
-                      <td>{money(product.sellingPricePaise)}</td>
-                      <td>{product.isPharmacy ? 'Pharmacy' : 'Retail'}</td>
-                      <td>
-                        <div className="row-actions">
-                          {barcode ? (
-                            <button
-                              type="button"
-                              className="ghost icon-btn"
-                              title="Barcode / QR label"
-                              aria-label={`Barcode label for ${product.name}`}
-                              onClick={() => setLabelTarget(product)}
-                            >
-                              ▤
-                            </button>
-                          ) : null}
-                          {canEdit ? (
-                            <button
-                              type="button"
-                              className="ghost icon-btn"
-                              title="Edit product"
-                              aria-label={`Edit ${product.name}`}
-                              onClick={() => openEdit(product)}
-                            >
-                              ✎
-                            </button>
-                          ) : null}
-                          {canEdit ? (
-                            <button
-                              type="button"
-                              className="ghost icon-btn danger"
-                              title="Delete product"
-                              aria-label={`Delete ${product.name}`}
-                              onClick={() => void handleDelete(product)}
-                            >
-                              🗑
-                            </button>
-                          ) : null}
-                        </div>
-                      </td>
-                    </tr>
+                    <Fragment key={product.id}>
+                      <tr>
+                        <td>
+                          <button
+                            type="button"
+                            className="ghost icon-btn"
+                            title={expanded ? 'Hide batches' : 'Show batches'}
+                            aria-label={`${expanded ? 'Hide' : 'Show'} batches for ${product.name}`}
+                            aria-expanded={expanded}
+                            onClick={() => void toggleExpand(product.id)}
+                          >
+                            {expanded ? '▾' : '▸'}
+                          </button>
+                        </td>
+                        <td>{index + 1}</td>
+                        <td>{product.name}</td>
+                        <td>{product.hsnCode ?? '—'}</td>
+                        <td>{product.packSize ?? '—'}</td>
+                        <td>{product.gstRatePercent != null ? `${product.gstRatePercent}%` : '—'}</td>
+                        <td>{barcode ?? '—'}</td>
+                        <td>{money(product.sellingPricePaise)}</td>
+                        <td>{product.totalReceivedQuantity ?? '—'}</td>
+                        <td>{product.availableQuantity ?? '—'}</td>
+                        <td>
+                          <div className="row-actions">
+                            {barcode ? (
+                              <button
+                                type="button"
+                                className="ghost icon-btn"
+                                title="Barcode / QR label"
+                                aria-label={`Barcode label for ${product.name}`}
+                                onClick={() => setLabelTarget(product)}
+                              >
+                                ▤
+                              </button>
+                            ) : null}
+                            {canEdit ? (
+                              <button
+                                type="button"
+                                className="ghost icon-btn"
+                                title="Edit product"
+                                aria-label={`Edit ${product.name}`}
+                                onClick={() => openEdit(product)}
+                              >
+                                ✎
+                              </button>
+                            ) : null}
+                            {canEdit ? (
+                              <button
+                                type="button"
+                                className="ghost icon-btn danger"
+                                title="Delete product"
+                                aria-label={`Delete ${product.name}`}
+                                onClick={() => void handleDelete(product)}
+                              >
+                                🗑
+                              </button>
+                            ) : null}
+                          </div>
+                        </td>
+                      </tr>
+                      {expanded ? (
+                        <tr className="batch-accordion-row">
+                          <td colSpan={11}>
+                            {batchesLoadingId === product.id ? (
+                              <p className="muted">Loading batches…</p>
+                            ) : batchesError ? (
+                              <p className="error">{batchesError}</p>
+                            ) : (
+                              <BatchAccordion
+                                batches={batchesByProduct[product.id] ?? []}
+                                hsnCode={product.hsnCode ?? null}
+                                gstRatePercent={product.gstRatePercent ?? 0}
+                              />
+                            )}
+                          </td>
+                        </tr>
+                      ) : null}
+                    </Fragment>
                   );
                 })}
               </tbody>
@@ -595,5 +673,67 @@ export function ProductsPage() {
         </div>
       ) : null}
     </div>
+  );
+}
+
+/** Batch-level table for one expanded product row, matching the vendor invoice's own
+ *  columns (S No, HSN, Batch No., Exp. Date, MRP, Sale Rate, Quantity, Amount, Taxable
+ *  Amount, CGST %, CGST Amount, SGST %, SGST Amount, Total). */
+function BatchAccordion({
+  batches,
+  hsnCode,
+  gstRatePercent,
+}: {
+  batches: ProductBatch[];
+  hsnCode: string | null;
+  gstRatePercent: number;
+}) {
+  if (batches.length === 0) {
+    return <p className="muted">No batches recorded for this product yet.</p>;
+  }
+  return (
+    <table className="dashboard-table batch-table">
+      <thead>
+        <tr>
+          <th>S No</th>
+          <th>HSN Code</th>
+          <th>Batch No.</th>
+          <th>Exp. Date</th>
+          <th>MRP (Pack)</th>
+          <th>Sale Rate</th>
+          <th>Quantity</th>
+          <th>Amount</th>
+          <th>Taxable Amount</th>
+          <th>CGST %</th>
+          <th>CGST Amount</th>
+          <th>SGST %</th>
+          <th>SGST Amount</th>
+          <th>Total</th>
+        </tr>
+      </thead>
+      <tbody>
+        {batches.map((batch, index) => {
+          const line = batchInvoiceLine(batch, gstRatePercent);
+          return (
+            <tr key={batch.id}>
+              <td>{index + 1}</td>
+              <td>{hsnCode ?? '—'}</td>
+              <td>{batch.batchNumber}</td>
+              <td>{batch.expiryDate}</td>
+              <td>{money(batch.mrpPaise)}</td>
+              <td>{money(batch.purchasePricePaise)}</td>
+              <td>{batch.quantity}</td>
+              <td>{money(line.amountPaise)}</td>
+              <td>{money(line.taxablePaise)}</td>
+              <td>{line.cgstPercent}</td>
+              <td>{money(line.cgstPaise)}</td>
+              <td>{line.sgstPercent}</td>
+              <td>{money(line.sgstPaise)}</td>
+              <td>{money(line.totalPaise)}</td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
   );
 }

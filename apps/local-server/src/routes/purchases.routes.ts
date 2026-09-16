@@ -4,12 +4,13 @@ import { updatePurchaseInvoiceItemsSchema } from '@retail-pos/shared-validation'
 import type { DatabaseConnection } from '../infrastructure/database/connection.js';
 import { isSessionRevoked } from '../infrastructure/database/repositories/auth.repository.js';
 import { PurchasesRepository } from '../infrastructure/database/repositories/purchases.repository.js';
+import { SqlTenantRepository } from '../infrastructure/database/repositories/tenant.repository.js';
 import { PurchasesService } from '../application/purchases.service.js';
 import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
 import { AppError } from '../shared/errors/app-error.js';
 import {
   authorize,
-  createAuthenticateMiddleware,
+  createProtectedPreHandlers,
   requireShopId,
 } from '../shared/middleware/auth.middleware.js';
 
@@ -32,9 +33,10 @@ export async function registerPurchasesRoutes(
   const service = new PurchasesService(repo, uploadDir);
 
   const tokenSigner = createTokenSigner(jwtSecret);
-  const authenticate = createAuthenticateMiddleware(
+  const protectedPreHandlers = createProtectedPreHandlers(
     (token) => tokenSigner.verifyAccessToken(token),
     (sessionId) => isSessionRevoked(db.db, sessionId),
+    new SqlTenantRepository(db.db),
   );
 
   const shopId = requireShopId;
@@ -42,7 +44,7 @@ export async function registerPurchasesRoutes(
 
   app.post(
     '/v1/purchases/import/upload',
-    { preHandler: [authenticate, authorize('purchases.create')] },
+    { preHandler: [...protectedPreHandlers, authorize('purchases.create')] },
     async (request, reply) => {
       const file = await request.file();
       if (!file) {
@@ -73,7 +75,7 @@ export async function registerPurchasesRoutes(
 
   app.get(
     '/v1/purchases/import',
-    { preHandler: [authenticate, authorize('purchases.create')] },
+    { preHandler: [...protectedPreHandlers, authorize('purchases.create')] },
     async (request, reply) => {
       const query = request.query as { page?: string; pageSize?: string };
       const page = Number.parseInt(query.page ?? '1', 10) || 1;
@@ -85,7 +87,7 @@ export async function registerPurchasesRoutes(
 
   app.get(
     '/v1/purchases/import/:id',
-    { preHandler: [authenticate, authorize('purchases.create')] },
+    { preHandler: [...protectedPreHandlers, authorize('purchases.create')] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       try {
@@ -99,7 +101,7 @@ export async function registerPurchasesRoutes(
 
   app.put(
     '/v1/purchases/import/:id/items',
-    { preHandler: [authenticate, authorize('purchases.create')] },
+    { preHandler: [...protectedPreHandlers, authorize('purchases.create')] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const body = updatePurchaseInvoiceItemsSchema.parse(request.body);
@@ -114,7 +116,7 @@ export async function registerPurchasesRoutes(
 
   app.post(
     '/v1/purchases/import/:id/confirm',
-    { preHandler: [authenticate, authorize('purchases.create')] },
+    { preHandler: [...protectedPreHandlers, authorize('purchases.create')] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       try {

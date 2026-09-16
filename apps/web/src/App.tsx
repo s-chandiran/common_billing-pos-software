@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { getSettings } from './api/pos-api.js';
 import { getAccessToken, userHasPermission } from './lib/session.js';
 import { LoginPage } from './pages/LoginPage.js';
+import { SignupPage } from './pages/SignupPage.js';
 import { PosPage } from './pages/PosPage.js';
 import { DashboardPage } from './pages/DashboardPage.js';
 import { ProductsPage } from './pages/ProductsPage.js';
@@ -18,6 +19,7 @@ function defaultView(): AppView {
 
 export function App() {
   const [authed, setAuthed] = useState(() => Boolean(getAccessToken()));
+  const [showSignup, setShowSignup] = useState(false);
   const [view, setView] = useState<AppView>(() => defaultView());
   const [importId, setImportId] = useState<string | null>(null);
   const [shopName, setShopName] = useState<string | null>(null);
@@ -36,6 +38,19 @@ export function App() {
   }, [authed]);
 
   if (!authed) {
+    if (showSignup) {
+      return (
+        <SignupPage
+          onSignedUp={(warning) => {
+            setShowSignup(false);
+            setAuthed(true);
+            setView(defaultView());
+            setLicenseWarning(warning ?? null);
+          }}
+          onBackToLogin={() => setShowSignup(false)}
+        />
+      );
+    }
     return (
       <LoginPage
         onLoggedIn={(warning) => {
@@ -43,6 +58,7 @@ export function App() {
           setView(defaultView());
           setLicenseWarning(warning ?? null);
         }}
+        onSignUp={() => setShowSignup(true)}
       />
     );
   }

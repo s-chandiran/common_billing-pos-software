@@ -9,7 +9,7 @@ export interface CartLine {
   batchNumber?: string | null;
   expiryDate?: string | null;
   mrpPaise?: number | null;
-  availableQuantity?: number;
+  availableQuantity?: number | undefined;
 }
 
 export interface CartState {
@@ -30,7 +30,7 @@ export function addProduct(
     batchNumber?: string | null;
     expiryDate?: string | null;
     mrpPaise?: number | null;
-    availableQuantity?: number;
+    availableQuantity?: number | undefined;
   },
 ): CartState {
   const existing = cart.lines.find((line) => line.productId === product.id);

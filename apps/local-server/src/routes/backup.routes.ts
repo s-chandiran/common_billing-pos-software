@@ -3,10 +3,11 @@ import type { ServerConfig } from '../config/index.js';
 import { BackupService } from '../application/backup.service.js';
 import type { DatabaseConnection } from '../infrastructure/database/connection.js';
 import { isSessionRevoked } from '../infrastructure/database/repositories/auth.repository.js';
+import { SqlTenantRepository } from '../infrastructure/database/repositories/tenant.repository.js';
 import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
 import {
   authorize,
-  createAuthenticateMiddleware,
+  createProtectedPreHandlers,
   requireShopId,
 } from '../shared/middleware/auth.middleware.js';
 
@@ -42,16 +43,17 @@ export async function registerBackupRoutes(
   const backupService = new BackupService(db.db);
 
   const tokenSigner = createTokenSigner(jwtSecret);
-  const authenticate = createAuthenticateMiddleware(
+  const protectedPreHandlers = createProtectedPreHandlers(
     (token) => tokenSigner.verifyAccessToken(token),
     (sessionId) => isSessionRevoked(db.db, sessionId),
+    new SqlTenantRepository(db.db),
   );
 
   const shopId = requireShopId;
 
   app.get(
     '/v1/backups',
-    { preHandler: [authenticate, authorize('backups.create')] },
+    { preHandler: [...protectedPreHandlers, authorize('backups.create')] },
     async (request, reply) => {
       const backups = (await backupService.listBackups(shopId(request))).map(toPublicBackup);
       reply.send({ success: true, data: backups, requestId: request.id });
@@ -60,7 +62,7 @@ export async function registerBackupRoutes(
 
   app.post(
     '/v1/backups',
-    { preHandler: [authenticate, authorize('backups.create')] },
+    { preHandler: [...protectedPreHandlers, authorize('backups.create')] },
     async (request, reply) => {
       const backup = await backupService.createBackup({
         shopId: shopId(request),
@@ -74,7 +76,7 @@ export async function registerBackupRoutes(
 
   app.post(
     '/v1/backups/:id/verify',
-    { preHandler: [authenticate, authorize('backups.create')] },
+    { preHandler: [...protectedPreHandlers, authorize('backups.create')] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const result = await backupService.verifyBackup(shopId(request), id);

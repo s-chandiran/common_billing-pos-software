@@ -38,10 +38,13 @@ function esc(value: unknown): string {
     .replace(/'/g, '&#39;');
 }
 
+// Always rendered in IST regardless of the server process's own timezone —
+// see the matching comment in invoice-pdf.ts.
 function formatDateTime(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
     day: '2-digit',
     month: '2-digit',
     year: 'numeric',

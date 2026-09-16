@@ -43,10 +43,25 @@ export const createTenantSchema = z.object({
   contactEmail: z.string().email().max(255).optional().nullable(),
   adminUsername: z.string().min(1).max(100),
   adminPassword: z.string().min(6).max(200),
-  licenseExpiresAt: licenseExpiresAtSchema,
 });
 
 export type CreateTenantInput = z.infer<typeof createTenantSchema>;
+
+/** Self-service pharmacy signup — unverified for now (no email/OTP), so
+ *  contact fields are optional bookkeeping only and are never written to
+ *  users.email/users.phone (those stay reserved for a verified identity,
+ *  added when the paid-plan upgrade path needs it). */
+export const signupTenantSchema = z.object({
+  tenantCode: tenantCodeSchema,
+  displayName: z.string().min(1).max(255),
+  adminUsername: z.string().min(1).max(100),
+  adminPassword: z.string().min(6).max(200),
+  contactName: z.string().max(255).optional().nullable(),
+  contactPhone: z.string().max(32).optional().nullable(),
+  contactEmail: z.string().email().max(255).optional().nullable(),
+});
+
+export type SignupTenantInput = z.infer<typeof signupTenantSchema>;
 
 export const setTenantActiveSchema = z.object({
   isActive: z.boolean(),
@@ -58,6 +73,20 @@ export const issueLicenseSchema = z.object({
 });
 
 export type IssueLicenseInput = z.infer<typeof issueLicenseSchema>;
+
+/** Renewable plan codes — TRIAL is deliberately excluded here since it is
+ *  only ever issued once by createTenant() and is rejected by renewLicense(). */
+export const licensePlanCodeSchema = z.enum(['MONTH_1', 'MONTH_3', 'MONTH_6', 'YEAR_1']);
+
+/** Manual UPI/cash renewal — no payment gateway. `paymentNote` is free-text
+ *  bookkeeping only (e.g. "UPI: 428193746281", "Cash - receipt #1029"), never
+ *  a payment-status field. */
+export const renewLicenseSchema = z.object({
+  planCode: licensePlanCodeSchema,
+  paymentNote: z.string().max(100).optional().nullable(),
+});
+
+export type RenewLicenseInput = z.infer<typeof renewLicenseSchema>;
 
 export const paymentMethodSchema = z.enum(['CASH', 'CARD', 'UPI']);
 
