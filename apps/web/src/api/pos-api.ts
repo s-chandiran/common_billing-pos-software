@@ -1,4 +1,4 @@
-import { apiRequest, apiRequestBlob, apiUpload } from './client.js';
+import { apiRequest, apiRequestBlob, apiRequestWithMeta, apiUpload } from './client.js';
 
 export interface LoginResult {
   accessToken: string;
@@ -112,6 +112,8 @@ export interface DashboardTrendPoint {
   date: string;
   saleCount: number;
   revenuePaise: number;
+  /** Units sold that day. */
+  itemCount: number;
 }
 
 export interface DashboardTopProduct {
@@ -126,10 +128,32 @@ export interface DashboardPaymentMethod {
   revenuePaise: number;
 }
 
+/** `CRITICAL` when quantity is at or below half the shop's low-stock threshold. */
+export type DashboardStockStatus = 'CRITICAL' | 'LOW';
+
 export interface DashboardLowStockItem {
   productId: string;
   name: string;
   quantity: number;
+  status: DashboardStockStatus;
+}
+
+export interface DashboardExpiryItem {
+  productId: string;
+  name: string;
+  batchNumber: string;
+  expiryDate: string;
+  /** Calendar days until expiry in shop time: -1 yesterday, 0 today, 1 tomorrow. */
+  daysLeft: number;
+  quantity: number;
+}
+
+/** Counts are distinct products; `items` are individual batches. */
+export interface DashboardExpiry {
+  expiredCount: number;
+  within7Count: number;
+  within30Count: number;
+  items: DashboardExpiryItem[];
 }
 
 export interface DashboardRecentSale {
@@ -137,6 +161,8 @@ export interface DashboardRecentSale {
   invoiceNumber: string;
   totalPaise: number;
   createdAt: string;
+  /** `'SPLIT'` for a bill settled with mixed tenders, `null` when unpaid. */
+  paymentMethod: string | null;
 }
 
 export interface DashboardAnalytics {
@@ -144,12 +170,14 @@ export interface DashboardAnalytics {
   todaysRevenuePaise: number;
   totalProducts: number;
   lowStockCount: number;
+  criticalStockCount: number;
   lowStockThreshold: number;
   inventoryValuePaise: number;
   trend: DashboardTrendPoint[];
   topProducts: DashboardTopProduct[];
   paymentMethods: DashboardPaymentMethod[];
   lowStockItems: DashboardLowStockItem[];
+  expiry: DashboardExpiry;
   recentSales: DashboardRecentSale[];
 }
 
@@ -190,19 +218,31 @@ export function signup(input: SignupInput) {
   });
 }
 
-export function searchProducts(
+/**
+ * How the server satisfied a product search. Deliberately a parallel contract to
+ * `ProductMatchMode` in `packages/domain-core/src/catalog/catalog.types.ts` — apps/web may not
+ * import domain-core (one-way dependency rule). Keep the two unions identical.
+ */
+export type ProductMatchMode = 'BARCODE' | 'PREFIX' | 'CONTAINS';
+
+export async function searchProducts(
   token: string,
   params: { q?: string; barcode?: string; limit?: number },
-) {
+): Promise<{ products: ProductSearchResult[]; matchMode: ProductMatchMode }> {
   const usp = new URLSearchParams();
   if (params.q) usp.set('q', params.q);
   if (params.barcode) usp.set('barcode', params.barcode);
   if (params.limit) usp.set('limit', String(params.limit));
-  return apiRequest<ProductSearchResult[]>(`/v1/products/search?${usp}`, { token });
+  const { data, meta } = await apiRequestWithMeta<
+    ProductSearchResult[],
+    { matchMode?: ProductMatchMode }
+  >(`/v1/products/search?${usp}`, { token });
+  return { products: data, matchMode: meta?.matchMode ?? 'PREFIX' };
 }
 
-export function searchByBarcode(token: string, barcode: string) {
-  return searchProducts(token, { barcode });
+export async function searchByBarcode(token: string, barcode: string) {
+  const { products } = await searchProducts(token, { barcode });
+  return products;
 }
 
 export function createSale(
@@ -235,6 +275,66 @@ export function updateSettings(token: string, patch: UpdateShopSettingsInput) {
 
 export function uploadShopLogo(token: string, file: File) {
   return apiUpload<ShopSettings>('/v1/settings/logo', token, file);
+}
+
+// --- Integration settings (SUPER_ADMIN only) ---------------------------------
+//
+// Deliberately separate endpoints from /v1/settings above: the server gates these on the
+// SUPER_ADMIN role AND the `settings.integrations` permission, because they carry a
+// pharmacy's WhatsApp credentials. The shop is taken from the access token on the server
+// — there is no shopId to send, and sending one would be rejected by a .strict() schema.
+
+/** A secret setting is never returned as a value. `isSet` says whether one is stored and
+ *  `hint` is the last four characters, for display only. */
+export type IntegrationSetting =
+  | { key: string; isSecret: true; isSet: boolean; hint: string | null }
+  | { key: string; isSecret: false; value: unknown };
+
+export type IntegrationGroup = 'whatsapp' | 'notifications';
+
+export interface WhatsappSettingsPatch {
+  enabled?: boolean;
+  provider?: 'meta_cloud' | null;
+  phone_number_id?: string | null;
+  access_token?: string | null;
+  template_name?: string | null;
+  template_lang?: string | null;
+  attach_pdf?: boolean;
+  graph_version?: string | null;
+}
+
+export interface WhatsappTestResult {
+  ok: boolean;
+  reason?: string;
+  providerMessageId?: string | null;
+  detail?: string;
+}
+
+export function getIntegrationSettings(token: string, group: IntegrationGroup) {
+  return apiRequest<IntegrationSetting[]>(`/v1/settings/integrations/${group}`, { token });
+}
+
+/** A key omitted from the patch keeps its stored value — which is how the form submits
+ *  without the operator re-typing a saved access token. An explicit null clears a key. */
+export function updateIntegrationSettings(
+  token: string,
+  group: IntegrationGroup,
+  patch: WhatsappSettingsPatch | Record<string, unknown>,
+) {
+  return apiRequest<IntegrationSetting[]>(`/v1/settings/integrations/${group}`, {
+    method: 'PUT',
+    token,
+    body: JSON.stringify(patch),
+  });
+}
+
+/** Explicit recipient, typed by the operator. Never a customer's number. */
+export function sendWhatsappTest(token: string, recipient: string) {
+  return apiRequest<WhatsappTestResult>('/v1/settings/integrations/whatsapp/test', {
+    method: 'POST',
+    token,
+    body: JSON.stringify({ recipient }),
+  });
 }
 
 export interface CatalogProduct {
@@ -289,8 +389,10 @@ export interface ProductPdfImportSummary extends ProductImportSummary {
   linesFound: number;
 }
 
-export function getDashboardAnalytics(token: string) {
-  return apiRequest<DashboardAnalytics>('/v1/reports/dashboard', { token });
+/** `days` is the analytics window: 1 = today, omitted = the server default of 14. */
+export function getDashboardAnalytics(token: string, days?: number) {
+  const query = days ? `?days=${days}` : '';
+  return apiRequest<DashboardAnalytics>(`/v1/reports/dashboard${query}`, { token });
 }
 
 export function listProducts(token: string) {

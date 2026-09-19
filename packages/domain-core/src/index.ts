@@ -47,9 +47,13 @@ export { ReportsService } from './reports/reports.service.js';
 export type {
   DailySalesReport,
   DashboardAnalytics,
+  DashboardExpiry,
+  DashboardExpiryItem,
   DashboardLowStockItem,
+  DashboardPaymentLabel,
   DashboardPaymentMethod,
   DashboardRecentSale,
+  DashboardStockStatus,
   DashboardTopProduct,
   DashboardTrendPoint,
   InventoryReport,
@@ -96,4 +100,7 @@ export type {
   PharmacyImportSummary,
   Product,
   ProductBatch,
+  ProductMatchMode,
+  ProductNameMatch,
+  ProductSearchOutcome,
 } from './catalog/catalog.types.js';

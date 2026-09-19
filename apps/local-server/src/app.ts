@@ -16,6 +16,10 @@ import { registerBackupRoutes } from './routes/backup.routes.js';
 import { registerQrRoutes } from './routes/qr.routes.js';
 import { registerHealthRoutes } from './routes/health.routes.js';
 import { registerPurchasesRoutes } from './routes/purchases.routes.js';
+import { registerIntegrationSettingsRoutes } from './routes/integration-settings.routes.js';
+import { SqliteSalesRepository } from './infrastructure/database/repositories/sales.repository.js';
+import { loadInvoiceView } from './application/invoice-view.service.js';
+import { startBackgroundDrain } from './application/notification-dispatcher.js';
 import { registerErrorHandler } from './shared/middleware/error-handler.js';
 
 export async function buildApp() {
@@ -83,6 +87,7 @@ export async function buildApp() {
   await registerInventoryRoutes(app, db, config.jwtSecret);
   await registerSalesRoutes(app, db, config.jwtSecret, config.shopLogoDir);
   await registerReportsRoutes(app, db, config.jwtSecret);
+  await registerIntegrationSettingsRoutes(app, db, config.jwtSecret);
   await registerBackupRoutes(app, db, config, config.jwtSecret);
   await registerQrRoutes(app, db, config, config.jwtSecret);
 
@@ -100,7 +105,18 @@ export async function buildApp() {
 }
 
 export async function startServer() {
-  const { app, config } = await buildApp();
+  const { app, config, db } = await buildApp();
+
+  // Notification outbox drain. Started here and NOT in buildApp() on purpose: tests
+  // build the app directly, and a 60s interval plus a kick() on every sale would leave
+  // timers and stray queries behind in Vitest. The interval is .unref()'d either way.
+  const salesRepo = new SqliteSalesRepository(db.db, db.pool);
+  startBackgroundDrain({
+    db: db.db,
+    log: app.log,
+    loadInvoiceView: (shopId, saleId) =>
+      loadInvoiceView(db.db, salesRepo, config.shopLogoDir, shopId, saleId),
+  });
 
   const shutdown = async (signal: string) => {
     app.log.info({ signal }, 'graceful_shutdown_started');

@@ -34,6 +34,7 @@ them."* and hides both Add buttons.
 | Drop or browse a `.pdf` | `POST /v1/products/import/pdf` (multipart, field `file`) |
 | Save changes in Edit | `PATCH /v1/products/:id` |
 | Delete | `PATCH /v1/products/:id` with `{ isActive: false }` |
+| Expand a product row (first time only, then cached) | `GET /v1/products/:productId/batches` → `listProductBatches()` |
 
 Both import endpoints return a `ProductImportSummary`
 (`linesProcessed / productsCreated / batchesAdded / batchesToppedUp / failed` plus a per-line
@@ -49,8 +50,32 @@ Both import endpoints return a `ProductImportSummary`
   (`.pdf,.json,.csv`) and a paste textarea pre-filled with a one-item JSON sample.
 - Feedback strip: red error line, amber `parseWarnings` banner, green import summary line.
 - **QR labels for imported items** panel — only after an import that returned barcodes.
-- **Catalog (N)** table: Name, HSN, Pack, GST, Barcode, Price, Type (`Pharmacy`/`Retail`), Actions
-  (label ▤ / edit ✎ / delete 🗑).
+- **Catalog (N)** table: an expand toggle (▸/▾), S No, Name, HSN, Pack, GST, Barcode, Price,
+  Quantity, Remaining, Actions (label ▤ / edit ✎ / delete 🗑). **S No** is just the row's position
+  in the list (not a stored id). The `Pharmacy`/`Retail` Type column shown in earlier versions of
+  this screen was removed — `product.isPharmacy` is still returned by the API and still drives
+  pharmacy-only behaviour elsewhere (batch/expiry handling, FEFO), it's just not displayed as its
+  own column here any more. **Quantity** is
+  `totalReceivedQuantity` — lifetime units ever added to stock (opening stock, purchases,
+  adjustments in, transfers in, sale returns); **Remaining** is `availableQuantity` — units
+  sellable right now (non-expired batch stock for pharmacy products, `inventory_balances` for
+  retail). Both come pre-computed from `GET /v1/products`
+  ([catalog.repository.ts:390](../../apps/local-server/src/infrastructure/database/repositories/catalog.repository.ts:390));
+  a product with no movement history shows `—` in both columns.
+- **Batch accordion** — clicking the ▸ toggle on a product row expands an inline sub-table listing
+  every batch of that product with the same column set as the vendor invoice PDF and the Purchase
+  Import Review screen: S No, HSN Code, Batch No., Exp. Date, MRP (Pack), Sale Rate, Quantity,
+  Amount, Taxable Amount, CGST %, CGST Amount, SGST %, SGST Amount, Total
+  ([ProductsPage.tsx `BatchAccordion`](../../apps/web/src/pages/ProductsPage.tsx)). Batches are
+  fetched once per product (`GET /v1/products/:productId/batches`) and cached in
+  `batchesByProduct` state; re-expanding the same product does not refetch. **Sale Rate** here is
+  the batch's `purchasePricePaise` (what the pharmacy paid per unit, same field the vendor PDF
+  confusingly labels "Sale Rate") — not the retail selling price. Amount/Taxable/CGST/SGST/Total
+  are **computed live** (`batchInvoiceLine()`) from the batch's current `quantity` ×
+  `purchasePricePaise` and the product's own `gstRatePercent` split evenly into CGST/SGST — they
+  are not the frozen numbers from whichever purchase invoice originally created the batch, so they
+  stay correct as stock is sold or a batch's price is corrected later. A product with no batches
+  shows "No batches recorded for this product yet."
 - **Edit product** modal: Name, SKU, HSN, Pack, Selling price ₹.
 - **Barcode label** modal: switch between barcode and QR, download as PNG or JPG.
 
@@ -93,10 +118,6 @@ Both import endpoints return a `ProductImportSummary`
 
 - **No pagination, search, sort or filter** on the catalog table — every active product renders at
   once.
-- No stock quantity column: the table shows catalog data, not on-hand stock, despite the screen
-  being called Inventory.
-- No batch list or expiry view per product (`GET /v1/products/:productId/batches` exists on the API
-  with no UI).
 - No way to reactivate a soft-deleted product, and deleted rows simply vanish from the list.
 - Edit cannot change GST %, category, or the pharmacy/retail flag.
 - `window.confirm` for delete; no undo.

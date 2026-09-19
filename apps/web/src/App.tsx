@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { getSettings } from './api/pos-api.js';
 import { getAccessToken, userHasPermission } from './lib/session.js';
+import { SESSION_EXPIRED_EVENT } from './lib/auth-refresh.js';
 import { LoginPage } from './pages/LoginPage.js';
 import { SignupPage } from './pages/SignupPage.js';
 import { PosPage } from './pages/PosPage.js';
@@ -24,6 +25,21 @@ export function App() {
   const [importId, setImportId] = useState<string | null>(null);
   const [shopName, setShopName] = useState<string | null>(null);
   const [licenseWarning, setLicenseWarning] = useState<{ daysRemaining: number; message: string } | null>(null);
+  const [sessionExpired, setSessionExpired] = useState(false);
+
+  // A session that can no longer be refreshed must land on Login, not leave the
+  // operator on a signed-in-looking shell where every screen shows a bare
+  // "Invalid or expired access token". auth-refresh.ts has already cleared
+  // storage by the time this fires.
+  useEffect(() => {
+    function handleSessionExpired() {
+      setAuthed(false);
+      setLicenseWarning(null);
+      setSessionExpired(true);
+    }
+    window.addEventListener(SESSION_EXPIRED_EVENT, handleSessionExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, handleSessionExpired);
+  }, []);
 
   useEffect(() => {
     if (!authed) {
@@ -43,6 +59,7 @@ export function App() {
         <SignupPage
           onSignedUp={(warning) => {
             setShowSignup(false);
+            setSessionExpired(false);
             setAuthed(true);
             setView(defaultView());
             setLicenseWarning(warning ?? null);
@@ -53,7 +70,9 @@ export function App() {
     }
     return (
       <LoginPage
+        sessionExpired={sessionExpired}
         onLoggedIn={(warning) => {
+          setSessionExpired(false);
           setAuthed(true);
           setView(defaultView());
           setLicenseWarning(warning ?? null);
@@ -87,7 +106,7 @@ export function App() {
           {licenseWarning.message}
         </div>
       ) : null}
-      {view === 'dashboard' ? <DashboardPage /> : null}
+      {view === 'dashboard' ? <DashboardPage onNavigate={setView} /> : null}
       {view === 'pos' ? <PosPage /> : null}
       {view === 'inventory' ? <ProductsPage /> : null}
       {view === 'purchases' ? (

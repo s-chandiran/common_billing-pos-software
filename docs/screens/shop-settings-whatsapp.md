@@ -1,0 +1,134 @@
+# Shop Settings → WhatsApp invoice notifications
+
+Per-pharmacy configuration for sending a completed bill to the customer on WhatsApp: the Meta
+Cloud API credentials, the approved template name, whether the invoice PDF is attached, and a
+**Send test message** button. Visible to **SUPER_ADMIN only**.
+
+**Source:** [WhatsappSettingsSection.tsx](../../apps/web/src/components/WhatsappSettingsSection.tsx),
+rendered by [ShopSettingsPage.tsx](../../apps/web/src/pages/ShopSettingsPage.tsx).
+
+It is a section of the Shop Settings screen, not a screen of its own — no new `AppView` — but it
+has its own form, its own endpoints and its own gate, so it is documented separately. See
+[shop-settings.md](shop-settings.md) for the rest of that screen.
+
+## Entry and exit
+
+- Reached only through **Settings** in the sidebar (`AppView = 'settings'`), below the
+  Print Header section.
+- Rendered only when `canConfigureIntegrations()` is true: the stored user's `roleName` is
+  `SUPER_ADMIN` **and** they hold `settings.integrations`. For anyone else the section is absent
+  entirely — the screen never even fetches the configuration.
+- No exit of its own; **Back to POS** belongs to the parent screen.
+
+## Permissions
+
+| Call | Guard (server) |
+| --- | --- |
+| `GET /v1/settings/integrations/:group` | `requireRole('SUPER_ADMIN')` **and** `authorize('settings.integrations')` |
+| `PUT /v1/settings/integrations/:group` | same |
+| `POST /v1/settings/integrations/whatsapp/test` | same, plus a 5-per-15-minutes rate limit |
+
+Both checks are deliberate. `settings.integrations` (added in migration
+`029_app_settings_and_integrations_permission.sql`, granted to SUPER_ADMIN only) makes the gate
+read like every other gate in the codebase; `requireRole('SUPER_ADMIN')`
+([auth.middleware.ts](../../apps/local-server/src/shared/middleware/auth.middleware.ts)) is what
+keeps the requirement true if that permission is ever granted to another role. The client-side
+check is cosmetic.
+
+The existing `settings.view` / `settings.update` permissions do **not** reach these routes, so a
+role that can edit the print header still cannot see a WhatsApp token.
+
+## Data flow
+
+| Action | Call |
+| --- | --- |
+| Section mount | `GET /v1/settings/integrations/whatsapp` |
+| Save WhatsApp settings | `PUT /v1/settings/integrations/whatsapp` |
+| Clear stored token | `PUT /v1/settings/integrations/whatsapp` with `{ "access_token": null }` |
+| Send test message | `POST /v1/settings/integrations/whatsapp/test` with `{ "recipient": "..." }` |
+
+The shop is **never** sent: it comes from the access token via `requireShopId(request)`. There is
+no `:shopId` parameter and no `shopId` body field, and the request schemas are `.strict()`, so an
+attempt to smuggle one in returns `400` rather than being ignored.
+
+### Fields
+
+| Field | Setting key | Notes |
+| --- | --- | --- |
+| Send invoices on WhatsApp | `whatsapp.enabled` | Default `false` |
+| Attach the invoice PDF | `whatsapp.attach_pdf` | Default `true` |
+| Phone number ID | `whatsapp.phone_number_id` | From Meta → WhatsApp → API setup |
+| Access token | `whatsapp.access_token` | **Secret.** Encrypted at rest, never returned |
+| Template name | `whatsapp.template_name` | Must be approved in Meta |
+| Template language | `whatsapp.template_lang` | Default `en` |
+| Graph API version | `whatsapp.graph_version` | Default `v21.0`; configuration so a Meta deprecation is an ops action, not a release |
+
+### How the secret behaves
+
+- `GET` returns `{ key: 'access_token', isSecret: true, isSet, hint }` — never a value, to any
+  caller. `hint` is the last four characters, and is withheld entirely for values under 12
+  characters.
+- The input renders **empty**, with `••••xxxx (saved — leave blank to keep)` as its placeholder.
+- Submitting it blank omits the key from the patch, so the stored value is untouched. That is how
+  an operator can change the template name without re-typing the token.
+- **Clear stored token** sends an explicit `null`, which is the only way to remove it.
+- Stored as AES-256-GCM in `app_settings.value_encrypted`, with the AAD bound to
+  `shopId:setting_group:setting_key` — see
+  [secret-box.ts](../../apps/local-server/src/infrastructure/security/secret-box.ts).
+
+## Business rules and behaviour
+
+- **One pharmacy, one configuration.** Every row in `app_settings` carries `shop_id`, every query
+  carries `shop_id = ?`, and the resolved-config cache is keyed by shop. There is no environment
+  fallback for any credential, deliberately: a global token would be one WhatsApp account sending
+  every pharmacy's bills. See `docs/BUSINESS_RULES.md` § WhatsApp notifications.
+- **`NOTIFY_MODE` outranks everything.** It defaults to `sandbox`, in which nothing is ever sent
+  however complete a pharmacy's configuration is. The server logs
+  `WhatsApp notifications: SANDBOX | LIVE` once at startup so this is never a mystery, and the
+  test button reports `sandbox_mode` rather than silently succeeding.
+- **`SETTINGS_ENCRYPTION_KEY` is required to store a secret.** Absent, saving the access token
+  returns `503 ENCRYPTION_NOT_CONFIGURED` and the channel never sends. Malformed, the server
+  refuses to start.
+- **Template contract is frozen** (`docs/BUSINESS_RULES.md`): one document header plus three body
+  variables — shop name, bill number, total. The provider never sends free-form text, because a
+  business-initiated WhatsApp message outside a 24-hour session must use an approved template.
+- **The test send exercises the real path**: same template, and a *synthetic* one-line PDF when
+  `attach_pdf` is on. It reads no sale, no customer and no invoice; the recipient is typed by the
+  operator. `verify()` runs before any network call, so an incomplete configuration costs nothing.
+- Every write is audited (`INTEGRATION_SETTING_SET` / `INTEGRATION_SETTING_CLEARED`), as is every
+  test send (`INTEGRATION_TEST_SEND`). The audit records the group, the key and whether it was a
+  secret — **never the value**.
+
+## Edge cases
+
+| Case | Behaviour |
+| --- | --- |
+| Not SUPER_ADMIN | Section absent; the routes return `403` |
+| Unknown group in the URL | `400 UNKNOWN_SETTING_GROUP` |
+| Unknown key in the body | `400` (schemas are `.strict()`) |
+| Invalid Graph version string | `400` — must match `v<major>.<minor>` |
+| Test recipient not a usable phone number | `400` with a plain-language message |
+| Test send while sandboxed or disabled | `200` with `ok: false` and a reason the UI explains in words |
+| Encryption key absent | Saving the token returns `503`; non-secret fields still save |
+| Two pharmacies, one enabled | Only the enabled one's bills are sent, with its own credentials |
+
+## Known gaps
+
+- **Consent is assumed, not recorded.** A phone number typed on a bill is treated as consent to
+  receive that bill. There is no opt-in checkbox, no consent timestamp and no do-not-contact list.
+  The section states this on screen, and `docs/BUSINESS_RULES.md` carries the full warning — this
+  must be replaced with recorded consent before deployment anywhere applicable law or Meta's
+  policy requires it, and **before any MARKETING-category template is used**.
+- **No delivery status.** `sent` means Meta accepted the message, not that the customer received
+  it. Real receipts need a public HTTPS webhook, which a LAN-deployed API does not have;
+  `provider_message_id` is stored so a future callback can be correlated.
+- **No UI for the failed queue.** Triage is
+  `SELECT * FROM notification_outbox WHERE status = 'failed'`.
+- **No per-message cost display or spend cap.** Meta bills per conversation; each pharmacy pays
+  its own bill, and nothing here meters it.
+- The `notifications` group (`on_sale_completed`, `min_total_paise`) is enforced by the
+  **dispatcher**, not at enqueue time — the sale transaction may not read configuration, so a row
+  is always written and then settles to `skipped: event_disabled` or
+  `skipped: below_min_total:<n>`. The consequence worth knowing: turning notifications off does
+  not stop rows being written, it stops them being sent. There is **no UI for this group yet**; it
+  is reachable only through `PUT /v1/settings/integrations/notifications`.

@@ -24,6 +24,12 @@ Consequences that apply to every screen doc below:
 - Both bundles are built by Vite from the two `input` entries in
   [vite.config.ts](../../apps/web/vite.config.ts).
 
+**Sidebar grouping (`AppShell.tsx`).** Existing screens are grouped under collapsible section
+headers — Sales (POS Checkout, Sales), Inventory, Purchases, CRM (Customers), Settings; Dashboard sits
+on top. A section renders only if at least one of its items is permitted (same permission gates as
+before). Collapsed sections persist in `localStorage` key `pos.sidebar.collapsed` (failures ignored).
+Theme colours are CSS variables on `:root` in `styles.css` (`--primary` teal `#0f766e`, etc.).
+
 ## Shared session and API behaviour
 
 - **POS session** — `sessionStorage` keys `pos.accessToken`, `pos.refreshToken`, `pos.user`,
@@ -42,15 +48,31 @@ Consequences that apply to every screen doc below:
   reports can never appear in another's. A row id from another shop returns `404`, so a screen that
   renders "not found" for an id its user can see in their own list is a bug, not a scoping artefact.
 - **API base** — `VITE_API_BASE_URL`, defaulting to `http://127.0.0.1:3000`
-  ([client.ts:1](../../apps/web/src/api/client.ts:1)). The dev server also proxies `/api` →
+  ([api-base.ts](../../apps/web/src/api/api-base.ts), re-exported from `client.ts` as
+  `getApiBase()`). The dev server also proxies `/api` →
   `127.0.0.1:3000` ([vite.config.ts:15](../../apps/web/vite.config.ts:15)), but that proxy is
   only used if `VITE_API_BASE_URL` is set to `/api` — with the default the browser calls the API
   directly and CORS applies (`FRONTEND_ORIGIN`).
 - **Error envelope** — every JSON response is `{ success, data?, error? }`; `apiRequest` throws
   `ApiError(message, code)` when `success` is false. Screens render `err.message` directly.
-- **No 401 handling anywhere.** `refreshToken` is stored but never used — there is no refresh
-  interceptor and no automatic redirect to login. When the access token expires, screens show the
-  API's error text and the user must reload and sign in again.
+- **401 handling: one silent refresh, then one retry (POS app only).** The access token is a
+  15-minute JWT, so an ordinary counter shift outlives it. `fetchWithAuthRetry()` in
+  [client.ts](../../apps/web/src/api/client.ts) wraps every request: on a `401` it calls
+  `refreshAccessToken()` ([auth-refresh.ts](../../apps/web/src/lib/auth-refresh.ts)), which
+  `POST`s `/v1/auth/refresh` with the stored `pos.refreshToken` and stores the new access token,
+  then retries the original request **once**. A second `401` throws the normal `ApiError`. The
+  refresh is single-flight — several screens failing at once share one refresh call — and a caller
+  whose token is already stale gets the newly stored one without a network round trip.
+  Screens need no 401 code of their own, and must not add any.
+- **When the refresh itself fails** (refresh token older than 7 days, session revoked, tenant
+  disabled, licence blocked), `auth-refresh.ts` calls `clearSession()` and dispatches the
+  `pos:session-expired` window event. `App.tsx` listens, drops to the Login screen and passes
+  `sessionExpired`, which renders "Your session expired. Please sign in again." An in-progress
+  cart is lost, exactly as on a manual logout.
+- **The admin portal is deliberately excluded.** It shares `client.ts` but stores no refresh token
+  (`admin-session.ts` keeps `admin.accessToken` only), and the retry only engages when a
+  `pos.refreshToken` exists — so an expired vendor-admin token still surfaces the API's error text
+  and needs a manual sign-in.
 - **Money is integer paise** end to end; `formatPaise` / `toPaise` from `@retail-pos/shared-utils`
   do the display conversion.
 
@@ -59,12 +81,14 @@ Consequences that apply to every screen doc below:
 | Screen | `AppView` | Doc |
 | --- | --- | --- |
 | Login | *(pre-auth)* | [login.md](login.md) |
-| Dashboard | `dashboard` | [dashboard.md](dashboard.md) |
+| Signup (self-service, 14-day trial) | *(pre-auth)* | [signup.md](signup.md) |
+| Dashboard | `dashboard` | [dashboard.md](dashboard.md) — KPIs, quick actions, stock/expiry alerts |
 | POS Checkout | `pos` | [pos-checkout.md](pos-checkout.md) |
 | Inventory / Products | `inventory` | [inventory-products.md](inventory-products.md) |
 | Purchases → Import invoice | `purchases` | [purchase-import.md](purchase-import.md) |
 | Purchases → Review import | `purchase-review` | [purchase-import-review.md](purchase-import-review.md) |
 | Shop Settings | `settings` | [shop-settings.md](shop-settings.md) |
+| Shop Settings → WhatsApp notifications | `settings` (section) | [shop-settings-whatsapp.md](shop-settings-whatsapp.md) — SUPER_ADMIN only |
 | Customers | `customers` | [customers.md](customers.md) |
 | Sales | `sales` | [sales.md](sales.md) |
 
@@ -76,6 +100,7 @@ Consequences that apply to every screen doc below:
 | Tenants | `tenants` | [admin-tenant-list.md](admin-tenant-list.md) |
 | New tenant | `create-tenant` | [admin-create-tenant.md](admin-create-tenant.md) |
 | Tenant detail | `{ tenantDetail: id }` | [admin-tenant-detail.md](admin-tenant-detail.md) |
+| Renew license | `{ renewLicense: id }` | [admin-renew-license.md](admin-renew-license.md) |
 
 ## Adding a screen
 

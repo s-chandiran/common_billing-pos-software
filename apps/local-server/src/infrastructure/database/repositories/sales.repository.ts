@@ -21,6 +21,9 @@ import {
 } from '@retail-pos/domain-core';
 import { isDuplicateKeyError, runInTransaction, type DbClient } from '../connection.js';
 import { recordStockMovement } from '../stock-movement.js';
+import { writeAuditLog } from '../audit-log.js';
+import { enqueue as enqueueNotification } from './outbox.repository.js';
+import { normalizePhone } from '../../notifications/phone.js';
 import type mysql from 'mysql2/promise';
 
 type IdempotencyRow = {
@@ -183,6 +186,40 @@ export class SqliteSalesRepository implements SalesRepository {
           commit.createdBy ?? null,
           commit.createdAt,
         );
+
+        await writeAuditLog(tx, {
+          shopId: commit.shopId,
+          userId: commit.createdBy ?? null,
+          action: 'SALE_CREATED',
+          entityType: 'sale',
+          entityId: commit.saleId,
+          metadata: { invoiceNumber, totalPaise: commit.totalPaise },
+        });
+
+        // Customer notification, enqueued INSIDE this transaction so a rolled-back sale
+        // leaves no message behind. Four rules hold here and must not be relaxed:
+        //   1. no network call -- this is one local upsert;
+        //   2. no configuration read -- nothing here touches app_settings or decrypts
+        //      anything, which is why normalizePhone() takes no country-code setting;
+        //   3. no secrets and no presentation in the payload -- integer paise only;
+        //   4. shop_id travels with the row, and it is what decides whose WhatsApp
+        //      credentials send the message.
+        // The actual send happens post-commit via the dispatcher; see
+        // application/notification-dispatcher.ts. A null recipient means no row at all:
+        // a walk-in with no phone number simply gets no message.
+        const notifyRecipient = normalizePhone(commit.patientPhone);
+        if (notifyRecipient) {
+          await enqueueNotification(tx, {
+            shopId: commit.shopId,
+            channel: 'whatsapp',
+            eventKey: `sale.completed:${commit.saleId}:customer`,
+            template: 'invoice_generated',
+            recipient: notifyRecipient,
+            payload: { invoiceNumber, totalPaise: commit.totalPaise },
+            saleId: commit.saleId,
+            invoiceNumber,
+          });
+        }
 
         for (const item of commit.items) {
           await tx.run(

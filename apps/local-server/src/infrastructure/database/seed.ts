@@ -1,6 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { hash } from '@node-rs/argon2';
-import { createDatabaseConnection, type MysqlConnectionConfig } from './connection.js';
+import {
+  createDatabaseConnection,
+  type DbClient,
+  type MysqlConnectionConfig,
+} from './connection.js';
 
 const DEFAULT_SHOP_ID = 'default';
 const DEFAULT_TERMINAL_ID = 'counter-1';
@@ -61,143 +65,213 @@ const ALL_PERMISSIONS = [
   { code: 'reports.view', description: 'View reports' },
   { code: 'settings.view', description: 'View shop settings' },
   { code: 'settings.update', description: 'Update shop settings' },
+  {
+    code: 'settings.integrations',
+    description: 'View and edit integration configuration (WhatsApp)',
+  },
   { code: 'backups.create', description: 'Create backups' },
   { code: 'backups.restore', description: 'Restore backups' },
   { code: 'tenant.manage', description: 'Create/manage tenants and licenses (vendor only)' },
 ];
 
-export async function runSeed(config: MysqlConnectionConfig): Promise<void> {
-  const { db, close } = createDatabaseConnection(config);
+/**
+ * Permissions that belong to the vendor, not to a pharmacy.
+ *
+ * `provisionTenant()` assigns `role-super-admin` to every tenant administrator.
+ * Therefore any permission granted to SUPER_ADMIN is effectively available to every
+ * pharmacy administrator. Vendor-only capabilities MUST NOT be added to SUPER_ADMIN.
+ *
+ * They stay in `ALL_PERMISSIONS` — VENDOR_ADMIN needs them, and `/v1/admin/*` gates on
+ * `tenant.manage` via `authorizeExact()`, which tests literal membership rather than
+ * the `'*'` wildcard. Removing the permission from the catalogue would break the vendor
+ * portal; excluding it from SUPER_ADMIN's expansion is the fix.
+ */
+const VENDOR_ONLY_PERMISSIONS = new Set(['tenant.manage']);
+
+/** What `'*'` expands to: everything a pharmacy may hold, and nothing vendor-only. */
+const SUPER_ADMIN_PERMISSIONS = ALL_PERMISSIONS.filter(
+  (permission) => !VENDOR_ONLY_PERMISSIONS.has(permission.code),
+);
+
+/**
+ * Writes the RBAC catalogue row by row, inserting only what is missing.
+ *
+ * This deliberately replaces an `IF (SELECT COUNT(*) FROM roles) = 0` guard around the
+ * whole block. That guard assumed seed.ts was the only writer of `roles`, which stopped
+ * being true once migration 028 began backfilling `role-vendor-admin`: migrations run
+ * first, the count was no longer zero, and a brand-new database silently ended up with
+ * no SUPER_ADMIN role and no permissions at all — leaving the seeded admin pointing at a
+ * role row that does not exist and unable to log in (`users.role_id` has no enforced
+ * foreign key, so the damage only surfaces at login's INNER JOIN).
+ *
+ * Per-row guards make the seed re-runnable and immune to that whole class of breakage:
+ * a future migration inserting one RBAC row can no longer switch the seed off wholesale.
+ */
+async function seedRbac(db: DbClient, now: string): Promise<void> {
+  const permIdByCode = new Map<string, string>();
+
+  for (const perm of ALL_PERMISSIONS) {
+    const existing = await db.get<{ id: string }>(
+      'SELECT id FROM permissions WHERE code = ?',
+      perm.code,
+    );
+    if (existing) {
+      permIdByCode.set(perm.code, existing.id);
+      continue;
+    }
+    const permId = randomUUID();
+    permIdByCode.set(perm.code, permId);
+    await db.run(
+      'INSERT INTO permissions (id, code, description, created_at) VALUES (?, ?, ?, ?)',
+      permId,
+      perm.code,
+      perm.description,
+      now,
+    );
+  }
+
+  for (const role of ROLES) {
+    const existingRole = await db.get<{ id: string }>(
+      'SELECT id FROM roles WHERE id = ?',
+      role.id,
+    );
+    if (!existingRole) {
+      await db.run(
+        'INSERT INTO roles (id, name, description, created_at) VALUES (?, ?, ?, ?)',
+        role.id,
+        role.name,
+        `${role.name} role`,
+        now,
+      );
+    }
+
+    // `'*'` means "everything a pharmacy may hold" — never the vendor-only permissions.
+    const codes =
+      role.permissions[0] === '*'
+        ? SUPER_ADMIN_PERMISSIONS.map((p) => p.code)
+        : role.permissions;
+
+    for (const code of codes) {
+      const permId = permIdByCode.get(code);
+      if (!permId) continue;
+      const existingGrant = await db.get<{ role_id: string }>(
+        'SELECT role_id FROM role_permissions WHERE role_id = ? AND permission_id = ?',
+        role.id,
+        permId,
+      );
+      if (!existingGrant) {
+        await db.run(
+          'INSERT INTO role_permissions (role_id, permission_id) VALUES (?, ?)',
+          role.id,
+          permId,
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Seeds against an existing connection. Split out of `runSeed` so the RBAC invariants
+ * above can be unit-tested — mirrors `provisionTenant(db, input)`.
+ */
+export async function seedWithDb(db: DbClient): Promise<void> {
   const now = new Date().toISOString();
 
-  try {
-    const shopExists = await db.get<{ id: string }>(
-      'SELECT id FROM shops WHERE id = ?',
+  const shopExists = await db.get<{ id: string }>(
+    'SELECT id FROM shops WHERE id = ?',
+    DEFAULT_SHOP_ID,
+  );
+
+  if (!shopExists) {
+    await db.run(
+      `INSERT INTO shops (id, tenant_id, name, business_type, tax_config_json, invoice_prefix, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       DEFAULT_SHOP_ID,
+      DEFAULT_TENANT_ID,
+      'Default Pharmacy',
+      'PHARMACY',
+      JSON.stringify({ defaultTaxPercent: 0 }),
+      'INV',
+      now,
+      now,
     );
 
-    if (!shopExists) {
-      await db.run(
-        `INSERT INTO shops (id, tenant_id, name, business_type, tax_config_json, invoice_prefix, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        DEFAULT_SHOP_ID,
-        DEFAULT_TENANT_ID,
-        'Default Pharmacy',
-        'PHARMACY',
-        JSON.stringify({ defaultTaxPercent: 0 }),
-        'INV',
-        now,
-        now,
-      );
+    await db.run(
+      `INSERT INTO terminals (id, shop_id, name, is_active, created_at)
+       VALUES (?, ?, ?, 1, ?)`,
+      DEFAULT_TERMINAL_ID,
+      DEFAULT_SHOP_ID,
+      'Counter 1',
+      now,
+    );
+  }
 
-      await db.run(
-        `INSERT INTO terminals (id, shop_id, name, is_active, created_at)
-         VALUES (?, ?, ?, 1, ?)`,
-        DEFAULT_TERMINAL_ID,
-        DEFAULT_SHOP_ID,
-        'Counter 1',
-        now,
-      );
-    }
+  await seedRbac(db, now);
 
-    const roleCount = await db.get<{ c: number }>('SELECT COUNT(*) as c FROM roles');
-    if (roleCount!.c === 0) {
-      const permIdByCode = new Map<string, string>();
-      for (const perm of ALL_PERMISSIONS) {
-        const permId = randomUUID();
-        permIdByCode.set(perm.code, permId);
-        await db.run(
-          'INSERT INTO permissions (id, code, description, created_at) VALUES (?, ?, ?, ?)',
-          permId,
-          perm.code,
-          perm.description,
-          now,
-        );
-      }
+  const adminExists = await db.get<{ id: string }>(
+    'SELECT id FROM users WHERE username = ? AND shop_id = ?',
+    DEFAULT_ADMIN_USERNAME,
+    DEFAULT_SHOP_ID,
+  );
 
-      for (const role of ROLES) {
-        await db.run(
-          'INSERT INTO roles (id, name, description, created_at) VALUES (?, ?, ?, ?)',
-          role.id,
-          role.name,
-          `${role.name} role`,
-          now,
-        );
-        const codes =
-          role.permissions[0] === '*'
-            ? ALL_PERMISSIONS.map((p) => p.code)
-            : role.permissions;
-        for (const code of codes) {
-          const permId = permIdByCode.get(code);
-          if (permId) {
-            await db.run(
-              'INSERT INTO role_permissions (role_id, permission_id) VALUES (?, ?)',
-              role.id,
-              permId,
-            );
-          }
-        }
-      }
-    }
+  if (!adminExists) {
+    const password = process.env.SEED_ADMIN_PASSWORD ?? 'admin123';
+    const passwordHash = await hash(password, {
+      memoryCost: 19456,
+      timeCost: 2,
+      parallelism: 1,
+    });
 
-    const adminExists = await db.get<{ id: string }>(
-      'SELECT id FROM users WHERE username = ? AND shop_id = ?',
+    await db.run(
+      `INSERT INTO users (id, shop_id, username, password_hash, display_name, role_id, is_active, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      randomUUID(),
+      DEFAULT_SHOP_ID,
       DEFAULT_ADMIN_USERNAME,
-      DEFAULT_SHOP_ID,
+      passwordHash,
+      'Super Admin',
+      'role-super-admin',
+      now,
+      now,
     );
+  }
 
-    if (!adminExists) {
-      const password = process.env.SEED_ADMIN_PASSWORD ?? 'admin123';
-      const passwordHash = await hash(password, {
-        memoryCost: 19456,
-        timeCost: 2,
-        parallelism: 1,
-      });
+  // Vendor-admin account, seeded against the SYSTEM tenant's shop (created
+  // by migration 020) so its login is never subject to any customer
+  // tenant's license/active state.
+  const vendorAdminExists = await db.get<{ id: string }>(
+    'SELECT id FROM users WHERE username = ? AND shop_id = ?',
+    VENDOR_ADMIN_USERNAME,
+    SYSTEM_SHOP_ID,
+  );
 
-      await db.run(
-        `INSERT INTO users (id, shop_id, username, password_hash, display_name, role_id, is_active, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-        randomUUID(),
-        DEFAULT_SHOP_ID,
-        DEFAULT_ADMIN_USERNAME,
-        passwordHash,
-        'Super Admin',
-        'role-super-admin',
-        now,
-        now,
-      );
-    }
+  if (!vendorAdminExists) {
+    const vendorPassword = process.env.SEED_VENDOR_ADMIN_PASSWORD ?? 'vendor123';
+    const vendorPasswordHash = await hash(vendorPassword, {
+      memoryCost: 19456,
+      timeCost: 2,
+      parallelism: 1,
+    });
 
-    // Vendor-admin account, seeded against the SYSTEM tenant's shop (created
-    // by migration 020) so its login is never subject to any customer
-    // tenant's license/active state.
-    const vendorAdminExists = await db.get<{ id: string }>(
-      'SELECT id FROM users WHERE username = ? AND shop_id = ?',
-      VENDOR_ADMIN_USERNAME,
+    await db.run(
+      `INSERT INTO users (id, shop_id, username, password_hash, display_name, role_id, is_active, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      randomUUID(),
       SYSTEM_SHOP_ID,
+      VENDOR_ADMIN_USERNAME,
+      vendorPasswordHash,
+      'Vendor Admin',
+      'role-vendor-admin',
+      now,
+      now,
     );
+  }
+}
 
-    if (!vendorAdminExists) {
-      const vendorPassword = process.env.SEED_VENDOR_ADMIN_PASSWORD ?? 'vendor123';
-      const vendorPasswordHash = await hash(vendorPassword, {
-        memoryCost: 19456,
-        timeCost: 2,
-        parallelism: 1,
-      });
-
-      await db.run(
-        `INSERT INTO users (id, shop_id, username, password_hash, display_name, role_id, is_active, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-        randomUUID(),
-        SYSTEM_SHOP_ID,
-        VENDOR_ADMIN_USERNAME,
-        vendorPasswordHash,
-        'Vendor Admin',
-        'role-vendor-admin',
-        now,
-        now,
-      );
-    }
+export async function runSeed(config: MysqlConnectionConfig): Promise<void> {
+  const { db, close } = createDatabaseConnection(config);
+  try {
+    await seedWithDb(db);
   } finally {
     await close();
   }

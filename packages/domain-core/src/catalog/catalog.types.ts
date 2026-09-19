@@ -12,6 +12,23 @@ export interface Category {
 
 export type DrugSchedule = 'NONE' | 'H' | 'H1' | 'X';
 
+/** Which name pattern a single product-search query used. */
+export type ProductNameMatch = 'PREFIX' | 'CONTAINS';
+
+/**
+ * How a product search was satisfied. A barcode/QR lookup is an identity lookup and never
+ * participates in the PREFIX → CONTAINS fallback.
+ *
+ * Mirrored (deliberately, as a parallel contract) by `ProductMatchMode` in
+ * `apps/web/src/api/pos-api.ts` — apps/web may not import domain-core. Keep the unions identical.
+ */
+export type ProductMatchMode = 'BARCODE' | ProductNameMatch;
+
+export interface ProductSearchOutcome {
+  products: Product[];
+  matchMode: ProductMatchMode;
+}
+
 export interface MedicineDetails {
   genericName: string | null;
   manufacturer: string | null;
@@ -151,7 +168,15 @@ export interface CatalogRepository {
   findProduct(shopId: string, id: string): Promise<Product | null>;
   findProductByName(shopId: string, name: string): Promise<Product | null>;
   listProducts(shopId: string, limit?: number): Promise<Product[]>;
-  searchProducts(shopId: string, query: { q?: string; barcode?: string; limit?: number }): Promise<Product[]>;
+  /**
+   * Runs exactly one query per call. `match` picks the name pattern: 'PREFIX' (default) for
+   * `name LIKE 'term%'`, 'CONTAINS' for `name LIKE '%term%'`. Deciding whether to run the
+   * second pass is CatalogService's job, never the repository's.
+   */
+  searchProducts(
+    shopId: string,
+    query: { q?: string; barcode?: string; limit?: number; match?: ProductNameMatch },
+  ): Promise<Product[]>;
   listBarcodes(shopId: string): Promise<string[]>;
   addProductBarcode(productId: string, barcode: string, createdAt: string): Promise<void>;
 

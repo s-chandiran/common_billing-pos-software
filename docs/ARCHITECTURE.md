@@ -133,11 +133,16 @@ Repositories perform persistence only (SELECT/INSERT/UPDATE/DELETE). They must n
 
 # Audit Logging
 
-**Status:** Planned — partial via `stock_movements` ledger; `audit_logs` table exists (migration `008`) but has no writers yet.
+**Status:** Live for login, sale creation, purchase-invoice confirm, and stock movement.
+`audit_logs` (migration `008`) is written via one shared helper,
+`writeAuditLog()` (`apps/local-server/src/infrastructure/database/audit-log.ts`), and read via
+`GET /v1/admin/tenants/:tenantId/activity` (vendor-admin only, `tenant.manage`) — see
+`docs/DATABASE.md` § `audit_logs` for the exact write points and `docs/screens/admin-tenant-detail.md`
+for the Activity tab that displays it.
 
 ## Current state
 
-Immutable audit trail exists today for **inventory** via `stock_movements`:
+Immutable audit trail exists today for **inventory** via `stock_movements` (unchanged):
 
 - Who (`created_by`)
 - When (`created_at`)
@@ -146,7 +151,12 @@ Immutable audit trail exists today for **inventory** via `stock_movements`:
 
 Sales are auditable via `sales` + `sale_items` + `payments` joined to `users`.
 
-## `audit_logs` table (schema exists, unused)
+`audit_logs` now separately captures **events**, not just row-level ledgers — login, sale creation,
+purchase-invoice confirm, and every stock movement (via `recordStockMovement()`, the single choke
+point for stock writes, so purchase confirm/sale/manual-adjustment are all covered by one
+instrumentation point).
+
+## `audit_logs` table
 
 ```sql
 audit_logs (
@@ -159,18 +169,26 @@ audit_logs (
 
 Append-only — no UPDATE/DELETE API. Never store password, refresh token, full card number, or CVV in `metadata_json`.
 
-## Events planned for capture
+## Events captured today
+
+| Action | `action` value | `entity_type` | Written from |
+|--------|--------|--------|--------|
+| Login success | `LOGIN_SUCCESS` | `session` | `auth.routes.ts` (`/v1/auth/login`) |
+| Sale created | `SALE_CREATED` | `sale` | `sales.repository.ts` (`createSaleAtomic`) |
+| Purchase invoice confirmed | `PURCHASE_INVOICE_CONFIRMED` | `purchase_invoice` | `purchases.repository.ts` (`confirm`) |
+| Stock movement (purchase/sale/adjustment) | `STOCK_ADJUSTED` | `stock_movement` | `stock-movement.ts` (`recordStockMovement`) |
+
+## Events still planned for capture
 
 | Action | Priority |
 |--------|----------|
-| Login / logout / failed login | High |
-| Sale created | High |
+| Logout / failed login | Medium |
 | Sale voided / returned | High |
 | Price override at POS | High |
-| Opening stock / adjustment | Medium |
 | Product create/update | Medium |
 | Backup create/restore | High |
 | Settings change | Medium |
+| License renew/revoke, tenant-user create (vendor-admin's own actions) | Medium |
 
 ## Implementation notes (planned)
 

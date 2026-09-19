@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { clearSession, getStoredUser, userHasPermission } from '../lib/session.js';
 
 export type AppView =
@@ -12,6 +12,25 @@ export type AppView =
   | 'settings';
 
 const FALLBACK_BRAND = 'Retail POS';
+const COLLAPSED_KEY = 'pos.sidebar.collapsed';
+
+function loadCollapsed(): string[] {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function IconChevron() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+      <polyline points="6 9 12 15 18 9" />
+    </svg>
+  );
+}
 
 interface AppShellProps {
   view: AppView;
@@ -116,6 +135,19 @@ export function AppShell({ view, onNavigate, onLogout, shopName, children }: App
   // a CASHIER even though the API would have served them their own bills.
   const canViewSales = userHasPermission('sales.view');
   const brandName = shopName?.trim() || FALLBACK_BRAND;
+  const [collapsed, setCollapsed] = useState<string[]>(loadCollapsed);
+
+  function toggleSection(title: string) {
+    setCollapsed((current) => {
+      const next = current.includes(title) ? current.filter((t) => t !== title) : [...current, title];
+      try {
+        localStorage.setItem(COLLAPSED_KEY, JSON.stringify(next));
+      } catch {
+        /* storage unavailable — collapse state just won't persist */
+      }
+      return next;
+    });
+  }
 
   useEffect(() => {
     const previousTitle = document.title;
@@ -143,6 +175,27 @@ export function AppShell({ view, onNavigate, onLogout, shopName, children }: App
     );
   }
 
+  // A section renders only when at least one of its items is permitted.
+  function section(title: string, items: ReactNode[]) {
+    const visible = items.filter(Boolean);
+    if (visible.length === 0) return null;
+    const isCollapsed = collapsed.includes(title);
+    return (
+      <div key={title}>
+        <button
+          type="button"
+          className={`nav-section-toggle${isCollapsed ? ' collapsed' : ''}`}
+          aria-expanded={!isCollapsed}
+          onClick={() => toggleSection(title)}
+        >
+          {title}
+          <IconChevron />
+        </button>
+        {isCollapsed ? null : visible.map((item, i) => <div key={i}>{item}</div>)}
+      </div>
+    );
+  }
+
   return (
     <div className="app-shell">
       <aside className="app-sidebar">
@@ -162,17 +215,18 @@ export function AppShell({ view, onNavigate, onLogout, shopName, children }: App
 
         <nav className="sidebar-nav">
           {canViewReports ? navBtn('dashboard', <IconGrid />, 'Dashboard') : null}
-          {navBtn('pos', <IconPOS />, 'POS Checkout')}
-          {canViewInventory ? navBtn('inventory', <IconBox />, 'Inventory') : null}
-          {canImportPurchases ? (
-            <>
-              <div className="nav-section">Purchases</div>
-              {navBtn('purchases', <IconTruck />, 'Import invoice')}
-            </>
-          ) : null}
-          {canViewCustomers ? navBtn('customers', <IconUsers />, 'Customers') : null}
-          {canViewSales ? navBtn('sales', <IconReceipt />, 'Sales') : null}
-          {canManageSettings ? navBtn('settings', <IconSettings />, 'Settings') : null}
+          {section('Sales', [
+            navBtn('pos', <IconPOS />, 'POS Checkout'),
+            canViewSales ? navBtn('sales', <IconReceipt />, 'Sales') : null,
+          ])}
+          {section('Inventory', [canViewInventory ? navBtn('inventory', <IconBox />, 'Inventory') : null])}
+          {section('Purchases', [
+            canImportPurchases ? navBtn('purchases', <IconTruck />, 'Import invoice') : null,
+          ])}
+          {section('CRM', [canViewCustomers ? navBtn('customers', <IconUsers />, 'Customers') : null])}
+          {section('Settings', [
+            canManageSettings ? navBtn('settings', <IconSettings />, 'Settings') : null,
+          ])}
         </nav>
 
         <div className="sidebar-user">{user?.displayName}</div>

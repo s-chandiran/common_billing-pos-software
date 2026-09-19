@@ -12,6 +12,8 @@ Counter sign-in for the POS app. The only screen reachable without a session.
 - On success `onLoggedIn(licenseWarning)` flips the app to authenticated and selects the default
   view: `dashboard` if the user has `reports.view`, otherwise `pos`
   ([App.tsx:13](../../apps/web/src/App.tsx:13)).
+- A "New pharmacy? Start your 14-day free trial" link calls `onSignUp()`, which flips `App.tsx`'s
+  `showSignup` state to render [SignupPage](signup.md) instead — see that doc for the flow.
 
 ## Permissions
 
@@ -57,6 +59,12 @@ checkout will fail with `409 NO_ACTIVE_TERMINAL`; nothing on this screen surface
 - Any failure — bad credentials, unknown tenant, expired license, network error — renders as one
   red line under the form. `ApiError.message` is shown verbatim; non-`ApiError` throws collapse to
   the generic `"Login failed"`.
+- **Session-expired notice.** When the previous session ended on its own rather than by logging
+  out — `refreshAccessToken()` failed and fired `pos:session-expired`, see
+  [README.md](README.md#shared-session-and-api-behaviour) — `App.tsx` passes `sessionExpired` and
+  the form shows an amber "Your session expired. Please sign in again." line above the Pharmacy
+  Code field. The flag clears on the next successful login or signup. It is not shown after a
+  deliberate Log out.
 
 ## Edge cases
 
@@ -72,8 +80,8 @@ checkout will fail with `409 NO_ACTIVE_TERMINAL`; nothing on this screen surface
 - Default username/password are baked into the component
   ([LoginPage.tsx:12](../../apps/web/src/pages/LoginPage.tsx:12)) and ship in the production
   bundle.
-- `refreshToken` is stored but no code path ever calls `/v1/auth/refresh`, so sessions simply die
-  when the access token expires.
+- A forced re-login (silent refresh failed) discards whatever was in the POS cart — there is no
+  auto-park, same as a manual logout.
 - No client-side "field required" validation, no caps-lock or rate-limit feedback.
 - No "remember tenant code" — it must be retyped every session.
 - There is no terminal picker. Login always binds the session to the shop's oldest active terminal,

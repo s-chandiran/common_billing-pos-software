@@ -48,6 +48,16 @@ Per-row actions reuse the endpoints the POS Checkout receipt buttons already use
 - **PDF** → `fetchInvoicePdfBlob()` → `GET /v1/sales/:id/invoice.pdf?download=1`, saved via
   `downloadBlob()` as `<invoiceNumber>.pdf`.
 
+Both printed documents follow the same conventions, described in full in
+[API.md](../API.md#sales--returns): amounts inside the item table and GST summary print as bare
+numbers (the `₹` is kept only for `Total Amount`, the grand `Total` and the savings line), the PDF
+embeds Roboto so `₹` renders at all, and each medicine's Batch/Exp/Pack line is bound to the priced
+row above it. Both carry a per-sheet footer of bill number + `Page X of Y`, but **Chromium ignores
+the HTML's `@page` margin boxes**, so a bill sent to a printer through the Print button is numbered
+only if the operator ticks "Headers and footers" in Chrome's print dialog — the PDF download always
+is. Changing one renderer without the other makes the printed page and the downloaded PDF of the
+same bill disagree.
+
 A `requestSeq` ref discards a slow in-flight response whose filters have since changed, so a
 laggy earlier query cannot overwrite a newer result (same guard as `CustomersPage`).
 

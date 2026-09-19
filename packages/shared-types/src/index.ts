@@ -42,7 +42,12 @@ export type ErrorCode =
   | 'NO_ACTIVE_TERMINAL'
   | 'AMBIGUOUS_USER_SHOP'
   | 'SYSTEM_TENANT_PROTECTED'
-  | 'TRIAL_NOT_RENEWABLE';
+  | 'TRIAL_NOT_RENEWABLE'
+  // Integration configuration (app_settings) and notification delivery.
+  | 'ENCRYPTION_NOT_CONFIGURED'
+  | 'UNKNOWN_SETTING_GROUP'
+  | 'UNKNOWN_SETTING'
+  | 'INCOMPLETE_CONFIG';
 
 export interface ApiErrorBody {
   code: ErrorCode;

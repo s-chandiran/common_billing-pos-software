@@ -11,6 +11,7 @@ import type {
   PharmacyImportSummary,
   Product,
   ProductBatch,
+  ProductSearchOutcome,
 } from './catalog.types.js';
 
 export interface CatalogServiceDeps {
@@ -92,18 +93,47 @@ export class CatalogService {
     return this.deps.catalogRepo.listProducts(shopId, limit ?? 500);
   }
 
-  searchProducts(
+  /**
+   * Name search is two-pass: `name LIKE 'term%'` first, and only when that returns nothing
+   * does it retry with `name LIKE '%term%'` so a cashier typing a fragment of a long vendor
+   * product name still gets suggestions. A non-empty prefix result is returned untouched —
+   * the fallback never dilutes or reorders it, and never runs. A barcode is an identity
+   * lookup and takes neither pass.
+   */
+  async searchProducts(
     shopId: string,
     query: { q?: string; barcode?: string; limit?: number },
-  ): Promise<Product[]> {
+  ): Promise<ProductSearchOutcome> {
     if (!query.q?.trim() && !query.barcode?.trim()) {
       throw new DomainError('VALIDATION_ERROR', 'Search requires q or barcode parameter');
     }
-    return this.deps.catalogRepo.searchProducts(shopId, {
-      ...(query.q ? { q: query.q } : {}),
-      ...(query.barcode ? { barcode: query.barcode } : {}),
-      limit: query.limit ?? 50,
+
+    const limit = query.limit ?? 50;
+
+    if (query.barcode) {
+      const products = await this.deps.catalogRepo.searchProducts(shopId, {
+        barcode: query.barcode,
+        limit,
+      });
+      return { products, matchMode: 'BARCODE' };
+    }
+
+    const q = query.q as string;
+    const prefixMatches = await this.deps.catalogRepo.searchProducts(shopId, {
+      q,
+      limit,
+      match: 'PREFIX',
     });
+    if (prefixMatches.length > 0) {
+      return { products: prefixMatches, matchMode: 'PREFIX' };
+    }
+
+    const containsMatches = await this.deps.catalogRepo.searchProducts(shopId, {
+      q,
+      limit,
+      match: 'CONTAINS',
+    });
+    return { products: containsMatches, matchMode: 'CONTAINS' };
   }
 
   async createBatch(input: CreateBatchInput): Promise<ProductBatch> {

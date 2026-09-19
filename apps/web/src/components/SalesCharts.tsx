@@ -1,45 +1,103 @@
-import {
-  Area,
-  AreaChart,
-  CartesianGrid,
-  Cell,
-  Pie,
-  PieChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
+import { useState } from 'react';
+import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { formatPaise } from '@retail-pos/shared-utils';
-import type { DashboardAnalytics } from '../api/pos-api.js';
+import type {
+  DashboardPaymentMethod,
+  DashboardTopProduct,
+  DashboardTrendPoint,
+} from '../api/pos-api.js';
 
 const PAYMENT_COLORS: Record<string, string> = {
   CASH: '#d97706',
   UPI: '#0f766e',
   CARD: '#2563eb',
 };
-const FALLBACK_COLORS = ['#0f766e', '#2563eb', '#d97706'];
+
+/**
+ * Every tender the system supports (`PaymentMethod` in `@retail-pos/shared-types`),
+ * in a fixed display order. Methods with no revenue still get a row — "UPI ₹0" tells
+ * the owner something real. There is no CREDIT tender in this product.
+ */
+const PAYMENT_ORDER = ['CASH', 'UPI', 'CARD'] as const;
+
+type Metric = 'revenue' | 'bills' | 'items';
+
+/** Keyed by metric so the lookup below needs no fallback. */
+const METRICS: Record<Metric, { label: string; dataKey: keyof DashboardTrendPoint }> = {
+  revenue: { label: 'Revenue', dataKey: 'revenuePaise' },
+  bills: { label: 'Bills', dataKey: 'saleCount' },
+  items: { label: 'Items Sold', dataKey: 'itemCount' },
+};
+
+const METRIC_ORDER: Metric[] = ['revenue', 'bills', 'items'];
 
 interface SalesChartsProps {
-  analytics: DashboardAnalytics;
+  trend: DashboardTrendPoint[];
+  topProducts: DashboardTopProduct[];
+  paymentMethods: DashboardPaymentMethod[];
+  periodRevenuePaise: number;
+  periodSaleCount: number;
+  averageSalePaise: number;
+  /** "today" / "last 7 days" — for panel headings. */
+  rangeLabel: string;
 }
 
-export function SalesCharts({ analytics }: SalesChartsProps) {
-  const hasTrend = analytics.trend.some((d) => d.revenuePaise > 0 || d.saleCount > 0);
-  const hasProducts = analytics.topProducts.length > 0;
-  const hasPayments = analytics.paymentMethods.length > 0;
-  const paymentTotal = analytics.paymentMethods.reduce((sum, method) => sum + method.revenuePaise, 0);
-  const maxQuantity = Math.max(...analytics.topProducts.map((product) => product.quantity), 1);
+export function SalesCharts({
+  trend,
+  topProducts,
+  paymentMethods,
+  periodRevenuePaise,
+  periodSaleCount,
+  averageSalePaise,
+  rangeLabel,
+}: SalesChartsProps) {
+  const [metric, setMetric] = useState<Metric>('revenue');
+  const active = METRICS[metric];
+  const isMoney = metric === 'revenue';
+
+  const hasTrend = trend.some((d) => d.revenuePaise > 0 || d.saleCount > 0);
+  const hasProducts = topProducts.length > 0;
+
+  const byMethod = new Map(paymentMethods.map((m) => [m.method, m]));
+  // Denominator is total tender *value*, not bill count — the panel shows money.
+  const paymentTotal = paymentMethods.reduce((sum, method) => sum + method.revenuePaise, 0);
+  const paymentRows = PAYMENT_ORDER.map((method) => {
+    const row = byMethod.get(method);
+    const revenuePaise = row?.revenuePaise ?? 0;
+    return {
+      method,
+      revenuePaise,
+      transactionCount: row?.transactionCount ?? 0,
+      pct: paymentTotal > 0 ? (revenuePaise / paymentTotal) * 100 : 0,
+    };
+  });
+
+  const formatMetric = (value: number) => (isMoney ? formatPaise(value) : `${value}`);
 
   return (
     <div className="dashboard-charts">
       <section className="panel chart-panel chart-wide">
-        <h2>Revenue — last 14 days</h2>
+        <div className="panel-head">
+          <h2>Revenue &amp; Sales — {rangeLabel}</h2>
+          <div className="metric-toggle" role="group" aria-label="Chart metric">
+            {METRIC_ORDER.map((key) => (
+              <button
+                key={key}
+                type="button"
+                className={key === metric ? 'metric-active' : ''}
+                aria-pressed={key === metric}
+                onClick={() => setMetric(key)}
+              >
+                {METRICS[key].label}
+              </button>
+            ))}
+          </div>
+        </div>
         {!hasTrend ? (
           <p className="muted chart-empty">Not enough sales yet to chart a trend.</p>
         ) : (
           <ResponsiveContainer width="100%" height={260}>
-            <AreaChart data={analytics.trend} margin={{ left: -12, right: 8, top: 8 }}>
+            <AreaChart data={trend} margin={{ left: -12, right: 8, top: 8 }}>
               <defs>
                 <linearGradient id="revenueFill" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="0%" stopColor="#0f766e" stopOpacity={0.32} />
@@ -61,14 +119,12 @@ export function SalesCharts({ analytics }: SalesChartsProps) {
                 axisLine={false}
                 tickLine={false}
                 width={48}
-                tickFormatter={(value: number) => formatPaise(value)}
+                allowDecimals={false}
+                tickFormatter={formatMetric}
               />
               <Tooltip
                 cursor={{ stroke: '#bcccdc', strokeDasharray: '3 3' }}
-                formatter={(value, name) => {
-                  if (name === 'revenuePaise') return [formatPaise(Number(value)), 'Revenue'];
-                  return [value, 'Sales'];
-                }}
+                formatter={(value) => [formatMetric(Number(value)), active.label]}
                 labelFormatter={(label) =>
                   new Date(String(label)).toLocaleDateString(undefined, {
                     weekday: 'short',
@@ -79,7 +135,7 @@ export function SalesCharts({ analytics }: SalesChartsProps) {
               />
               <Area
                 type="monotone"
-                dataKey="revenuePaise"
+                dataKey={active.dataKey}
                 stroke="#0f766e"
                 strokeWidth={2}
                 fill="url(#revenueFill)"
@@ -92,82 +148,64 @@ export function SalesCharts({ analytics }: SalesChartsProps) {
 
       <section className="panel chart-panel">
         <h2>Payment methods</h2>
-        {!hasPayments ? (
-          <p className="muted chart-empty">No sales recorded yet.</p>
-        ) : (
-          <div className="payment-chart">
-            <div className="payment-donut">
-              <ResponsiveContainer width="100%" height={180}>
-                <PieChart>
-                  <Pie
-                    data={analytics.paymentMethods}
-                    dataKey="revenuePaise"
-                    nameKey="method"
-                    innerRadius={62}
-                    outerRadius={88}
-                    paddingAngle={3}
-                    stroke="none"
-                  >
-                    {analytics.paymentMethods.map((entry, index) => (
-                      <Cell
-                        key={entry.method}
-                        fill={PAYMENT_COLORS[entry.method] ?? FALLBACK_COLORS[index % FALLBACK_COLORS.length]}
-                      />
-                    ))}
-                  </Pie>
-                  <Tooltip formatter={(value) => formatPaise(Number(value))} />
-                </PieChart>
-              </ResponsiveContainer>
-              <div className="payment-donut-center">
-                <p>Total</p>
-                <strong>{formatPaise(paymentTotal)}</strong>
-              </div>
-            </div>
-            <div className="payment-legend">
-              {analytics.paymentMethods.map((method, index) => {
-                const pct = paymentTotal > 0 ? (method.revenuePaise / paymentTotal) * 100 : 0;
-                return (
-                  <div key={method.method} className="payment-legend-row">
-                    <span
-                      className="payment-dot"
-                      style={{
-                        background:
-                          PAYMENT_COLORS[method.method] ?? FALLBACK_COLORS[index % FALLBACK_COLORS.length],
-                      }}
-                    />
-                    <span className="payment-label">{method.method.toLowerCase()}</span>
-                    <span className="payment-count">{method.transactionCount}×</span>
-                    <span className="payment-pct">{pct.toFixed(0)}%</span>
-                    <span className="payment-amount">{formatPaise(method.revenuePaise)}</span>
-                  </div>
-                );
-              })}
-            </div>
+        <dl className="sales-summary">
+          <div>
+            <dt>Revenue</dt>
+            <dd>{formatPaise(periodRevenuePaise)}</dd>
           </div>
-        )}
+          <div>
+            <dt>Bills</dt>
+            <dd>{periodSaleCount}</dd>
+          </div>
+          <div>
+            <dt>Average bill</dt>
+            <dd>{formatPaise(averageSalePaise)}</dd>
+          </div>
+        </dl>
+        <div className="payment-bars">
+          {paymentRows.map((row) => (
+            <div key={row.method} className="payment-bar-row">
+              <span className="payment-bar-label">{row.method}</span>
+              <span className="payment-bar-track">
+                <span
+                  className="payment-bar-fill"
+                  style={{ width: `${row.pct}%`, background: PAYMENT_COLORS[row.method] }}
+                />
+              </span>
+              <span className="payment-bar-amount">{formatPaise(row.revenuePaise)}</span>
+              <span className="payment-bar-count">{row.transactionCount}×</span>
+              <span className="payment-bar-pct">{row.pct.toFixed(0)}%</span>
+            </div>
+          ))}
+        </div>
       </section>
 
       <section className="panel chart-panel chart-full">
-        <h2>Top selling products</h2>
+        <h2>Top selling products — {rangeLabel}</h2>
         {!hasProducts ? (
           <p className="muted chart-empty">No sales recorded yet.</p>
         ) : (
-          <div className="top-products">
-            {analytics.topProducts.map((product, index) => (
-              <div key={product.name} className="top-product-row">
-                <span className="top-product-rank">{index + 1}</span>
-                <span className="top-product-avatar">{product.name.trim().slice(0, 1).toUpperCase()}</span>
-                <span className="top-product-name">{product.name}</span>
-                <div className="top-product-bar">
-                  <div
-                    className="top-product-bar-fill"
-                    style={{ width: `${Math.max(4, (product.quantity / maxQuantity) * 100)}%` }}
-                  />
-                </div>
-                <span className="top-product-qty">{product.quantity} sold</span>
-                <span className="top-product-revenue">{formatPaise(product.revenuePaise)}</span>
-              </div>
-            ))}
+          <div className="table-wrap">
+            <table className="dashboard-table table-numeric">
+              <thead>
+                <tr>
+                  <th className="col-rank">#</th>
+                  <th>Product</th>
+                  <th className="col-num">Qty</th>
+                  <th className="col-num">Revenue</th>
+                </tr>
+              </thead>
+              <tbody>
+                {topProducts.map((product, index) => (
+                  <tr key={product.name}>
+                    <td className="col-rank">{index + 1}</td>
+                    <td>{product.name}</td>
+                    <td className="col-num">{product.quantity}</td>
+                    <td className="col-num">{formatPaise(product.revenuePaise)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
       </section>

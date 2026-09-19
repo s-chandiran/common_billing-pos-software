@@ -1,6 +1,7 @@
 import { generateEan13, generateSku } from '@retail-pos/shared-utils';
 import { isDuplicateKeyError, runInTransaction, type DbClient } from '../connection.js';
 import { recordStockMovement } from '../stock-movement.js';
+import { writeAuditLog } from '../audit-log.js';
 import type mysql from 'mysql2/promise';
 import type {
   ConfirmItemInput,
@@ -448,6 +449,17 @@ export class PurchasesRepository {
       if (locked.changes !== 1) {
         throw new Error('CONFLICT:invoice is not in REVIEW');
       }
+
+      // Invoice-level event only — stock movement gets its own STOCK_ADJUSTED record from
+      // recordStockMovement() above, per item; don't duplicate that here.
+      await writeAuditLog(tx, {
+        shopId,
+        userId,
+        action: 'PURCHASE_INVOICE_CONFIRMED',
+        entityType: 'purchase_invoice',
+        entityId: invoiceId,
+        metadata: { productsCreated, batchesCreated, batchesUpdated },
+      });
 
       return { productsCreated, batchesCreated, batchesUpdated };
     });

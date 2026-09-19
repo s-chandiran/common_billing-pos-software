@@ -1,6 +1,9 @@
 import type {
   DailySalesReport,
   DashboardAnalytics,
+  DashboardExpiry,
+  DashboardLowStockItem,
+  DashboardRecentSale,
   InventoryReport,
   PaymentBreakdown,
   ReportsRepository,
@@ -15,57 +18,161 @@ function sqlInt(value: unknown): number {
   return Number.isFinite(n) ? Math.trunc(n) : 0;
 }
 
+/**
+ * The shop's business day. This is the **single seam** for shop-local time: there is
+ * no per-shop timezone column in the schema and the product is India-only for now, so
+ * "the shop's timezone" resolves to this one constant — the same fixed zone the receipt
+ * renderers print in. Reading the server process's zone instead would roll every report
+ * day over at the wrong hour on a UTC container. When a `shops.timezone` column is
+ * added, this is the only place that has to learn to read it.
+ */
+const SHOP_TIME_ZONE = 'Asia/Kolkata';
+
+/** `YYYY-MM-DD` in shop time. `en-CA` formats as ISO, which is why it is used here. */
+function shopToday(now = new Date()): string {
+  return now.toLocaleDateString('en-CA', { timeZone: SHOP_TIME_ZONE });
+}
+
+/** `YYYY-MM-DD` `days` after `date`, both read as plain calendar dates. */
+function addDays(date: string, days: number): string {
+  const d = new Date(`${date}T00:00:00.000Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+/** Whole calendar days from `from` to `to`: -1 yesterday, 0 today, 1 tomorrow. */
+function daysBetween(from: string, to: string): number {
+  const a = Date.parse(`${from.slice(0, 10)}T00:00:00.000Z`);
+  const b = Date.parse(`${to.slice(0, 10)}T00:00:00.000Z`);
+  if (Number.isNaN(a) || Number.isNaN(b)) return 0;
+  return Math.round((b - a) / 86_400_000);
+}
+
+/** Minutes east of UTC in the shop's zone at `instant` (+330 for IST). */
+function shopOffsetMinutes(instant: Date): number {
+  // Formatting the instant in the zone and re-reading it as if it were UTC gives
+  // the offset without hard-coding one — a zone with DST computes per instant.
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: SHOP_TIME_ZONE,
+    hour12: false,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).formatToParts(instant);
+  const at = (type: Intl.DateTimeFormatPartTypes) =>
+    Number(parts.find((p) => p.type === type)?.value ?? 0);
+  const asUtc = Date.UTC(
+    at('year'),
+    at('month') - 1,
+    at('day'),
+    at('hour') % 24,
+    at('minute'),
+    at('second'),
+  );
+  return Math.round((asUtc - instant.getTime()) / 60_000);
+}
+
+/** The UTC instant at which shop-local calendar day `date` begins, as an ISO string. */
+function localDayStartUtc(date: string): string {
+  const naive = Date.parse(`${date}T00:00:00.000Z`);
+  // The offset is looked up at the naive instant, then re-checked at the corrected
+  // one, which settles the DST-transition case for any future zone.
+  const first = shopOffsetMinutes(new Date(naive));
+  const corrected = naive - first * 60_000;
+  const second = shopOffsetMinutes(new Date(corrected));
+  return new Date(naive - second * 60_000).toISOString();
+}
+
+/**
+ * A window of shop-local calendar days, expressed for SQL.
+ *
+ * `startUtc`/`endUtcExclusive` are exact UTC instants for the local day boundaries, so
+ * the `WHERE` clause stays a plain indexed string range on `created_at` — never
+ * `WHERE DATE(CONVERT_TZ(created_at, …)) BETWEEN …`, which would defeat
+ * `idx_sales_created_at`. The conversion appears only in `localDateExpr`, used for
+ * `SELECT`/`GROUP BY` bucketing.
+ */
+interface DayWindow {
+  from: string;
+  to: string;
+  startUtc: string;
+  endUtcExclusive: string;
+  /** Bind `offsetMinutes` wherever `localDateExpr` is interpolated. */
+  offsetMinutes: number;
+}
+
+function dayWindow(from: string, to: string): DayWindow {
+  const startUtc = localDayStartUtc(from);
+  return {
+    from,
+    to,
+    startUtc,
+    endUtcExclusive: localDayStartUtc(addDays(to, 1)),
+    offsetMinutes: shopOffsetMinutes(new Date(startUtc)),
+  };
+}
+
+/**
+ * SQL expression bucketing `<alias>.created_at` (an ISO-8601 UTC `VARCHAR`) into a
+ * shop-local `YYYY-MM-DD`. Takes the offset as a bind parameter so the zone constant
+ * above stays the only definition — no `'+05:30'` literal in any query string.
+ */
+function localDateExpr(alias: string): string {
+  return `DATE_FORMAT(DATE_ADD(STR_TO_DATE(SUBSTRING(${alias}.created_at, 1, 19), '%Y-%m-%dT%H:%i:%s'), INTERVAL ? MINUTE), '%Y-%m-%d')`;
+}
+
 export class SqliteReportsRepository implements ReportsRepository {
   constructor(private readonly db: DbClient) {}
 
   async getDailySales(shopId: string, date: string): Promise<DailySalesReport> {
-    const start = `${date}T00:00:00.000Z`;
-    const end = `${date}T23:59:59.999Z`;
-
-    const summary = await this.db.get<{ sale_count: number; total_paise: number }>(
-      `SELECT COUNT(*) as sale_count, COALESCE(SUM(total_paise), 0) as total_paise
-       FROM sales
-       WHERE shop_id = ? AND status = 'COMPLETED' AND created_at >= ? AND created_at <= ?`,
-      shopId,
-      start,
-      end,
-    );
-
-    const payments = await this.paymentBreakdown(shopId, start, end);
+    const window = dayWindow(date, date);
+    const summary = await this.saleTotals(shopId, window);
+    const payments = await this.paymentBreakdown(shopId, window);
 
     return {
       date,
-      saleCount: sqlInt(summary!.sale_count),
-      totalPaise: sqlInt(summary!.total_paise),
+      saleCount: summary.saleCount,
+      totalPaise: summary.totalPaise,
       payments,
     };
   }
 
   async getSalesSummary(shopId: string, from: string, to: string): Promise<SalesSummaryReport> {
-    const start = `${from}T00:00:00.000Z`;
-    const end = `${to}T23:59:59.999Z`;
-
-    const summary = await this.db.get<{ sale_count: number; total_paise: number }>(
-      `SELECT COUNT(*) as sale_count, COALESCE(SUM(total_paise), 0) as total_paise
-       FROM sales
-       WHERE shop_id = ? AND status = 'COMPLETED' AND created_at >= ? AND created_at <= ?`,
-      shopId,
-      start,
-      end,
-    );
-
-    const payments = await this.paymentBreakdown(shopId, start, end);
+    const window = dayWindow(from, to);
+    const summary = await this.saleTotals(shopId, window);
+    const payments = await this.paymentBreakdown(shopId, window);
     const averageSalePaise =
-      summary!.sale_count > 0 ? Math.floor(summary!.total_paise / summary!.sale_count) : 0;
+      summary.saleCount > 0 ? Math.floor(summary.totalPaise / summary.saleCount) : 0;
 
     return {
       from,
       to,
-      saleCount: sqlInt(summary!.sale_count),
-      totalPaise: sqlInt(summary!.total_paise),
-      averageSalePaise: sqlInt(averageSalePaise),
+      saleCount: summary.saleCount,
+      totalPaise: summary.totalPaise,
+      averageSalePaise,
       payments,
     };
+  }
+
+  /** Bill count and revenue over a shop-local day window. */
+  private async saleTotals(
+    shopId: string,
+    window: DayWindow,
+  ): Promise<{ saleCount: number; totalPaise: number }> {
+    const row = await this.db.get<{ sale_count: number; total_paise: number }>(
+      `SELECT COUNT(*) as sale_count, COALESCE(SUM(total_paise), 0) as total_paise
+       FROM sales
+       WHERE shop_id = ? AND status = 'COMPLETED'
+         AND created_at >= ? AND created_at < ?`,
+      shopId,
+      window.startUtc,
+      window.endUtcExclusive,
+    );
+
+    return { saleCount: sqlInt(row?.sale_count), totalPaise: sqlInt(row?.total_paise) };
   }
 
   async getInventoryReport(shopId: string): Promise<InventoryReport> {
@@ -187,13 +294,11 @@ export class SqliteReportsRepository implements ReportsRepository {
     days: number,
     lowStockThreshold: number,
   ): Promise<DashboardAnalytics> {
-    const today = new Date();
-    const todayStr = today.toISOString().slice(0, 10);
-    const fromDate = new Date(today);
-    fromDate.setUTCDate(fromDate.getUTCDate() - (days - 1));
-    const fromStr = fromDate.toISOString().slice(0, 10);
-    const rangeStart = `${fromStr}T00:00:00.000Z`;
-    const rangeEnd = `${todayStr}T23:59:59.999Z`;
+    // The window is `days` shop-local calendar days ending today: `days = 1` is
+    // today alone, `days = 7` is today plus the previous six.
+    const todayStr = shopToday();
+    const fromStr = addDays(todayStr, -(days - 1));
+    const window = dayWindow(fromStr, todayStr);
 
     const todaySummary = await this.getDailySales(shopId, todayStr);
     const inventory = await this.getInventoryReport(shopId);
@@ -208,29 +313,45 @@ export class SqliteReportsRepository implements ReportsRepository {
       sale_count: number;
       revenue_paise: number;
     }>(
-      `SELECT SUBSTRING(created_at, 1, 10) as sale_date,
+      `SELECT ${localDateExpr('s')} as sale_date,
               COUNT(*) as sale_count,
-              COALESCE(SUM(total_paise), 0) as revenue_paise
-       FROM sales
-       WHERE shop_id = ? AND status = 'COMPLETED'
-         AND created_at >= ? AND created_at <= ?
-       GROUP BY SUBSTRING(created_at, 1, 10)
+              COALESCE(SUM(s.total_paise), 0) as revenue_paise
+       FROM sales s
+       WHERE s.shop_id = ? AND s.status = 'COMPLETED'
+         AND s.created_at >= ? AND s.created_at < ?
+       GROUP BY sale_date
        ORDER BY sale_date`,
+      window.offsetMinutes,
       shopId,
-      rangeStart,
-      rangeEnd,
+      window.startUtc,
+      window.endUtcExclusive,
+    );
+
+    // Units sold per day, keyed the same way so the zero-fill below covers it too.
+    const itemRows = await this.db.all<{ sale_date: string; item_count: number }>(
+      `SELECT ${localDateExpr('s')} as sale_date,
+              COALESCE(SUM(si.quantity), 0) as item_count
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       WHERE s.shop_id = ? AND s.status = 'COMPLETED'
+         AND s.created_at >= ? AND s.created_at < ?
+       GROUP BY sale_date`,
+      window.offsetMinutes,
+      shopId,
+      window.startUtc,
+      window.endUtcExclusive,
     );
 
     const trendMap = new Map(trendRows.map((row) => [row.sale_date, row]));
+    const itemMap = new Map(itemRows.map((row) => [row.sale_date, row.item_count]));
     const trend = Array.from({ length: days }, (_, index) => {
-      const date = new Date(fromDate);
-      date.setUTCDate(date.getUTCDate() + index);
-      const dateStr = date.toISOString().slice(0, 10);
+      const dateStr = addDays(fromStr, index);
       const row = trendMap.get(dateStr);
       return {
         date: dateStr,
         saleCount: sqlInt(row?.sale_count),
         revenuePaise: sqlInt(row?.revenue_paise),
+        itemCount: sqlInt(itemMap.get(dateStr)),
       };
     });
 
@@ -246,60 +367,27 @@ export class SqliteReportsRepository implements ReportsRepository {
        JOIN sales s ON s.id = si.sale_id
        JOIN products p ON p.id = si.product_id
        WHERE s.shop_id = ? AND s.status = 'COMPLETED'
-         AND s.created_at >= ? AND s.created_at <= ?
+         AND s.created_at >= ? AND s.created_at < ?
        GROUP BY p.name
-       ORDER BY quantity DESC
+       ORDER BY revenue_paise DESC, quantity DESC, name
        LIMIT 10`,
       shopId,
-      rangeStart,
-      rangeEnd,
+      window.startUtc,
+      window.endUtcExclusive,
     );
 
-    const paymentRows = await this.paymentBreakdown(shopId, rangeStart, rangeEnd);
+    const paymentRows = await this.paymentBreakdown(shopId, window);
 
-    const lowStockItems = await this.db.all<{
-      product_id: string;
-      product_name: string;
-      quantity: number;
-    }>(
-      `SELECT ib.product_id, p.name as product_name, ib.quantity
-       FROM inventory_balances ib
-       JOIN products p ON p.id = ib.product_id AND p.shop_id = ib.shop_id
-       WHERE ib.shop_id = ? AND ib.quantity <= ?
-       ORDER BY ib.quantity ASC, p.name
-       LIMIT 20`,
-      shopId,
-      lowStockThreshold,
-    );
-
-    const lowStockCountRow = await this.db.get<{ c: number }>(
-      `SELECT COUNT(*) as c
-       FROM inventory_balances ib
-       JOIN products p ON p.id = ib.product_id AND p.shop_id = ib.shop_id
-       WHERE ib.shop_id = ? AND ib.quantity <= ?`,
-      shopId,
-      lowStockThreshold,
-    );
-
-    const recentSales = await this.db.all<{
-      id: string;
-      invoice_number: string;
-      total_paise: number;
-      created_at: string;
-    }>(
-      `SELECT id, invoice_number, total_paise, created_at
-       FROM sales
-       WHERE shop_id = ? AND status = 'COMPLETED'
-       ORDER BY created_at DESC
-       LIMIT 8`,
-      shopId,
-    );
+    const lowStock = await this.lowStock(shopId, lowStockThreshold);
+    const expiry = await this.expiry(shopId);
+    const recentSales = await this.recentSales(shopId);
 
     return {
       todaysSaleCount: sqlInt(todaySummary.saleCount),
       todaysRevenuePaise: sqlInt(todaySummary.totalPaise),
       totalProducts: sqlInt(productCount?.c),
-      lowStockCount: sqlInt(lowStockCountRow?.c),
+      lowStockCount: lowStock.count,
+      criticalStockCount: lowStock.criticalCount,
       lowStockThreshold,
       inventoryValuePaise: sqlInt(inventory.totalValuePaise),
       trend,
@@ -313,25 +401,170 @@ export class SqliteReportsRepository implements ReportsRepository {
         transactionCount: sqlInt(row.transactionCount),
         revenuePaise: sqlInt(row.totalPaise),
       })),
-      lowStockItems: lowStockItems.map((row) => ({
+      lowStockItems: lowStock.items,
+      expiry,
+      recentSales,
+    };
+  }
+
+  /**
+   * The one low-stock definition: everything at or below the shop threshold, split
+   * into `CRITICAL` (at or below half the threshold) and `LOW`. The counts are
+   * uncapped; `items` is the worst 20. Ordering by quantity ascending already puts
+   * every CRITICAL row first, since the status is a pure function of quantity.
+   */
+  private async lowStock(
+    shopId: string,
+    threshold: number,
+  ): Promise<{ count: number; criticalCount: number; items: DashboardLowStockItem[] }> {
+    const criticalThreshold = Math.floor(threshold / 2);
+
+    const counts = await this.db.get<{ low_count: number; critical_count: number }>(
+      `SELECT COUNT(*) as low_count,
+              COALESCE(SUM(CASE WHEN ib.quantity <= ? THEN 1 ELSE 0 END), 0) as critical_count
+       FROM inventory_balances ib
+       JOIN products p ON p.id = ib.product_id AND p.shop_id = ib.shop_id
+       WHERE ib.shop_id = ? AND ib.quantity <= ?`,
+      criticalThreshold,
+      shopId,
+      threshold,
+    );
+
+    const rows = await this.db.all<{
+      product_id: string;
+      product_name: string;
+      quantity: number;
+    }>(
+      `SELECT ib.product_id, p.name as product_name, ib.quantity
+       FROM inventory_balances ib
+       JOIN products p ON p.id = ib.product_id AND p.shop_id = ib.shop_id
+       WHERE ib.shop_id = ? AND ib.quantity <= ?
+       ORDER BY ib.quantity ASC, p.name
+       LIMIT 20`,
+      shopId,
+      threshold,
+    );
+
+    return {
+      count: sqlInt(counts?.low_count),
+      criticalCount: sqlInt(counts?.critical_count),
+      items: rows.map((row) => {
+        const quantity = sqlInt(row.quantity);
+        return {
+          productId: row.product_id,
+          name: row.product_name,
+          quantity,
+          status: quantity <= criticalThreshold ? ('CRITICAL' as const) : ('LOW' as const),
+        };
+      }),
+    };
+  }
+
+  /**
+   * Expiry buckets over in-stock batches. Counts are distinct products (a product
+   * with five expired batches is one product needing attention); `items` are the
+   * individual batches, soonest first, so the operator sees what to pull.
+   */
+  private async expiry(shopId: string): Promise<DashboardExpiry> {
+    const today = shopToday();
+    const in7 = addDays(today, 7);
+    const in30 = addDays(today, 30);
+
+    const counts = await this.db.get<{
+      expired_count: number;
+      within7_count: number;
+      within30_count: number;
+    }>(
+      `SELECT
+         COUNT(DISTINCT CASE WHEN pb.expiry_date < ? THEN pb.product_id END) as expired_count,
+         COUNT(DISTINCT CASE WHEN pb.expiry_date >= ? AND pb.expiry_date <= ? THEN pb.product_id END) as within7_count,
+         COUNT(DISTINCT CASE WHEN pb.expiry_date >= ? AND pb.expiry_date <= ? THEN pb.product_id END) as within30_count
+       FROM product_batches pb
+       JOIN products p ON p.id = pb.product_id AND p.shop_id = pb.shop_id
+       WHERE pb.shop_id = ? AND pb.quantity > 0`,
+      today,
+      today,
+      in7,
+      today,
+      in30,
+      shopId,
+    );
+
+    const rows = await this.db.all<{
+      product_id: string;
+      product_name: string;
+      batch_number: string;
+      expiry_date: string;
+      quantity: number;
+    }>(
+      `SELECT pb.product_id, p.name as product_name, pb.batch_number, pb.expiry_date, pb.quantity
+       FROM product_batches pb
+       JOIN products p ON p.id = pb.product_id AND p.shop_id = pb.shop_id
+       WHERE pb.shop_id = ? AND pb.quantity > 0 AND pb.expiry_date <= ?
+       ORDER BY pb.expiry_date ASC, p.name, pb.batch_number
+       LIMIT 8`,
+      shopId,
+      in30,
+    );
+
+    return {
+      expiredCount: sqlInt(counts?.expired_count),
+      within7Count: sqlInt(counts?.within7_count),
+      within30Count: sqlInt(counts?.within30_count),
+      items: rows.map((row) => ({
         productId: row.product_id,
         name: row.product_name,
+        batchNumber: row.batch_number,
+        expiryDate: row.expiry_date,
         quantity: sqlInt(row.quantity),
-      })),
-      recentSales: recentSales.map((row) => ({
-        id: row.id,
-        invoiceNumber: row.invoice_number,
-        totalPaise: sqlInt(row.total_paise),
-        createdAt: row.created_at,
+        daysLeft: daysBetween(today, row.expiry_date),
       })),
     };
   }
 
-  private async paymentBreakdown(
-    shopId: string,
-    start: string,
-    end: string,
-  ): Promise<PaymentBreakdown[]> {
+  /**
+   * Latest bills with their tender. A sale settled with more than one distinct
+   * method reports `SPLIT` rather than an arbitrary one of them.
+   */
+  private async recentSales(shopId: string): Promise<DashboardRecentSale[]> {
+    const rows = await this.db.all<{
+      id: string;
+      invoice_number: string;
+      total_paise: number;
+      created_at: string;
+      method_count: number;
+      payment_method: string | null;
+    }>(
+      `SELECT s.id, s.invoice_number, s.total_paise, s.created_at,
+              COUNT(DISTINCT sp.method) as method_count,
+              MIN(sp.method) as payment_method
+       FROM sales s
+       LEFT JOIN payments sp ON sp.sale_id = s.id
+       WHERE s.shop_id = ? AND s.status = 'COMPLETED'
+       GROUP BY s.id, s.invoice_number, s.total_paise, s.created_at
+       ORDER BY s.created_at DESC
+       LIMIT 8`,
+      shopId,
+    );
+
+    return rows.map((row) => {
+      const methodCount = sqlInt(row.method_count);
+      return {
+        id: row.id,
+        invoiceNumber: row.invoice_number,
+        totalPaise: sqlInt(row.total_paise),
+        createdAt: row.created_at,
+        paymentMethod:
+          methodCount === 0
+            ? null
+            : methodCount > 1
+              ? ('SPLIT' as const)
+              : (row.payment_method as PaymentMethod),
+      };
+    });
+  }
+
+  private async paymentBreakdown(shopId: string, window: DayWindow): Promise<PaymentBreakdown[]> {
     const rows = await this.db.all<{
       method: string;
       transaction_count: number;
@@ -340,12 +573,13 @@ export class SqliteReportsRepository implements ReportsRepository {
       `SELECT sp.method, COUNT(DISTINCT sp.sale_id) as transaction_count, COALESCE(SUM(sp.amount_paise), 0) as total_paise
        FROM payments sp
        JOIN sales s ON s.id = sp.sale_id
-       WHERE s.shop_id = ? AND s.status = 'COMPLETED' AND s.created_at >= ? AND s.created_at <= ?
+       WHERE s.shop_id = ? AND s.status = 'COMPLETED'
+         AND s.created_at >= ? AND s.created_at < ?
        GROUP BY sp.method
        ORDER BY sp.method`,
       shopId,
-      start,
-      end,
+      window.startUtc,
+      window.endUtcExclusive,
     );
 
     return rows.map((row) => ({

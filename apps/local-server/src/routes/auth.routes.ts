@@ -15,6 +15,7 @@ import { SqlTerminalRepository } from '../infrastructure/database/repositories/t
 import { verifyPassword } from '../infrastructure/auth/password.js';
 import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
 import { hashRefreshToken } from '../infrastructure/database/seed.js';
+import { writeAuditLog } from '../infrastructure/database/audit-log.js';
 import { getShopSettings, updateShopSettings, updateShopLogo } from '../application/settings.service.js';
 import { createTenant } from '../application/tenant-admin.service.js';
 import { AppError } from '../shared/errors/app-error.js';
@@ -124,6 +125,15 @@ export async function registerAuthRoutes(
         username: body.username,
         password: body.password,
         verifyPassword,
+      });
+
+      await writeAuditLog(db.db, {
+        shopId: result.shop.id,
+        userId: result.user.id,
+        action: 'LOGIN_SUCCESS',
+        entityType: 'session',
+        entityId: null,
+        metadata: { username: result.user.username },
       });
 
       reply.status(200).send({

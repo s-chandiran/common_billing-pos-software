@@ -88,6 +88,38 @@ export const renewLicenseSchema = z.object({
 
 export type RenewLicenseInput = z.infer<typeof renewLicenseSchema>;
 
+/** Adds an additional login to one of a tenant's shops, from the vendor-admin portal.
+ *  roleId is required (no silent default) and further checked server-side against an
+ *  explicit allow-list — see ALLOWED_TENANT_USER_ROLE_IDS in tenant-admin-ops.service.ts —
+ *  so this schema only guards shape, not which roles are actually assignable. */
+export const createTenantUserSchema = z.object({
+  shopId: z.string().min(1),
+  username: z.string().min(1).max(100),
+  displayName: z.string().min(1).max(255),
+  password: z.string().min(6).max(200),
+  roleId: z.string().min(1),
+  email: z.string().email().max(255).optional().nullable(),
+  phone: z.string().max(32).optional().nullable(),
+});
+
+export type CreateTenantUserInput = z.infer<typeof createTenantUserSchema>;
+
+export const resetTenantUserPasswordSchema = z.object({
+  newPassword: z.string().min(6).max(200),
+});
+
+export type ResetTenantUserPasswordInput = z.infer<typeof resetTenantUserPasswordSchema>;
+
+/** Pagination for the vendor-admin tenant-detail lists (users' sales/invoices/activity).
+ *  pageSize is hard-capped at 50 — these queries join through shops.tenant_id rather than
+ *  a direct tenant_id column, so an unbounded list is never allowed. */
+export const tenantListQuerySchema = z.object({
+  page: z.coerce.number().int().positive().default(1),
+  pageSize: z.coerce.number().int().positive().max(50).default(20),
+});
+
+export type TenantListQuery = z.infer<typeof tenantListQuerySchema>;
+
 export const paymentMethodSchema = z.enum(['CASH', 'CARD', 'UPI']);
 
 export const salePaymentSchema = z.object({
@@ -359,3 +391,53 @@ export const updatePurchaseInvoiceItemsSchema = z.object({
 });
 
 export type UpdatePurchaseInvoiceItemsInput = z.infer<typeof updatePurchaseInvoiceItemsSchema>;
+
+// --- Integration settings (app_settings) ------------------------------------
+//
+// One schema per group, each `.strict()` so an unknown key is REJECTED rather than
+// ignored. That matters here beyond tidiness: it is what stops a client smuggling a
+// `shopId` (or any other field) into the body of a request whose shop must come from
+// the access token alone.
+//
+// Every field is optional and nullable: a key absent from the patch is left untouched
+// (so the UI can submit without re-typing a saved access token) and an explicit null
+// clears it. `enabled`/`attachPdf` are the only booleans; everything else is text.
+
+export const whatsappSettingsPatchSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    provider: z.enum(['meta_cloud']).optional().nullable(),
+    phone_number_id: z.string().max(64).optional().nullable(),
+    access_token: z.string().min(1).max(1024).optional().nullable(),
+    template_name: z.string().max(120).optional().nullable(),
+    template_lang: z.string().max(12).optional().nullable(),
+    attach_pdf: z.boolean().optional(),
+    // e.g. "v21.0" — Meta's Graph version, kept configurable so a deprecation is an
+    // ops action rather than a code release.
+    graph_version: z
+      .string()
+      .regex(/^v\d+\.\d+$/, 'Graph version must look like v21.0')
+      .optional()
+      .nullable(),
+  })
+  .strict();
+
+export const notificationsSettingsPatchSchema = z
+  .object({
+    on_sale_completed: z.boolean().optional(),
+    min_total_paise: z.number().int().min(0).max(100_000_000).optional(),
+  })
+  .strict();
+
+export type WhatsappSettingsPatchInput = z.infer<typeof whatsappSettingsPatchSchema>;
+export type NotificationsSettingsPatchInput = z.infer<typeof notificationsSettingsPatchSchema>;
+
+/** Explicit recipient for the Send-test-message button. Never a customer's number:
+ *  the operator types the destination, and the endpoint reads no sale and no customer. */
+export const whatsappTestSendSchema = z
+  .object({
+    recipient: z.string().min(1).max(32),
+  })
+  .strict();
+
+export type WhatsappTestSendInput = z.infer<typeof whatsappTestSendSchema>;

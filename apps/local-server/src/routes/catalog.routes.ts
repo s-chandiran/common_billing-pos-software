@@ -99,12 +99,14 @@ export async function registerCatalogRoutes(
         throw AppError.validation('Provide q or barcode query parameter');
       }
       try {
-        const products = await catalogService.searchProducts(shopId(request), {
+        // matchMode rides in `meta`, never in `data` — callers that only read the product
+        // array (searchByBarcode, tests) keep working unchanged.
+        const { products, matchMode } = await catalogService.searchProducts(shopId(request), {
           ...(query.q ? { q: query.q } : {}),
           ...(query.barcode ? { barcode: query.barcode } : {}),
           ...(query.limit ? { limit: query.limit } : {}),
         });
-        reply.send({ success: true, data: products, requestId: request.id });
+        reply.send({ success: true, data: products, meta: { matchMode }, requestId: request.id });
       } catch (err) {
         mapDomainError(err);
       }

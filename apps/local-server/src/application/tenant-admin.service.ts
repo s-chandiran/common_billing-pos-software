@@ -116,6 +116,16 @@ export async function getTenantDetail(db: DbClient, tenantId: string): Promise<T
   return toSummary(row, license);
 }
 
+/** Confirms tenantId exists (404 otherwise) — no system-tenant restriction. Shared by
+ *  tenant-admin-ops.service.ts's user/sales/activity queries, which are all read/write
+ *  operations that make sense for the SYSTEM tenant too (it has its own vendor-admin user). */
+export async function assertTenantExists(db: DbClient, tenantId: string): Promise<void> {
+  const row = await db.get<{ id: string }>('SELECT id FROM tenants WHERE id = ?', tenantId);
+  if (!row) {
+    throw AppError.notFound('Tenant not found');
+  }
+}
+
 async function assertNotSystemTenant(db: DbClient, tenantId: string, action: string): Promise<void> {
   const row = await db.get<{ is_system_tenant: number }>(
     'SELECT is_system_tenant FROM tenants WHERE id = ?',

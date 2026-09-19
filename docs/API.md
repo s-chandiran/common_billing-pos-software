@@ -39,6 +39,7 @@ pharmacy is therefore indistinguishable from one that does not exist: those rout
 | Method | Path | Auth | Body / Query | Notes |
 |--------|------|------|---------------|-------|
 | POST | `/v1/auth/login` | Public | `{ tenantCode?, username, password }` (`loginSchema`) | Returns `{ accessToken, refreshToken, expiresInSeconds, user, tenant, shop, terminal, licenseWarning? }` via `AuthService.login` |
+| POST | `/v1/auth/signup` | Public | `{ tenantCode, displayName, adminUsername, adminPassword, contactName?, contactPhone?, contactEmail? }` (`signupTenantSchema`) | Self-service pharmacy signup — provisions a new tenant + shop + terminal + admin user + 14-day `TRIAL` license via `createTenant()`, then logs the new admin straight in. Returns the same shape as `/v1/auth/login`. `409 CONFLICT` if `tenantCode` is taken. Rate-limited 5/15min, keyed by `ip:tenantCode`. Unverified — no email/OTP check; `contactPhone`/`contactEmail` are stored on `tenants` only, never on `users`. See `docs/screens/signup.md`. |
 | POST | `/v1/auth/refresh` | Public | `{ refreshToken }` | Looks up session by hashed token, rejects if revoked/expired, issues new access token |
 | POST | `/v1/auth/logout` | Public (requires refresh token) | `{ refreshToken }` | Revokes the session; returns `{ loggedOut: true }` |
 | GET | `/v1/settings` | Bearer + `settings.view` | — | Returns shop settings for the authenticated user's shop (includes `logoPath` and the complete `receiptHeader` print config) |
@@ -78,7 +79,14 @@ read by all three receipt renderers — `GET /v1/sales/:id/invoice.pdf`,
 `GET /v1/sales/:id/invoice.html` and `GET /v1/sales/:id/receipt.html` — via `loadInvoiceView()` in
 `sales.routes.ts`.
 
-Login/session model: short-lived JWT access token in `Authorization: Bearer`; long-lived refresh token stored **hashed** (SHA-256) in `sessions`, not JWT-only. Argon2 password hashing (`@node-rs/argon2`). Session revocation checked on every authenticated request via `isSessionRevoked()`.
+Login/session model: short-lived JWT access token in `Authorization: Bearer` (15 minutes, `ACCESS_TOKEN_TTL_SECONDS`); long-lived refresh token (7 days) stored **hashed** (SHA-256) in `sessions`, not JWT-only. Argon2 password hashing (`@node-rs/argon2`). Session revocation checked on every authenticated request via `isSessionRevoked()`.
+
+The POS web client uses `POST /v1/auth/refresh` transparently: any `401` triggers one silent refresh
+and one retry of the original request (`fetchWithAuthRetry()` in `apps/web/src/api/client.ts`). The
+endpoint returns a **new access token only** — there is no refresh-token rotation, so the refresh
+token issued at login stays valid for its full 7 days and the client keeps reusing it. A failed
+refresh ends the session client-side and returns the operator to the Login screen. The vendor-admin
+portal does not use this path.
 
 Shop and terminal identity both come from the access token, never from a constant:
 
@@ -99,7 +107,7 @@ returns the resolved terminal as `terminal: { id, name } | null`.
 | GET | `/v1/categories` | `products.view` | List categories for the shop |
 | POST | `/v1/categories` | `products.create` | `{ name, parentId? }` (`createCategorySchema`). `201` |
 | GET | `/v1/products` | `products.view` | List all products for the shop |
-| GET | `/v1/products/search` | `sales.create` | Query `{ q?, barcode?, limit? }` (`productSearchSchema`) — requires `q` or `barcode`, else `400 VALIDATION_ERROR` |
+| GET | `/v1/products/search` | `sales.create` | Query `{ q?, barcode?, limit? }` (`productSearchSchema`) — requires `q` or `barcode`, else `400 VALIDATION_ERROR`. `q` is **two-pass**: a case-insensitive prefix match on `products.name` (`LIKE '<q>%'`) and, **only when that returns zero rows**, a retry as a substring match (`LIKE '%<q>%'`). The response reports which pass produced the rows as `meta.matchMode` (`'PREFIX' \| 'CONTAINS' \| 'BARCODE'`); `data` is still the plain product array. LIKE wildcards in `q` (`%`, `_`, `\`) are escaped, so they match literally. `barcode` is an identity lookup — it never takes either name pass — and is exact-match against **either** `product_barcodes.barcode` or `product_qrcodes.qrcode` (added so a camera-scanned QR label resolves the same way a printed barcode does — see `docs/screens/pos-checkout.md`) |
 | GET | `/v1/products/:id` | `products.view` | Single product |
 | POST | `/v1/products` | `products.create` | See `createProductSchema` below. `201` |
 | PATCH | `/v1/products/:id` | `products.update` | Partial update (`updateProductSchema` = `createProductSchema.partial()`) — only `name`, `sku`, `categoryId`, `sellingPricePaise`, `gstRatePercent` are currently wired to the repository patch |
@@ -144,6 +152,8 @@ returns the resolved terminal as `terminal: { id, name } | null`.
 Expiry date is validated against "today" by `validateBatchExpiryDate` (from `domain-pharmacy`) at batch creation — past dates rejected with `400 VALIDATION_ERROR`.
 
 **Not documented in the old per-module docs but present in code:** `GET /v1/products` (list all), `PATCH` field-level whitelist, `gstRatePercent` on products/batches.
+
+Every product returned by `GET /v1/products`, `GET /v1/products/search` and `GET /v1/products/:id` also carries two server-computed stock fields (`hydrateProduct()` in `catalog.repository.ts`): `availableQuantity` (units sellable right now — non-expired batch stock for pharmacy products, `inventory_balances.quantity` otherwise) and `totalReceivedQuantity` (lifetime units ever added via `stock_movements` with a positive `quantity_change` — opening stock, purchases, adjustments in, transfers in, sale returns). Neither is accepted on write.
 
 ## Customers (`customers.routes.ts`)
 
@@ -285,7 +295,15 @@ Invoice format: `{prefix}-{YYYYMMDD}-{NNN}` (e.g. `INV-20260830-001`) — `prefi
 
 **Present in code but absent from the old docs:** `GET /v1/sales/:id/invoice.pdf` — a full GST invoice PDF generator (`buildInvoicePdf`, `apps/local-server/src/infrastructure/pdf/invoice-pdf.ts`) using shop GST/address/phone/drug-license settings, patient/doctor fields, and per-line MRP/CGST/SGST breakdown.
 
-The PDF's item table prints the **full** medicine name: Medicine Name is the only flexible column, the ten fixed columns are trimmed to their widest realistic value, the table renders at 8pt, and `wrappableName()` seeds zero-width spaces into any unbroken token longer than 16 characters so pdfmake (which otherwise wraps only on whitespace) can break it inside the cell instead of overflowing into the HSN column. Long names wrap onto extra lines rather than being clipped or abbreviated.
+The PDF's item table prints the **full** medicine name: Medicine Name is the only flexible column, the nine fixed columns are trimmed to their widest realistic value (`widths: [13, '*', 38, 17, 38, 20, 33, 20, 33, 42]`), cell padding is 3pt rather than pdfmake's 4pt default, the table renders at 8pt, and `wrappableName()` seeds zero-width spaces into any unbroken token longer than 16 characters so pdfmake (which otherwise wraps only on whitespace) can break it inside the cell instead of overflowing into the next column. Long names wrap onto extra lines rather than being clipped or abbreviated.
+
+**Fonts: the PDF embeds Roboto, not a built-in PDF font.** The 14 built-in fonts (Helvetica & co.) are WinAnsi-encoded and WinAnsi has no Indian Rupee Sign, so pdfkit encoded `₹` (U+20B9) by its low byte and every amount printed as `¹934.13`. `invoiceFonts()` (`infrastructure/pdf/pdf-fonts.ts`) loads the Roboto TTFs out of pdfmake's own `build/vfs_fonts.js` base64 map — no new dependency, no font file in the repo — and hands the Buffers to `PdfPrinter`. If a renderer ever needs another face, it must also carry U+20B9.
+
+**Amounts in the item table and GST summary print without a currency symbol** (`360.60`, not `₹360.60`), matching the reference pharmacy bill; the symbol is kept only where an amount stands alone — the meta grid's `Total Amount`, the totals block's `Total`, and the savings line. Both A4 renderers do this through a local `amount()` helper (`formatPaise(paise, '')`) and must stay in step column for column.
+
+**Page numbering.** The PDF prints `<invoice number>` bottom-left and `Page X of Y` bottom-right on every sheet, via pdfmake's `footer(currentPage, pageCount)` callback (the count is only known after layout, so it cannot be page content), and `headerRows: 1` repeats the item-table headings. The HTML twin declares the same two footers as `@page { @bottom-left / @bottom-right }` margin boxes — the only standards-compliant way to number a paged HTML document. **Known gap: Chromium does not implement `@page` margin boxes**, so a bill printed from Chrome via the Print button shows page numbers only if the operator ticks "Headers and footers" in the browser's print dialog; the PDF download is the format with guaranteed numbering. The invoice number is interpolated into that rule through `cssString()`, not `esc()` — `<style>` has no entity parsing, so HTML escaping would both print literally and fail to contain the value.
+
+**An item and its Batch/Exp/Pack line are one visual block.** Each medicine occupies two body rows; the PDF's `hLineWidth` returns `0` for the rule above every batch row (even body indices) and the HTML drops `border-top` on `.batch-row` while adding one to each priced row, so a wrapped product name can no longer be misread as belonging to the item above. The HTML also sets `table-layout: fixed` with a `<colgroup>` in the PDF's proportions, repeats `<thead>` on each printed sheet, and keeps a pair together with `break-inside: avoid` / `break-after: avoid`.
 
 All three receipt routes build their view of the sale through one shared `loadInvoiceView()` helper in `sales.routes.ts`, so they can never disagree on totals, patient fields, or the shop header. The renderers are `buildInvoicePdf` (`infrastructure/pdf/invoice-pdf.ts`, A4 PDF), `buildInvoiceHtml` (`infrastructure/receipt/invoice-html.ts`, the A4 HTML twin the Print button uses) and `buildReceiptHtml` (`infrastructure/receipt/receipt-html.ts`, 80mm roll). Both HTML renderers escape every operator-entered value because the web app injects the document into a same-origin iframe. The header identity lines the two A4 renderers print (`Store Address : … CONTACT NO:-…`, `Drug License Number : …, GST : …`) come from one shared `buildHeaderLines()` in `infrastructure/receipt/header-config.ts`, so the PDF and the printed page cannot drift.
 
@@ -326,6 +344,43 @@ Both endpoints require a manager-level permission (`sales.return` / `sales.void`
 | GET | `/v1/reports/daily-sales` | `reports.view` | `{ date: YYYY-MM-DD }` | Daily sales report |
 | GET | `/v1/reports/sales-summary` | `reports.view` | `{ from: YYYY-MM-DD, to: YYYY-MM-DD }` | Sales summary over a range |
 | GET | `/v1/reports/inventory` | `reports.view` | — | Inventory report |
+| GET | `/v1/reports/dashboard` | `reports.view` | `{ days?: 1–90, lowStockThreshold?: 0–1000 }` | Dashboard analytics; `days` defaults to 14, threshold to 5 |
+
+> **All three sales-report endpoints bucket by shop-local calendar days** (`Asia/Kolkata` — see
+> `SHOP_TIME_ZONE` in `reports.repository.ts`), not UTC days. A bill rung at 01:00 IST now belongs
+> to that IST date rather than the previous UTC one, so `daily-sales?date=…` and `sales-summary`
+> return different (correct) numbers than they did before for shops trading past midnight. `days`
+> counts back from today inclusive: `days=1` is today, `days=7` is today plus the previous six.
+
+### `GET /v1/reports/dashboard`
+
+`DashboardAnalytics` (`packages/domain-core/src/reports/reports.types.ts`), built by
+`SqliteReportsRepository.getDashboardAnalytics()`:
+
+| Field | Shape | Notes |
+|-------|-------|-------|
+| `todaysSaleCount`, `todaysRevenuePaise` | number | Today's completed sales |
+| `totalProducts` | number | Active products (returned, no longer displayed) |
+| `lowStockCount` | number | `inventory_balances.quantity <= lowStockThreshold`, uncapped |
+| `criticalStockCount` | number | Subset: `quantity <= floor(lowStockThreshold / 2)` |
+| `lowStockThreshold` | number | Shop-wide threshold used for both counts |
+| `inventoryValuePaise` | number | Cost basis; see the Dashboard screen doc |
+| `trend[]` | `{ date, saleCount, revenuePaise, itemCount }` | Exactly `days` points, zero-filled; `itemCount` is units sold |
+| `topProducts[]` | `{ name, quantity, revenuePaise }` | Top 10 over the window, ordered by revenue |
+| `paymentMethods[]` | `{ method, transactionCount, revenuePaise }` | Over the trend window |
+| `lowStockItems[]` | `{ productId, name, quantity, status }` | Worst 20; `status` is `CRITICAL` \| `LOW` |
+| `expiry` | `{ expiredCount, within7Count, within30Count, items[] }` | Counts are **distinct products** |
+| `expiry.items[]` | `{ productId, name, batchNumber, expiryDate, quantity, daysLeft }` | Nearest 8 **batches**, soonest first |
+| `recentSales[]` | `{ id, invoiceNumber, totalPaise, createdAt, paymentMethod }` | Latest 8, newest first |
+
+`recentSales[].paymentMethod` is the sale's single tender, `'SPLIT'` when the bill used more than
+one distinct method, or `null` when it has no payment rows. `expiry` buckets are computed against
+"today" in `Asia/Kolkata` over batches with `quantity > 0`; `within7` ⊂ `within30`, and `daysLeft`
+is a calendar-day difference (`-1` = expired yesterday, `0` = today, `1` = tomorrow).
+
+There are **no period totals in the payload** — revenue, bill count, items sold and the average
+bill for the window are sums over `trend[]`, computed by the caller. A second server-side aggregate
+over the same window would be a second source of truth for the same number.
 
 ## Backup (`backup.routes.ts`)
 
@@ -367,6 +422,103 @@ Upload success data: `{ importId, billNo, billDate, supplierName, itemCount, val
 Confirm success data: `{ productsCreated, batchesCreated, batchesUpdated, unitsAdded }`.
 
 Product matching is exact after case-insensitive whitespace collapse. Zero matches stay `UNMATCHED`; multiple matches stay `UNMATCHED` with `matchCandidates` — never auto-created.
+
+## Vendor admin (`admin.routes.ts`)
+
+Cross-tenant vendor administration, gated by the exact permission `tenant.manage` via
+`authorizeExact()` on every route (does not honor the `*` wildcard — see `BUSINESS_RULES.md` §
+Multi-tenancy and licensing). Only accounts on the `SYSTEM` tenant hold this permission.
+
+| Method | Path | Notes |
+|--------|------|-------|
+| GET | `/v1/admin/tenants` | List all tenants with their current license. |
+| POST | `/v1/admin/tenants` | Create a tenant + its first shop/terminal/admin user. The first license is always the `TRIAL` plan, computed server-side (`now + 14 days`) — there is no `licenseExpiresAt` field in the request body. |
+| GET | `/v1/admin/tenants/:tenantId` | Tenant detail with current license. `404` if not found. |
+| PATCH | `/v1/admin/tenants/:tenantId` | Body `{ isActive: boolean }`. Enable/disable a tenant. `409` on the SYSTEM tenant. |
+| GET | `/v1/admin/plans` | List the license plan catalogue (`license_plans`, active only). Each entry carries a server-authoritative `renewable` flag — `false` only for `TRIAL`. |
+| POST | `/v1/admin/tenants/:tenantId/renew` | Body `{ planCode: 'MONTH_1' \| 'MONTH_3' \| 'MONTH_6' \| 'YEAR_1', paymentNote?: string }`. Manual UPI/cash renewal — no payment gateway. Extends the license from `max(now, currentExpiry)` by the plan's duration, snapshotting the plan's current price onto the new `licenses` row. `409 TRIAL_NOT_RENEWABLE` if `planCode` is `TRIAL`. `201`. |
+| POST | `/v1/admin/tenants/:tenantId/license` | Body `{ expiresAt: ISO-8601, notes?: string }`. **Manual override** — raw expiry date, no plan, no price recorded. Support use only; predates the plan catalogue. `201`. |
+| POST | `/v1/admin/tenants/:tenantId/licenses/:licenseId/revoke` | Sets the given license row's status to `REVOKED`. |
+| GET | `/v1/admin/tenants/:tenantId/users` | Lists every user across every shop belonging to this tenant (joins `shops.tenant_id`). |
+| POST | `/v1/admin/tenants/:tenantId/users` | Body `{ shopId, username, displayName, password, roleId, email?, phone? }`. Creates an additional login for one of the tenant's shops. `roleId` must be one of `ALLOWED_TENANT_USER_ROLE_IDS` (`role-cashier`, `role-inventory-manager`) — `role-super-admin`/`role-vendor-admin` are rejected with `400 VALIDATION_ERROR`. `shopId` must belong to `tenantId` or `404`. Duplicate `(shop_id, username)` returns `409 CONFLICT`. `201`. |
+| POST | `/v1/admin/tenants/:tenantId/users/:userId/reset-password` | Body `{ newPassword }`. Sets the user's password directly (no email/token flow — there is no email/SMS transport in this codebase) and revokes every active session for that user. Returns `{ newPassword }` **once** — never logged, never re-servable. `404` if the user doesn't belong to `tenantId`. |
+| GET | `/v1/admin/tenants/:tenantId/sales?page=&pageSize=` | Tenant-wide sales, paginated (`pageSize` capped at 50), joined through `shops.tenant_id`. Response carries a top-level `meta: { page, pageSize, total }` alongside `data`. |
+| GET | `/v1/admin/tenants/:tenantId/purchase-invoices?page=&pageSize=` | Same shape as `/sales`, over `purchase_invoices`. |
+| GET | `/v1/admin/tenants/:tenantId/activity?page=&pageSize=` | Tenant-wide `audit_logs`, paginated, newest first. See `DATABASE.md` §14 for what's written and when. |
+
+`TenantSummary.currentLicense` (returned by every tenant/license route above) is
+`{ id, expiresAt, status, planCode, pricePaise, paymentNote } | null` — `planCode`/`pricePaise`/
+`paymentNote` are `null` on a license issued through the manual override path.
+
+The Users/Sales/Purchase-Invoices/Activity routes above reuse `tenant.manage` rather than a new
+permission — see this file's opening note and `028_rbac_vendor_admin_backfill.sql`'s comments on why
+`tenant.manage` is deliberately not granted via `role-super-admin`'s `*` wildcard.
+
+## Integration settings (`integration-settings.routes.ts`)
+
+WhatsApp credentials and notification policy, **per shop**. A separate route module from
+`/v1/settings` because the gate differs: every route here requires the SUPER_ADMIN **role**
+(`requireRole('SUPER_ADMIN')`) **and** the `settings.integrations` permission. Holding
+`settings.update` is not enough — a role that can edit the print header cannot see a WhatsApp token.
+
+The shop is always taken from the access token via `requireShopId(request)`. There is **no**
+`:shopId` parameter and **no** `shopId` body field, and every request body is validated by a
+`.strict()` Zod schema, so an attempt to address another pharmacy is a `400`, not a silent ignore.
+
+`:group` is `whatsapp` or `notifications`; anything else is `400 UNKNOWN_SETTING_GROUP`.
+
+| Method | Path | Permission | Notes |
+|--------|------|-----------|-------|
+| GET | `/v1/settings/integrations/:group` | role + `settings.integrations` | Masked. A secret returns `{ key, isSecret: true, isSet, hint }` — never a value |
+| PUT | `/v1/settings/integrations/:group` | role + `settings.integrations` | Partial patch. An omitted key is untouched; an explicit `null` clears it |
+| POST | `/v1/settings/integrations/whatsapp/test` | role + `settings.integrations` | Rate-limited 5 per 15 min, keyed `wa-test:<shopId>:<userId>` |
+
+### `GET /v1/settings/integrations/whatsapp`
+
+```json
+{ "success": true, "data": [
+  { "key": "enabled", "isSecret": false, "value": true },
+  { "key": "phone_number_id", "isSecret": false, "value": "123456789" },
+  { "key": "access_token", "isSecret": true, "isSet": true, "hint": "••••f3a1" },
+  { "key": "template_name", "isSecret": false, "value": "invoice_generated" },
+  { "key": "template_lang", "isSecret": false, "value": "en" },
+  { "key": "attach_pdf", "isSecret": false, "value": true },
+  { "key": "graph_version", "isSecret": false, "value": "v21.0" }
+] }
+```
+
+### `PUT /v1/settings/integrations/whatsapp`
+
+Body (all fields optional): `enabled`, `provider` (`'meta_cloud'`), `phone_number_id`,
+`access_token`, `template_name`, `template_lang`, `attach_pdf`, `graph_version` (must match
+`v<major>.<minor>`). Returns the same masked array as the GET.
+
+Omitting `access_token` keeps the stored value — that is how the UI submits without re-typing it.
+Sending `null` clears it. Writing a secret requires `SETTINGS_ENCRYPTION_KEY`; without it the route
+returns `503 ENCRYPTION_NOT_CONFIGURED`.
+
+### `PUT /v1/settings/integrations/notifications`
+
+Body: `on_sale_completed` (bool), `min_total_paise` (int). Both are enforced by the **dispatcher**,
+not at enqueue time — the sale transaction may not read configuration — so a suppressed bill still
+writes an outbox row, which then settles to `skipped: event_disabled` or
+`skipped: below_min_total:<n>`. No UI exists for this group yet.
+
+### `POST /v1/settings/integrations/whatsapp/test`
+
+Body: `{ "recipient": "9876543210" }` — an **explicit** operator-supplied number, normalized to
+E.164. The endpoint reads no sale, no customer and no invoice; when `attach_pdf` is on it generates
+a synthetic one-line PDF so the send exercises the same template contract as a real bill.
+`provider.verify()` runs before any network call.
+
+```json
+{ "success": true, "data": { "ok": true, "providerMessageId": "wamid.XXXX" } }
+```
+
+`ok: false` with a `reason` is a *successful request* reporting why nothing was sent —
+`sandbox_mode` (the server-wide `NOTIFY_MODE` kill switch), `channel_disabled`, or `send_failed`
+with a `detail`. Errors that are the caller's fault are status codes instead: `400` for an
+unusable recipient or an unknown field, `422 INCOMPLETE_CONFIG` for missing credentials.
 
 ## Permission reference
 

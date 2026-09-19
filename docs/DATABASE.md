@@ -69,7 +69,7 @@ shops ──┬── terminals
         ├── sales ──┬── sale_items
         │           └── payments
         ├── customers
-        ├── audit_logs (table exists, no writers)
+        ├── audit_logs (login, sale, purchase-invoice-confirm, stock-movement events)
         ├── invoice_sequences
         ├── idempotency_records
         └── backups (metadata)
@@ -125,6 +125,66 @@ CREATE TABLE terminals (
 ```
 
 Phase 1 seed: shop `default`, terminal `counter-1`.
+
+### `tenants` / `licenses` / `license_plans` (migrations `019`, `026`)
+
+```sql
+-- 019_tenants_and_licenses.sql
+CREATE TABLE tenants (
+    id VARCHAR(36) PRIMARY KEY,
+    tenant_code VARCHAR(64) NOT NULL UNIQUE,
+    display_name VARCHAR(255) NOT NULL,
+    contact_name VARCHAR(255),
+    contact_phone VARCHAR(32),
+    contact_email VARCHAR(255),
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    is_system_tenant TINYINT(1) NOT NULL DEFAULT 0,
+    created_at VARCHAR(32) NOT NULL,
+    updated_at VARCHAR(32) NOT NULL
+);
+
+CREATE TABLE licenses (
+    id VARCHAR(36) PRIMARY KEY,
+    tenant_id VARCHAR(36) NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    license_key VARCHAR(64) NOT NULL UNIQUE,
+    issued_at VARCHAR(32) NOT NULL,
+    expires_at VARCHAR(32) NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',   -- 'ACTIVE' | 'REVOKED'
+    notes VARCHAR(255),
+    created_at VARCHAR(32) NOT NULL,
+    updated_at VARCHAR(32) NOT NULL,
+    -- added by 026_license_plans.sql:
+    plan_code VARCHAR(20) NULL REFERENCES license_plans(code),
+    price_paise BIGINT NULL,
+    payment_note VARCHAR(100) NULL
+);
+
+-- 026_license_plans.sql
+CREATE TABLE license_plans (
+    code VARCHAR(20) PRIMARY KEY,          -- 'TRIAL' | 'MONTH_1' | 'MONTH_3' | 'MONTH_6' | 'YEAR_1'
+    display_name VARCHAR(100) NOT NULL,
+    duration_days INT NOT NULL,
+    price_paise BIGINT NOT NULL,
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    created_at VARCHAR(32) NOT NULL,
+    updated_at VARCHAR(32) NOT NULL
+);
+```
+
+`licenses` is append-only: a renewal or a manual override always `INSERT`s a new row, never
+`UPDATE`s a prior one, and the "current license" for a tenant is the most recently issued row
+(`ORDER BY issued_at DESC, created_at DESC, id DESC LIMIT 1`) regardless of its `status` — see
+`docs/BUSINESS_RULES.md` § Multi-tenancy and licensing for why (a revoked newest row must not
+be masked by an older still-`ACTIVE` one).
+
+`plan_code`/`price_paise` are `NULL` on a license issued through the manual raw-date override
+path (`POST /v1/admin/tenants/:tenantId/license`) — that path predates the plan catalogue and
+stays available for support use. They are populated whenever a license comes from
+`createTenant()` (always `TRIAL`) or `renewLicense()` (one of the four paid plans);
+`price_paise` is a **snapshot** of `license_plans.price_paise` at the moment of issue/renewal,
+so a later price change to a plan never rewrites what a historical license actually charged.
+`payment_note` is optional free-text bookkeeping for a manual UPI/cash reference — there is no
+payment-status column or gateway integration anywhere in this schema.
 
 ## 7. Schema — Auth
 
@@ -487,7 +547,31 @@ CREATE TABLE audit_logs (
 );
 ```
 
-Table exists (migration `008`); append-only; **no write paths are wired yet** (see `ARCHITECTURE.md` § Audit Logging).
+Table exists (migration `008`); append-only. **Write paths are now wired** via the single writer
+`writeAuditLog()` (`apps/local-server/src/infrastructure/database/audit-log.ts`), called from four
+points:
+
+- **Login success** — `POST /v1/auth/login` handler (`auth.routes.ts`), after `authService.login()`
+  succeeds. `action: 'LOGIN_SUCCESS'`, `entity_type: 'session'`, `entity_id: NULL`.
+- **Sale creation** — inside `createSaleAtomic()`'s transaction (`sales.repository.ts`), right after
+  the `sales` row insert. `action: 'SALE_CREATED'`, `entity_type: 'sale'`, `entity_id: sales.id`.
+- **Purchase invoice confirm** — inside `confirm()`'s transaction (`purchases.repository.ts`), after
+  the invoice status flips to `CONFIRMED`. `action: 'PURCHASE_INVOICE_CONFIRMED'`,
+  `entity_type: 'purchase_invoice'`, `entity_id: purchase_invoices.id`.
+- **Stock movement** — inside `recordStockMovement()` itself (`stock-movement.ts`), the single choke
+  point every stock write already goes through (purchase confirm, sale, manual adjustment).
+  `action: 'STOCK_ADJUSTED'`, `entity_type: 'stock_movement'`, `entity_id: stock_movements.id`.
+  **Do not** also write a `STOCK_ADJUSTED`-shaped entry from a caller (e.g. purchase confirm) — that
+  would double the audit trail for one movement; purchase confirm only ever writes the
+  invoice-level `PURCHASE_INVOICE_CONFIRMED` entry.
+
+Every write above happens inside the same transaction as the operation it records where one exists
+(sale creation, purchase confirm, stock movement), so a rollback removes the audit row along with
+the rest of the operation — there is no separate best-effort/swallowed-error path.
+
+Read via `GET /v1/admin/tenants/:tenantId/activity` (vendor-admin only, `tenant.manage`), which joins
+`shops.tenant_id` so only the target tenant's rows are ever returned — see `API.md` and
+`BUSINESS_RULES.md` § Multi-tenancy and licensing.
 
 ## 11. Money & rounding
 
@@ -619,6 +703,12 @@ Migrations live in `apps/local-server/src/infrastructure/database/migrations/`, 
 | `018_sale_returns_voids.sql` | `sale_returns`, `sale_return_items`, `sale_voids`, `return_sequences` |
 | `019`–`024` | Multi-tenancy/licensing, `customers.is_active`, purchase-item catalog snapshot + barcode/QR links, shop receipt header — see migration files directly; not yet reconciled into this doc §8/§20a in full. |
 | `025_customers_gender.sql` | `customers.gender` (`ENUM('M','F','O')`, nullable — "sex code" on the Add/Edit customer form) |
+| `026_license_plans.sql` | `license_plans` (fixed plan catalogue: TRIAL/MONTH_1/MONTH_3/MONTH_6/YEAR_1), `licenses.plan_code`/`price_paise`/`payment_note` (nullable — set only by plan-driven renewal, never by the manual raw-date override) |
+| `027_pharmacy_signup.sql` | `users.email`/`phone` (globally unique, unused on the current signup path), `password_reset_tokens` (SHA-256 `token_hash`, single-use via `used_at` — plumbing only, no transport exists yet) |
+| `028_rbac_vendor_admin_backfill.sql` | Backfills `role-vendor-admin` + the `tenant.manage`/`sales.return`/`sales.void` permissions onto already-seeded databases. Deliberately did **not** grant `tenant.manage` to SUPER_ADMIN |
+| `029_app_settings_and_integrations_permission.sql` | `app_settings` (per-shop integration config, AES-GCM secrets bound by AAD to `(shop_id, setting_group, setting_key)`), `settings.integrations` permission |
+| `030_notification_outbox.sql` | `notification_outbox` (transactional outbox for customer notifications: `shop_id`-scoped, `UNIQUE (event_key, channel, recipient)`, claim/retry/backoff columns) |
+| `031_rbac_base_roles_and_privilege_fix.sql` | **Documented but NOT PRESENT in the tree** — `migrations/` ends at `030`. The bug it describes is real and was fixed in code instead: `seedRbac()` (`seed.ts`) now inserts every permission, role and grant row by row behind its own existence check, and `runSeed()` runs on every boot from `buildApp()`, so a database whose RBAC rows are missing repairs itself at the next start. **One thing the seed does not do is delete:** a database seeded by an older build may still carry the SUPER_ADMIN → `tenant.manage` grant, which `provisionTenant()` then hands to every tenant admin. Removing that still needs a migration. `TBD — needs confirmation` whether this row describes a migration that once existed and was lost |
 
 \*Original names from `005`; renamed by `007`.
 
@@ -714,7 +804,79 @@ deterministically — `ORDER BY created_at, id LIMIT 1`, the same rule as the `0
 repository, routes, or UI, so `qrcode_id` is always NULL in practice. `barcode_id` is populated
 from barcodes created through the existing product-create / `addProductBarcode` paths.
 
+**Second read path added:** `SqliteCatalogRepository.searchProducts()`'s `barcode` branch
+(`catalog.repository.ts`, backing `GET /v1/products/search?barcode=`) now also matches
+`product_qrcodes.qrcode`, not just `product_barcodes.barcode` — added for the POS Checkout camera
+scanner (see `docs/screens/pos-checkout.md`), which decodes both barcode and QR formats and needs
+either one to resolve to a product. This is a read-only lookup; it does not change the write-side
+gap above.
+
 Line-item `purchase_unit` / `pack_size` / `base_unit` stay NULL until the review screen. `base_quantity = quantity × pack_size`. `sale_rate_paise` is copied to `purchase_cost_paise` on upload; the reviewer must confirm that is the net wholesale cost.
+
+## 20b. Integration config & notification outbox (as-built, migrations `029`–`030`)
+
+Two tables, added for WhatsApp invoice notifications. Both are `shop_id`-scoped, and that scoping
+is the multi-pharmacy safety property of the whole feature: one MySQL database holds every
+pharmacy, and `shop_id` is what decides whose WhatsApp credentials send a given bill.
+
+### `app_settings` — per-shop integration configuration
+
+`UNIQUE (shop_id, setting_group, setting_key)`, `INDEX (shop_id, setting_group)`. Deliberately a
+separate table from `shops`: `shops` is read on every receipt render and returned by
+`GET /v1/settings` to anyone holding `settings.view`, and integration secrets must never ride
+along in that payload.
+
+| Column | Notes |
+|--------|-------|
+| `setting_group` / `setting_key` | Not `group`/`key` — both are MySQL reserved words. `setting_key` holds the **full** dotted key (`whatsapp.access_token`) |
+| `value_text` | Plaintext, `NULL` when `is_secret = 1` |
+| `value_encrypted` | `VARBINARY(2048)`: `keyId(1) || iv(12) || tag(16) || ciphertext`, AES-256-GCM |
+| `secret_hint` | Last four characters, for UI display only — withheld entirely under 12 characters |
+
+Rules:
+
+- **Every key must be declared in `infrastructure/config/settings-registry.ts`** before it can be
+  written; an unregistered key is rejected (`400 UNKNOWN_SETTING`).
+- **No credential has an environment fallback.** The reference implementation this was ported from
+  (`D:\projects\Hotel`) has one; copying it would create a single WhatsApp account sending every
+  pharmacy's bills. Credentials come from this table, scoped to one shop, or the channel does not send.
+- **AAD binds every ciphertext to `shopId:setting_group:setting_key`.** A `value_encrypted` copied
+  into a different shop's row fails to decrypt and yields `null` — it does not silently decrypt to
+  the other pharmacy's token. `decrypt()` never throws, so the channel degrades to
+  "not configured" instead of erroring or, far worse, sending with the wrong credentials.
+- `SETTINGS_ENCRYPTION_KEY` (64 hex chars / 32 bytes) is required to *write* a secret; absent, the
+  write returns `503 ENCRYPTION_NOT_CONFIGURED`. Malformed, the server refuses to start.
+  **Losing it makes every stored credential unrecoverable** — back it up with the database. The
+  `keyId` byte exists so rotation can add a key rather than replace one; see `secret-box.ts`.
+
+### `notification_outbox` — transactional delivery queue
+
+There is no broker and no job runner in this app; this table is the entire durable-delivery
+mechanism. `UNIQUE (event_key, channel, recipient)`, `INDEX (status, next_attempt_at, id)` (matching
+the claim query), `INDEX (shop_id, status)`.
+
+- Rows are written **inside the same transaction as the sale** (`enqueue(tx, row)` takes the
+  caller's connection), so a rolled-back sale leaves no message behind. This is the opposite of
+  `audit_logs`, which records that something happened; an outbox row is a claim on the future, and
+  carries status, attempts, backoff and a lock — which is why `audit_logs` cannot double as one.
+- Enqueue uses `ON DUPLICATE KEY UPDATE id = id`, **not `INSERT IGNORE`**: the intent is a no-op on
+  exactly one condition (the event key already exists, i.e. a replayed `clientTransactionId`).
+  `INSERT IGNORE` would also swallow truncation, bad-date and FK problems, which must still error
+  and roll the sale back.
+- `payload` holds **structured** template variables only — integer paise, never a formatted
+  currency string, never a secret, and nothing that can be read from the shop's own row at send time.
+- Claiming is `UPDATE ... SET status='sending', locked_by=<per-invocation token>,
+  attempts = attempts + 1 WHERE status='pending' AND next_attempt_at <= UTC_TIMESTAMP() ORDER BY id
+  LIMIT 10`, followed by a `SELECT` on that token. The token is generated per invocation, not per
+  process, so overlapping drains (or a future multi-process deployment) cannot claim each other's
+  rows. `attempts` is incremented at **claim** time so a process that dies mid-send has already
+  burned an attempt and a poison row cannot loop forever.
+- Backoff `[60, 300, 1800, 7200]`s, `MAX_ATTEMPTS = 5`. A non-retryable provider error (any 4xx)
+  goes straight to `failed`.
+- Rows stuck in `sending` with `locked_at` older than 5 minutes are reclaimed to `pending`. That is
+  the documented **at-least-once** case: a process killed between the provider's 200 and `markSent`
+  can re-send once. A *bookkeeping* failure after a successful send is not in that category and is
+  handled — the dispatcher never re-enters the retry path once the provider has accepted.
 
 ## 21. Forbidden patterns
 
@@ -743,7 +905,7 @@ Foreign key violation rejected · negative stock rejected (`CHECK`) · duplicate
 | `users` via `user_roles` join (multi-role) | Deferred — `users` has a direct role FK; multi-role not required yet |
 | Concurrency gate test (§15) | Pending — required before production |
 | Backup `integrity_check` in verify flow | Partial |
-| Audit log writes on mutations | Pending — table exists, no writers |
+| Audit log writes on mutations | Done — `writeAuditLog()` (`infrastructure/database/audit-log.ts`) is the single insert point, called on login, sale create, purchase confirm, every stock movement, every integration-settings write and every notification send/failure |
 | `tax_rate_basis_points` vs. `gst_rate_percent` reconciliation | TBD — needs confirmation |
 | Inter-state GST (IGST) handling | TBD — needs confirmation, not addressed in source material |
 

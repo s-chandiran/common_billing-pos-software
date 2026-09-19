@@ -40,6 +40,8 @@ export interface DashboardTrendPoint {
   date: string;
   saleCount: number;
   revenuePaise: Paise;
+  /** Units sold that day — `SUM(sale_items.quantity)` over COMPLETED sales. */
+  itemCount: number;
 }
 
 export interface DashboardTopProduct {
@@ -54,17 +56,50 @@ export interface DashboardPaymentMethod {
   revenuePaise: Paise;
 }
 
+/**
+ * `CRITICAL` when `quantity <= floor(lowStockThreshold / 2)`, `LOW` otherwise.
+ * Both statuses are below the shop's low-stock threshold — there is no
+ * per-product reorder level in the schema, so the split is derived.
+ */
+export type DashboardStockStatus = 'CRITICAL' | 'LOW';
+
 export interface DashboardLowStockItem {
   productId: string;
   name: string;
   quantity: number;
+  status: DashboardStockStatus;
 }
+
+export interface DashboardExpiryItem {
+  productId: string;
+  name: string;
+  batchNumber: string;
+  expiryDate: string;
+  quantity: number;
+  /** Calendar days until expiry in shop time: -1 yesterday, 0 today, 1 tomorrow. */
+  daysLeft: number;
+}
+
+/**
+ * Counts are distinct *products*; `items` are individual batches. Eligibility for
+ * every bucket is `shop_id = ? AND quantity > 0`; `within7` is a subset of `within30`.
+ */
+export interface DashboardExpiry {
+  expiredCount: number;
+  within7Count: number;
+  within30Count: number;
+  items: DashboardExpiryItem[];
+}
+
+/** The tender shown for a bill: one method, `'SPLIT'` for mixed, `null` when unpaid. */
+export type DashboardPaymentLabel = PaymentMethod | 'SPLIT' | null;
 
 export interface DashboardRecentSale {
   id: string;
   invoiceNumber: string;
   totalPaise: Paise;
   createdAt: string;
+  paymentMethod: DashboardPaymentLabel;
 }
 
 export interface DashboardAnalytics {
@@ -72,12 +107,14 @@ export interface DashboardAnalytics {
   todaysRevenuePaise: Paise;
   totalProducts: number;
   lowStockCount: number;
+  criticalStockCount: number;
   lowStockThreshold: number;
   inventoryValuePaise: Paise;
   trend: DashboardTrendPoint[];
   topProducts: DashboardTopProduct[];
   paymentMethods: DashboardPaymentMethod[];
   lowStockItems: DashboardLowStockItem[];
+  expiry: DashboardExpiry;
   recentSales: DashboardRecentSale[];
 }
 

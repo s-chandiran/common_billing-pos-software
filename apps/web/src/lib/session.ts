@@ -41,6 +41,16 @@ export function getAccessToken(): string | null {
   return sessionStorage.getItem(ACCESS_KEY);
 }
 
+export function getRefreshToken(): string | null {
+  return sessionStorage.getItem(REFRESH_KEY);
+}
+
+/** Replaces only the access token after a silent refresh — the stored user,
+ *  tenant and refresh token stay exactly as login left them. */
+export function setAccessToken(accessToken: string): void {
+  sessionStorage.setItem(ACCESS_KEY, accessToken);
+}
+
 export function getStoredUser(): StoredUser | null {
   const raw = sessionStorage.getItem(USER_KEY);
   if (!raw) return null;

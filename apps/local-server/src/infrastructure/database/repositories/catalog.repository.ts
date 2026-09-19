@@ -7,6 +7,7 @@ import type {
   MedicineDetails,
   Product,
   ProductBatch,
+  ProductNameMatch,
 } from '@retail-pos/domain-core';
 import { isDuplicateKeyError, runInTransaction, type DbClient } from '../connection.js';
 import { recordStockMovement } from '../stock-movement.js';
@@ -50,6 +51,16 @@ type BatchRow = {
   created_at: string;
   updated_at: string;
 };
+
+/**
+ * Builds the `name LIKE ?` pattern for one product-search pass. The typed text is escaped
+ * first so LIKE's own wildcards are matched literally — an unescaped `%` used to turn the
+ * search into "match every product". Pair every use with `ESCAPE '\\'` in the SQL.
+ */
+export function buildNameLikePattern(q: string, match: ProductNameMatch = 'PREFIX'): string {
+  const escaped = q.replace(/[\\%_]/g, (c) => `\\${c}`);
+  return match === 'CONTAINS' ? `%${escaped}%` : `${escaped}%`;
+}
 
 export class SqliteCatalogRepository implements CatalogRepository {
   constructor(
@@ -255,17 +266,21 @@ export class SqliteCatalogRepository implements CatalogRepository {
 
   async searchProducts(
     shopId: string,
-    query: { q?: string; barcode?: string; limit?: number },
+    query: { q?: string; barcode?: string; limit?: number; match?: ProductNameMatch },
   ): Promise<Product[]> {
     const limit = query.limit ?? 50;
 
     if (query.barcode) {
       const row = await this.db.get<ProductRow>(
         `SELECT p.* FROM products p
-         JOIN product_barcodes b ON b.product_id = p.id
-         WHERE p.shop_id = ? AND b.barcode = ? AND p.is_active = 1
+         WHERE p.shop_id = ? AND p.is_active = 1
+           AND (
+             EXISTS (SELECT 1 FROM product_barcodes b WHERE b.product_id = p.id AND b.barcode = ?)
+             OR EXISTS (SELECT 1 FROM product_qrcodes q WHERE q.product_id = p.id AND q.qrcode = ?)
+           )
          LIMIT ?`,
         shopId,
+        query.barcode,
         query.barcode,
         limit,
       );
@@ -273,13 +288,13 @@ export class SqliteCatalogRepository implements CatalogRepository {
       return [await this.hydrateProduct(row)];
     }
 
-    const q = `%${query.q}%`;
+    const pattern = buildNameLikePattern(query.q ?? '', query.match ?? 'PREFIX');
     const rows = await this.db.all<ProductRow>(
       `SELECT * FROM products
-       WHERE shop_id = ? AND is_active = 1 AND name LIKE ?
+       WHERE shop_id = ? AND is_active = 1 AND name LIKE ? ESCAPE '\\\\'
        ORDER BY name LIMIT ?`,
       shopId,
-      q,
+      pattern,
       limit,
     );
 

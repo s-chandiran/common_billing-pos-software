@@ -1,4 +1,4 @@
-import { apiRequest } from '../../api/client.js';
+import { apiRequest, apiRequestPaged, type PageMeta } from '../../api/client.js';
 import type { LoginResult } from '../../api/pos-api.js';
 
 export interface TenantSummary {
@@ -96,3 +96,115 @@ export function renewLicense(token: string, tenantId: string, planCode: string, 
     body: JSON.stringify({ planCode, paymentNote }),
   });
 }
+
+export interface TenantUser {
+  id: string;
+  shopId: string;
+  shopName: string;
+  username: string;
+  displayName: string;
+  roleId: string;
+  roleName: string;
+  isActive: boolean;
+  email: string | null;
+  phone: string | null;
+  createdAt: string;
+}
+
+/** Roles a vendor admin may assign when creating a pharmacy user — mirrors the server-side
+ *  allow-list in tenant-admin-ops.service.ts (ALLOWED_TENANT_USER_ROLE_IDS). Keep in sync;
+ *  the server is the actual enforcement point, this only drives the picker. */
+export const ASSIGNABLE_TENANT_USER_ROLES: Array<{ id: string; label: string }> = [
+  { id: 'role-cashier', label: 'Cashier' },
+  { id: 'role-inventory-manager', label: 'Inventory Manager' },
+];
+
+export function listTenantUsers(token: string, tenantId: string) {
+  return apiRequest<TenantUser[]>(`/v1/admin/tenants/${tenantId}/users`, { token });
+}
+
+export function createTenantUser(
+  token: string,
+  tenantId: string,
+  input: {
+    shopId: string;
+    username: string;
+    displayName: string;
+    password: string;
+    roleId: string;
+    email?: string | null;
+    phone?: string | null;
+  },
+) {
+  return apiRequest<TenantUser>(`/v1/admin/tenants/${tenantId}/users`, {
+    method: 'POST',
+    token,
+    body: JSON.stringify(input),
+  });
+}
+
+export function resetTenantUserPassword(token: string, tenantId: string, userId: string, newPassword: string) {
+  return apiRequest<{ newPassword: string }>(`/v1/admin/tenants/${tenantId}/users/${userId}/reset-password`, {
+    method: 'POST',
+    token,
+    body: JSON.stringify({ newPassword }),
+  });
+}
+
+export interface TenantSale {
+  id: string;
+  shopId: string;
+  shopName: string;
+  invoiceNumber: string;
+  status: string;
+  totalPaise: number;
+  createdAt: string;
+}
+
+export interface TenantPurchaseInvoice {
+  id: string;
+  shopId: string;
+  shopName: string;
+  billNo: string;
+  billDate: string;
+  supplierName: string;
+  status: string;
+  grandTotalPaise: number;
+  createdAt: string;
+}
+
+export interface TenantActivityEntry {
+  id: string;
+  shopId: string;
+  shopName: string;
+  userId: string | null;
+  userDisplayName: string | null;
+  action: string;
+  entityType: string;
+  entityId: string | null;
+  metadata: unknown | null;
+  createdAt: string;
+}
+
+export function listTenantSales(token: string, tenantId: string, page = 1, pageSize = 20) {
+  return apiRequestPaged<TenantSale[]>(
+    `/v1/admin/tenants/${tenantId}/sales?page=${page}&pageSize=${pageSize}`,
+    { token },
+  );
+}
+
+export function listTenantPurchaseInvoices(token: string, tenantId: string, page = 1, pageSize = 20) {
+  return apiRequestPaged<TenantPurchaseInvoice[]>(
+    `/v1/admin/tenants/${tenantId}/purchase-invoices?page=${page}&pageSize=${pageSize}`,
+    { token },
+  );
+}
+
+export function listTenantActivity(token: string, tenantId: string, page = 1, pageSize = 20) {
+  return apiRequestPaged<TenantActivityEntry[]>(
+    `/v1/admin/tenants/${tenantId}/activity?page=${page}&pageSize=${pageSize}`,
+    { token },
+  );
+}
+
+export type { PageMeta };

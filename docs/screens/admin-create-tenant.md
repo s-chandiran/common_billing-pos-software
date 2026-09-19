@@ -1,7 +1,7 @@
 # New tenant (Vendor Portal)
 
-Onboard a customer pharmacy: creates the tenant, its first admin user and a one-year license in a
-single call.
+Onboard a customer pharmacy: creates the tenant, its first admin user, and a 14-day TRIAL
+license in a single call.
 
 **Source:** [CreateTenantPage.tsx](../../apps/web/src/admin/pages/CreateTenantPage.tsx)
 
@@ -40,15 +40,12 @@ check. Everything else is the API's Zod schema.
 
 ## Business rules and behaviour
 
-- **The license period is not a form field.** `licenseExpiresAt` is computed as
-  `oneYearFromNow()` — today's date with the year +1, as an ISO string
-  ([:11](../../apps/web/src/admin/pages/CreateTenantPage.tsx:11)). Every new tenant gets exactly
-  one year; a different term requires issuing a new license from the detail screen afterwards.
-  The value is validated server-side by `licenseExpiresAtSchema` (`packages/shared-validation`),
-  which requires a real ISO-8601 instant — `toISOString()` output passes. A license-term picker
-  added here must send the same format: a bare `YYYY-MM-DD` or a localised string is rejected with
-  `400 VALIDATION_ERROR`, which is deliberate (an unparseable expiry used to be stored and then
-  read back as "expired", locking the whole tenant out of the POS).
+- **The license term is not a form field and there is no `licenseExpiresAt` in the request
+  body.** Every new tenant's first license is the `TRIAL` plan from `license_plans`, and its
+  expiry (`now + 14 days`) is computed **server-side** in `createTenant()` — the client cannot
+  influence it. A different/longer term requires a renewal from the
+  [Tenant detail](admin-tenant-detail.md) → [Renew license](admin-renew-license.md) screen
+  afterwards, which is the only way to move a tenant onto a paid plan.
 - **The admin password is typed by the vendor**, in plain sight of whoever is at that machine, and
   must then be communicated to the customer out of band. There is no generated-password flow, no
   emailed invite, and no force-change-on-first-login.
@@ -64,12 +61,10 @@ check. Everything else is the API's Zod schema.
 - Duplicate `tenantCode` fails server-side; the message renders under the form and the entered
   values are preserved.
 - An empty password submits and is rejected by the API rather than by the form.
-- `oneYearFromNow()` on 29 February rolls to 1 March of the following year (JS `setFullYear`
-  behaviour) — harmless, but worth knowing.
-
 ## Known gaps
 
-- No license-term picker (fixed 1 year), no plan/tier selection.
+- No way to see or change the trial length from this screen — it's fixed by the `TRIAL` row in
+  `license_plans`.
 - No client-side validation of tenant-code format, password strength, or required fields.
 - No password-confirm field, no generated password, no reveal toggle.
 - No duplicate-code check before submit.

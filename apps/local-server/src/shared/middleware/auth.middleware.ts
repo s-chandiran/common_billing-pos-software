@@ -86,6 +86,24 @@ export function authorize(permission: string) {
   };
 }
 
+/** Role gate, for requirements stated in terms of a role rather than a capability.
+ *  `authorize('settings.integrations')` alone would mean "whoever holds that
+ *  permission"; the requirement for the integration-credentials screen is
+ *  "SUPER_ADMIN". Granting that permission to another role later must not silently
+ *  open a screen holding another pharmacy's WhatsApp token, so those routes require
+ *  both this and the permission. `roleName` is already on the access token, so this
+ *  needs no token change and no re-login. */
+export function requireRole(...roleNames: string[]) {
+  return async function requireRoleHandler(request: FastifyRequest, _reply: FastifyReply) {
+    if (!request.auth) {
+      throw new AppError('UNAUTHORIZED', 'Authentication required', 401);
+    }
+    if (!roleNames.includes(request.auth.roleName)) {
+      throw new AppError('FORBIDDEN', `This resource is restricted to: ${roleNames.join(', ')}`, 403);
+    }
+  };
+}
+
 /** Like authorize(), but does NOT honor the '*' wildcard (SUPER_ADMIN's
  *  permission set). Any pharmacy tenant's SUPER_ADMIN carries '*' — that
  *  must never imply access to the cross-tenant vendor admin API, so admin

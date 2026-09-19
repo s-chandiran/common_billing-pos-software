@@ -42,6 +42,15 @@ services:
       BACKUP_DIR: /app/apps/local-server/data/backups
       LOG_LEVEL: info
       FRONTEND_ORIGIN: http://localhost:3080
+      # Notifications. NOTIFY_MODE defaults to sandbox, so a deployment sends nothing
+      # until this is explicitly set to `live`. SETTINGS_ENCRYPTION_KEY is unset by
+      # default: absent means the WhatsApp channel reports "not configured", while a
+      # malformed value fails startup. Generate one with
+      #   node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+      # and put it in the root .env next to this file. Losing it makes every saved
+      # integration credential unrecoverable, so back it up with the database.
+      NOTIFY_MODE: ${NOTIFY_MODE:-sandbox}
+      SETTINGS_ENCRYPTION_KEY: ${SETTINGS_ENCRYPTION_KEY:-}
     ports:
       - "3005:3000"
     volumes:

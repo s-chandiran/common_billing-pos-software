@@ -1,5 +1,3 @@
-import { readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { SalesService } from '@retail-pos/domain-core';
 import { allocateFefo } from '@retail-pos/domain-pharmacy';
@@ -15,38 +13,17 @@ import { SqliteSalesRepository } from '../infrastructure/database/repositories/s
 import { SqlTenantRepository } from '../infrastructure/database/repositories/tenant.repository.js';
 import { hashReturnRequest, hashSaleRequest, hashVoidRequest } from '../infrastructure/sales/request-hash.js';
 import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
-import { getShopSettings } from '../application/settings.service.js';
-import { buildInvoicePdf, type InvoicePdfData } from '../infrastructure/pdf/invoice-pdf.js';
+import { loadInvoiceView as loadInvoiceViewFor } from '../application/invoice-view.service.js';
+import { kick as kickNotifications } from '../application/notification-dispatcher.js';
+import { buildInvoicePdf } from '../infrastructure/pdf/invoice-pdf.js';
 import { buildInvoiceHtml } from '../infrastructure/receipt/invoice-html.js';
 import { buildReceiptHtml } from '../infrastructure/receipt/receipt-html.js';
-import { AppError } from '../shared/errors/app-error.js';
 import {
   authorize,
   createProtectedPreHandlers,
   requireShopId,
   requireTerminalId,
 } from '../shared/middleware/auth.middleware.js';
-
-const LOGO_EXT_TO_MIME: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.svg': 'image/svg+xml',
-};
-
-function readShopLogoBase64(shopLogoDir: string, logoPath: string | null): string | null {
-  if (!logoPath) return null;
-  const ext = logoPath.slice(logoPath.lastIndexOf('.')).toLowerCase();
-  const mimeType = LOGO_EXT_TO_MIME[ext];
-  if (!mimeType) return null;
-  try {
-    const buffer = readFileSync(resolve(join(shopLogoDir, logoPath)));
-    return `data:${mimeType};base64,${buffer.toString('base64')}`;
-  } catch {
-    return null;
-  }
-}
 
 export async function registerSalesRoutes(
   app: FastifyInstance,
@@ -78,6 +55,20 @@ export async function registerSalesRoutes(
     (sessionId) => isSessionRevoked(db.db, sessionId),
     new SqlTenantRepository(db.db),
   );
+
+  // Every renderer of a bill — the A4 PDF, its HTML twin, the 80mm slip, and the
+  // PDF the notification dispatcher attaches to a WhatsApp message — goes through
+  // one loader, so they cannot drift apart on totals or patient fields. It lives in
+  // application/invoice-view.service.ts because the dispatcher needs it too and must
+  // not reach into a route closure.
+  const loadInvoiceView = (shopId: string, saleId: string) =>
+    loadInvoiceViewFor(db.db, salesRepo, shopLogoDir, shopId, saleId);
+
+  const notificationDeps = {
+    db: db.db,
+    log: app.log,
+    loadInvoiceView,
+  };
 
   // Bill list behind the Sales screen. Gated on `sales.view` — the same
   // permission as the invoice/receipt routes below, so anything the list shows
@@ -133,6 +124,12 @@ export async function registerSalesRoutes(
         ...(body.patientPhone !== undefined ? { patientPhone: body.patientPhone } : {}),
       });
 
+      // Post-commit, fire-and-forget: the sale is already durable at this point, and
+      // kick() neither throws nor is awaited, so a dead WhatsApp provider cannot slow
+      // the Charge button or change this response. Retrying POST /v1/sales is also safe
+      // — the sale is keyed by clientTransactionId and the outbox row by event_key.
+      kickNotifications(notificationDeps);
+
       reply.status(201).send({ success: true, data: sale, requestId: request.id });
     },
   );
@@ -179,61 +176,6 @@ export async function registerSalesRoutes(
       reply.status(201).send({ success: true, data: result, requestId: request.id });
     },
   );
-
-  // Both receipt renderers (PDF download and printable HTML) need the exact
-  // same view of a sale, so assemble it once here rather than letting the two
-  // routes drift apart on totals or patient fields.
-  async function loadInvoiceView(shopId: string, saleId: string): Promise<InvoicePdfData & { invoiceNumber: string }> {
-    const sale = await salesRepo.findSaleWithItems(shopId, saleId);
-    if (!sale) {
-      throw AppError.notFound('Sale not found');
-    }
-
-    const shopSettings = await getShopSettings(db.db, shopId);
-    if (!shopSettings) {
-      throw AppError.notFound('Shop settings not found');
-    }
-
-    const taxableTotalPaise = sale.items.reduce(
-      (sum, item) => sum + (item.lineTotalPaise - item.cgstPaise - item.sgstPaise),
-      0,
-    );
-    const cgstTotalPaise = sale.items.reduce((sum, item) => sum + item.cgstPaise, 0);
-    const sgstTotalPaise = sale.items.reduce((sum, item) => sum + item.sgstPaise, 0);
-
-    return {
-      invoiceNumber: sale.invoiceNumber,
-      shop: {
-        name: shopSettings.name,
-        address: shopSettings.address,
-        phone: shopSettings.phone,
-        gstNumber: shopSettings.gstNumber,
-        drugLicenseNumber: shopSettings.drugLicenseNumber,
-        logoBase64: readShopLogoBase64(shopLogoDir, shopSettings.logoPath),
-        // Print-header configuration from Shop Settings; both renderers read it.
-        header: shopSettings.receiptHeader,
-      },
-      bill: {
-        invoiceNumber: sale.invoiceNumber,
-        createdAt: sale.createdAt,
-      },
-      patient: {
-        name: sale.patientName,
-        age: sale.patientAge,
-        address: sale.patientAddress,
-        phone: sale.patientPhone,
-        doctorName: sale.doctorName,
-      },
-      items: sale.items,
-      totals: {
-        mrpTotalPaise: sale.mrpTotalPaise,
-        totalPaise: sale.totalPaise,
-        taxableTotalPaise,
-        cgstTotalPaise,
-        sgstTotalPaise,
-      },
-    };
-  }
 
   app.get(
     '/v1/sales/:id/invoice.pdf',

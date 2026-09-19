@@ -6,9 +6,12 @@ import { saveSession } from '../lib/session.js';
 interface LoginPageProps {
   onLoggedIn: (licenseWarning?: { daysRemaining: number; message: string }) => void;
   onSignUp: () => void;
+  /** Set when the previous session ended on its own (refresh failed) rather
+   *  than by the operator logging out, so the form can say why they are here. */
+  sessionExpired?: boolean;
 }
 
-export function LoginPage({ onLoggedIn, onSignUp }: LoginPageProps) {
+export function LoginPage({ onLoggedIn, onSignUp, sessionExpired = false }: LoginPageProps) {
   const [tenantCode, setTenantCode] = useState('');
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('admin123');
@@ -51,6 +54,10 @@ export function LoginPage({ onLoggedIn, onSignUp }: LoginPageProps) {
             <p>Pharmacy counter sign-in</p>
           </div>
         </div>
+
+        {sessionExpired ? (
+          <p className="session-expired-note">Your session expired. Please sign in again.</p>
+        ) : null}
 
         <label>
           Pharmacy Code

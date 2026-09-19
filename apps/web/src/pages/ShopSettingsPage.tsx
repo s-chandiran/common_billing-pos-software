@@ -7,6 +7,10 @@ import {
   type ShopSettings,
 } from '../api/pos-api.js';
 import { apiRequestBlob, ApiError } from '../api/client.js';
+import {
+  canConfigureIntegrations,
+  WhatsappSettingsSection,
+} from '../components/WhatsappSettingsSection.js';
 import { getAccessToken } from '../lib/session.js';
 
 interface ShopSettingsPageProps {
@@ -421,6 +425,14 @@ export function ShopSettingsPage({ onBack, onSaved }: ShopSettingsPageProps) {
               </div>
             </form>
           )}
+
+          {/* Integration credentials live in their own form against their own
+              SUPER_ADMIN-gated endpoints, so this screen never fetches a WhatsApp token
+              for a user who is not allowed to see one. The server enforces the same
+              gate; this check only keeps the section off the page. */}
+          {!loading && settings && canConfigureIntegrations() ? (
+            <WhatsappSettingsSection shopName={settings.name} />
+          ) : null}
         </section>
       </main>
     </div>

@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { addProduct, canAddUnit, cartTotalPaise, clearCart, createCart, updateQuantity } from './cart.js';
+import {
+  addProduct,
+  canAddUnit,
+  cartGstTotals,
+  cartTotalPaise,
+  clearCart,
+  createCart,
+  lineGst,
+  updateQuantity,
+} from './cart.js';
 
 describe('cart', () => {
   const product = { id: 'p1', name: 'Item', sellingPricePaise: 1250 };
@@ -31,5 +40,36 @@ describe('cart', () => {
 
     const withOne = addProduct(empty, { ...product, availableQuantity: 1 });
     expect(canAddUnit(withOne, 'p1', 1)).toBe(false);
+  });
+});
+
+describe('cartGstTotals', () => {
+  const product = { id: 'p1', name: 'Item', sellingPricePaise: 1250 };
+
+  it('sums CGST and SGST across a mixed-rate cart', () => {
+    let cart = addProduct(createCart(), { ...product, gstRatePercent: 5 });
+    cart = addProduct(cart, { id: 'p2', name: 'Other', sellingPricePaise: 4000, gstRatePercent: 12 });
+    cart = updateQuantity(cart, 'p2', 3);
+
+    const expected = cart.lines.reduce(
+      (totals, line) => {
+        const gst = lineGst(line);
+        return {
+          cgstPaise: totals.cgstPaise + gst.cgstPaise,
+          sgstPaise: totals.sgstPaise + gst.sgstPaise,
+        };
+      },
+      { cgstPaise: 0, sgstPaise: 0 },
+    );
+
+    expect(cartGstTotals(cart)).toEqual(expected);
+    expect(cartGstTotals(cart).cgstPaise).toBeGreaterThan(0);
+  });
+
+  it('returns zeros for an empty or zero-rated cart', () => {
+    expect(cartGstTotals(createCart())).toEqual({ cgstPaise: 0, sgstPaise: 0 });
+
+    const zeroRated = addProduct(createCart(), { ...product, gstRatePercent: 0 });
+    expect(cartGstTotals(zeroRated)).toEqual({ cgstPaise: 0, sgstPaise: 0 });
   });
 });

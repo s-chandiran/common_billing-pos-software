@@ -1,5 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { assertEncryptionKeyValid } from '../infrastructure/security/secret-box.js';
 
 const NODE_ENVS = ['development', 'test', 'production'] as const;
 export type NodeEnv = (typeof NODE_ENVS)[number];
@@ -46,6 +47,14 @@ export function loadConfig(): ServerConfig {
       'JWT_SECRET is still set to the shipped development default — set a unique secret before running in production',
     );
   }
+
+  // Integration-secret encryption key (app_settings.value_encrypted). Two distinct
+  // outcomes on purpose: absent means the WhatsApp channel degrades to "not configured"
+  // and nothing sends, which is fine for a deployment that does not use it; present but
+  // malformed is an operator typo that would leave every saved credential unreadable, so
+  // it fails startup loudly instead. See infrastructure/security/secret-box.ts, which
+  // also documents the key-rotation procedure and the backup implications of losing it.
+  assertEncryptionKeyValid();
 
   const dbUser = process.env.DB_USER;
   const dbPassword = process.env.DB_PASSWORD;

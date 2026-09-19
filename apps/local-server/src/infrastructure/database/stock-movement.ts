@@ -1,6 +1,7 @@
 import type { RecordMovementInput } from '@retail-pos/domain-core';
 import { DomainError } from '@retail-pos/domain-core';
 import type { DbClient } from './connection.js';
+import { writeAuditLog } from './audit-log.js';
 
 /**
  * Atomically applies `delta` to the shop/product balance and returns the before/after values.
@@ -211,4 +212,22 @@ export async function recordStockMovement(db: DbClient, input: RecordMovementInp
     input.createdBy ?? null,
     input.createdAt,
   );
+
+  // Single choke point for stock writes (purchase confirm, sales, manual adjustment all
+  // go through here), so this is the one place STOCK_ADJUSTED is recorded — do not also
+  // write it from a caller, that would double the audit trail for one movement.
+  await writeAuditLog(db, {
+    shopId: input.shopId,
+    userId: input.createdBy ?? null,
+    action: 'STOCK_ADJUSTED',
+    entityType: 'stock_movement',
+    entityId: input.movementId,
+    metadata: {
+      movementType: input.movementType,
+      productId: input.productId,
+      quantityChange: input.quantityChange,
+      referenceType: input.referenceType ?? null,
+      referenceId: input.referenceId ?? null,
+    },
+  });
 }

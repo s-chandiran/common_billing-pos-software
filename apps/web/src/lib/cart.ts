@@ -88,6 +88,21 @@ export function cartTotalPaise(cart: CartState): number {
   return cart.lines.reduce((sum, line) => sum + lineTotalPaise(line), 0);
 }
 
+/** Bill-level CGST/SGST, summed from the same per-line split the printed invoice uses, so the
+ *  screen's GST summary and the bill can never disagree. */
+export function cartGstTotals(cart: CartState): { cgstPaise: number; sgstPaise: number } {
+  return cart.lines.reduce(
+    (totals, line) => {
+      const gst = lineGst(line);
+      return {
+        cgstPaise: totals.cgstPaise + gst.cgstPaise,
+        sgstPaise: totals.sgstPaise + gst.sgstPaise,
+      };
+    },
+    { cgstPaise: 0, sgstPaise: 0 },
+  );
+}
+
 export function cartItemCount(cart: CartState): number {
   return cart.lines.reduce((sum, line) => sum + line.quantity, 0);
 }
