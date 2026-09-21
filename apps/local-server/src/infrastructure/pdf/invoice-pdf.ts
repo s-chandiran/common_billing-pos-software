@@ -252,7 +252,8 @@ export async function buildInvoicePdf(data: InvoicePdfData): Promise<Buffer> {
   const itemTableBody: unknown[][] = [
     [
       { text: '#', style: 'tableHeader' },
-      { text: 'Medicine Name', style: 'tableHeader' },
+      { text: 'HSN Code', style: 'tableHeader' },
+      { text: 'Product Name', style: 'tableHeader' },
       { text: 'MRP', style: 'tableHeader' },
       { text: 'Qty', style: 'tableHeader' },
       { text: 'Price/Strip', style: 'tableHeader' },
@@ -268,14 +269,15 @@ export async function buildInvoicePdf(data: InvoicePdfData): Promise<Buffer> {
     itemTableBody.push([
       { text: String(index + 1) },
       { text: wrappableName(item.productName), noWrap: false },
-      { text: amount(item.mrpPaise), alignment: 'right' },
+      { text: String(item.hsnCode), alignment: 'center' },
+      { text: amount(item.mrpPaise), alignment: 'center' },
       { text: String(item.quantity), alignment: 'center' },
-      { text: amount(item.unitPricePaise), alignment: 'right' },
-      { text: item.cgstRatePercent.toFixed(1), alignment: 'right' },
-      { text: amount(item.cgstPaise), alignment: 'right' },
-      { text: item.sgstRatePercent.toFixed(1), alignment: 'right' },
-      { text: amount(item.sgstPaise), alignment: 'right' },
-      { text: amount(item.lineTotalPaise), alignment: 'right' },
+      { text: amount(item.unitPricePaise), alignment: 'center' },
+      { text: item.cgstRatePercent.toFixed(1), alignment: 'center' },
+      { text: amount(item.cgstPaise), alignment: 'center' },
+      { text: item.sgstRatePercent.toFixed(1), alignment: 'center' },
+      { text: amount(item.sgstPaise), alignment: 'center' },
+      { text: amount(item.lineTotalPaise), alignment: 'center' },
     ]);
     itemTableBody.push([
       {

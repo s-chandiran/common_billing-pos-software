@@ -798,14 +798,14 @@ export function PosPage() {
                           title={`CGST ${gst.cgstRatePercent.toFixed(1)}% ${formatPaise(gst.cgstPaise)} · SGST ${gst.sgstRatePercent.toFixed(1)}% ${formatPaise(gst.sgstPaise)}`}
                         >
                           <td>{index + 1}</td>
-                          <td>
+                          {/* <td>
                             <strong>{line.name}</strong>
                             {line.batchNumber || line.expiryDate ? (
                               <div className="line-meta">
                                 Batch: {line.batchNumber ?? '-'} · Exp: {line.expiryDate ?? '-'}
                               </div>
                             ) : null}
-                          </td>
+                          </td> */}
                           <td>
                             <div className="qty-controls">
                               <button

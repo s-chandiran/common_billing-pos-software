@@ -119,21 +119,26 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
       return `
         <tr>
           <td>${index + 1}</td>
+          <td class="c">${esc(item.hsnCode)}</td>
           <td class="name">${esc(item.productName)}</td>
-          <td class="r">${esc(amount(item.mrpPaise))}</td>
+          <td class="c">${esc(item.batchNumber)}</td>
+          <td class="c">${esc(item.expiryDate)}</td>
+          <td class="c">${esc(amount(item.mrpPaise))}</td>
+          <td class="c"></td>
           <td class="c">${esc(item.quantity)}</td>
-          <td class="r">${esc(amount(item.unitPricePaise))}</td>
-          <td class="r">${esc(item.cgstRatePercent.toFixed(1))}</td>
-          <td class="r">${esc(amount(item.cgstPaise))}</td>
-          <td class="r">${esc(item.sgstRatePercent.toFixed(1))}</td>
-          <td class="r">${esc(amount(item.sgstPaise))}</td>
-          <td class="r">${esc(amount(item.lineTotalPaise))}</td>
-        </tr>
-        <tr class="batch-row">
-          <td colspan="10">Batch: ${esc(item.batchNumber ?? '-')}    Exp: ${esc(
-            item.expiryDate ?? '-',
-          )}</td>
+          <td class="c"></td>
+          <td class="c">${esc(amount(item.unitPricePaise))}</td>
+          <td class="c">${esc(item.cgstRatePercent.toFixed(1))}</td>
+          <td class="c">${esc(amount(item.cgstPaise))}</td>
+          <td class="c">${esc(item.sgstRatePercent.toFixed(1))}</td>
+          <td class="c">${esc(amount(item.sgstPaise))}</td>
+          <td class="c">${esc(amount(item.lineTotalPaise))}</td>
         </tr>`;
+        // <tr class="batch-row">
+        //   <td colspan="10">Batch: ${esc(item.batchNumber ?? '-')}    Exp: ${esc(
+        //     item.expiryDate ?? '-',
+        //   )}</td>
+        // </tr>`;
     })
     .join('');
 
@@ -154,7 +159,7 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
      is the format with guaranteed numbering. */
   @page {
     size: A4;
-    margin: 12mm;
+    margin: 6mm;
     @bottom-left { content: ${cssString(bill.invoiceNumber)}; font-size: 7.5pt; color: #64748b; }
     @bottom-right { content: "Page " counter(page) " of " counter(pages); font-size: 7.5pt; color: #64748b; }
   }
@@ -249,24 +254,34 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
 
   <table class="items">
     <colgroup>
-      <col style="width:2.5%" />
-      <col style="width:50.7%" />
-      <col style="width:7.4%" />
-      <col style="width:3.3%" />
-      <col style="width:7.4%" />
-      <col style="width:3.9%" />
-      <col style="width:6.4%" />
-      <col style="width:3.9%" />
-      <col style="width:6.4%" />
-      <col style="width:8.1%" />
+      <col style="" />
+      <col style="width:7.5%" />
+      <col style="width:17%" />
+      <col style="width:9%" />
+      <col style="width:8%" />
+      <col style="" />
+      <col style="" />
+      <col style="" />
+      <col style="width:7%" />
+      <col style="width:7%" />
+      <col style="" />
+      <col style="" />
+      <col style="" />
+      <col style="" />
+      <col style="" />
     </colgroup>
     <thead>
       <tr>
         <th>#</th>
-        <th class="name">Medicine Name</th>
+        <th>HSN Code</th>
+        <th class="name">Product Name</th>
+        <th>Batch No</th>
+        <th>Exp. Date</th>
         <th>MRP</th>
+        <th>Sale Rate</th>
         <th>Qty</th>
-        <th>Price/Strip</th>
+        <th>Amount</th>
+        <th>Taxable Amount</th>
         <th>CGST %</th>
         <th>CGST Amt</th>
         <th>SGST %</th>
