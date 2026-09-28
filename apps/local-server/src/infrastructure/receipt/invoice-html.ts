@@ -93,22 +93,22 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
     `<th>${esc(label)}</th><td class="${strong ? 'strong' : ''}">${esc(value)}</td>`;
 
   const metaRows = [
-    `<tr>${cell('Bill No.', bill.invoiceNumber)}${cell('Order Date', formatDateTime(bill.createdAt))}</tr>`,
+    `<tr class="patientdetails">${cell('Bill No.', bill.invoiceNumber)}${cell('Order Date', formatDateTime(bill.createdAt))}</tr>`,
     ...(showPatientBlock
       ? [
-          `<tr>${cell('Patient Name', patient.name ?? '-')}${cell('Patient Contact Number', patient.phone ?? '-')}</tr>`,
-          `<tr>${cell(
+          `<tr class="patientdetails">${cell('Patient Name', patient.name ?? '-')}${cell('Patient Contact Number', patient.phone ?? '-')}</tr>`,
+          `<tr class="patientdetails">${cell(
             'Patient Age',
             patient.age !== null && patient.age !== undefined ? String(patient.age) : '-',
           )}${cell('Address', patient.address ?? '-')}</tr>`,
-          `<tr>${cell('Prescribed By', patient.doctorName ?? '-')}${cell(
+          `<tr class="patientdetails">${cell('Prescribed By', patient.doctorName ?? '-')}${cell(
             'Total Amount',
             formatPaise(totals.totalPaise),
             true,
           )}</tr>`,
         ]
       : [
-          `<tr><th>Total Amount</th><td class="strong" colspan="3">${esc(
+          `<tr class="patientdetails"><th>Total Amount</th><td class="strong" colspan="3">${esc(
             formatPaise(totals.totalPaise),
           )}</td></tr>`,
         ]),
@@ -119,14 +119,9 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
       return `
         <tr>
           <td>${index + 1}</td>
-          <td class="c">${esc(item.hsnCode)}</td>
-          <td class="name">${esc(item.productName)}</td>
-          <td class="c">${esc(item.batchNumber)}</td>
-          <td class="c">${esc(item.expiryDate)}</td>
+          <td class="name" style="text-align: left;">${esc(item.productName)}</td>
           <td class="c">${esc(amount(item.mrpPaise))}</td>
-          <td class="c"></td>
           <td class="c">${esc(item.quantity)}</td>
-          <td class="c"></td>
           <td class="c">${esc(amount(item.unitPricePaise))}</td>
           <td class="c">${esc(item.cgstRatePercent.toFixed(1))}</td>
           <td class="c">${esc(amount(item.cgstPaise))}</td>
@@ -172,8 +167,11 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
     font-size: 9pt;
     color: #102a43;
   }
+   .patientdetails th, .patientdetails td{
+   text-align: left !important;
+   }
   .header.center { text-align: center; }
-  .header-row { display: flex; align-items: flex-start; gap: 10px; }
+  .header-row { display: flex; align-items: flex-start; gap: 30px; }
   .header.center .header-row { flex-direction: column; align-items: center; }
   .logo { width: 54px; height: auto; }
   .identity { flex: 1; min-width: 0; }
@@ -191,22 +189,22 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
   .rule { height: 1px; background: #e2e8f0; margin: 8px 0 0; }
   table { width: 100%; border-collapse: collapse; }
   .meta { margin-top: 10px; }
-  .meta th, .meta td { border: 0.5px solid #e2e8f0; padding: 4px 6px; text-align: left; vertical-align: top; }
+  .meta th, .meta td { border: 0.5px solid #e2e8f0; padding: 4px 6px; text-align: center; vertical-align: top; }
   .meta th { background: #f8fafc; font-size: 8pt; font-weight: 700; color: #64748b; width: 1%; white-space: nowrap; }
-  .meta td { font-size: 9pt; }
+  .meta td { font-size: 9pt;text-align: center; }
   .meta td.strong { font-size: 11pt; font-weight: 700; color: #0f766e; }
   /* table-layout: fixed + the colgroup below reproduce the PDF's fixed column
      widths, so the printed page and the downloaded PDF break product names at
      the same places instead of the browser re-dividing the row on its own. */
   .items { margin: 10px 0; font-size: 8pt; table-layout: fixed; }
   .items th {
-    text-align: left;
+    text-align: center;
     font-weight: 700;
     background: #eeeeee;
     padding: 2px 3px;
     border: 0.5px solid #e2e8f0;
   }
-  .items td { padding: 2px 3px; border: 0.5px solid #eef2f6; vertical-align: top; }
+  .items td { padding: 2px 3px; border: 0.5px solid #eef2f6; vertical-align: top;text-align: center;  }
   /* Medicine Name is the only column that may wrap; it takes every point the
      numeric columns give back, so long tablet names print in full. */
   .items td.name, .items th.name { overflow-wrap: anywhere; }
@@ -227,6 +225,7 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
   .totals tr.grand td { font-weight: 700; }
   .section-title { font-size: 10pt; font-weight: 700; margin: 12px 0 4px; }
   .gst th { text-align: left; font-weight: 700; background: #eeeeee; padding: 3px 4px; border: 0.5px solid #e2e8f0; }
+  .totals th, .totals td{ border: 0.5px solid #e2e8f0;}
   .gst td { padding: 3px 4px; border: 0.5px solid #eef2f6; }
   .gst .r { text-align: right; }
   .savings { margin-top: 8px; font-style: italic; }
@@ -255,33 +254,23 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
   <table class="items">
     <colgroup>
       <col style="" />
-      <col style="width:7.5%" />
-      <col style="width:17%" />
-      <col style="width:9%" />
-      <col style="width:8%" />
+      <col style="width:30%" />
+      <col  />
       <col style="" />
+      <col  />
       <col style="" />
+      <col  />
       <col style="" />
-      <col style="width:7%" />
-      <col style="width:7%" />
-      <col style="" />
-      <col style="" />
-      <col style="" />
-      <col style="" />
-      <col style="" />
+      <col  />
+      <col  />
     </colgroup>
     <thead>
       <tr>
-        <th>#</th>
-        <th>HSN Code</th>
-        <th class="name">Product Name</th>
-        <th>Batch No</th>
-        <th>Exp. Date</th>
+        <th>S No</th>
+        <th class="name">Medicine Name</th>
         <th>MRP</th>
-        <th>Sale Rate</th>
         <th>Qty</th>
-        <th>Amount</th>
-        <th>Taxable Amount</th>
+        <th>Price Per Strip</th>
         <th>CGST %</th>
         <th>CGST Amt</th>
         <th>SGST %</th>
@@ -293,9 +282,9 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
   </table>
 
   <table class="totals">
-    <tr><td>Total MRP</td><td class="r">${esc(amount(totals.mrpTotalPaise))}</td></tr>
-    <tr><td>Discount / Savings</td><td class="r">${esc(amount(discountPaise))}</td></tr>
-    <tr class="grand"><td>Total</td><td class="r">${esc(formatPaise(totals.totalPaise))}</td></tr>
+    <tr><td>Total MRP</td><td class="c">${esc(amount(totals.mrpTotalPaise))}</td></tr>
+    <tr><td>Discount / Savings</td><td class="c">${esc(amount(discountPaise))}</td></tr>
+    <tr class="grand"><td>Total</td><td class="c">${esc(formatPaise(totals.totalPaise))}</td></tr>
   </table>
 
   <div class="section-title">GST Summary</div>
@@ -312,10 +301,10 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
     <tbody>
       <tr>
         <td>${esc(amount(totals.taxableTotalPaise))}</td>
-        <td class="r">${esc(gstRatePercent(totals.cgstTotalPaise, totals.taxableTotalPaise))} %</td>
-        <td class="r">${esc(amount(totals.cgstTotalPaise))}</td>
-        <td class="r">${esc(gstRatePercent(totals.sgstTotalPaise, totals.taxableTotalPaise))} %</td>
-        <td class="r">${esc(amount(totals.sgstTotalPaise))}</td>
+        <td class="c">${esc(gstRatePercent(totals.cgstTotalPaise, totals.taxableTotalPaise))} %</td>
+        <td class="c">${esc(amount(totals.cgstTotalPaise))}</td>
+        <td class="c">${esc(gstRatePercent(totals.sgstTotalPaise, totals.taxableTotalPaise))} %</td>
+        <td class="c">${esc(amount(totals.sgstTotalPaise))}</td>
       </tr>
     </tbody>
   </table>
