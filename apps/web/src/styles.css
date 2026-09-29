@@ -85,14 +85,14 @@ input {
   align-items: center;
   gap: 2px;
   flex: 1;
-  overflow-x: auto;
+  overflow: visible;
 }
 
 .app-topnav-nav button {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 14px;
+  padding: 8px 10px;
   border: none;
   border-radius: 6px;
   background: transparent;
@@ -102,6 +102,41 @@ input {
   cursor: pointer;
   white-space: nowrap;
   transition: background 0.15s, color 0.15s;
+}
+
+.top-nav-menu {
+  position: relative;
+}
+
+.top-nav-chevron {
+  opacity: 0.7;
+  transition: transform 0.15s;
+}
+
+.top-nav-menu-open .top-nav-chevron {
+  transform: rotate(180deg);
+}
+
+.top-nav-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 196px;
+  padding: 6px;
+  background: #1e293b;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+}
+
+.top-nav-dropdown button {
+  width: 100%;
+  justify-content: flex-start;
+  padding: 8px 10px;
 }
 
 .app-topnav-nav button:hover {
@@ -154,6 +189,57 @@ input {
   color: #cbd5e1;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+
+.app-topnav-clock-short {
+  display: none;
+}
+
+/* Between the 900px hamburger and a wide desktop, the full date, user name and
+   per-item icons collide with the six labels. Drop those extras so the bar
+   stays one row with nothing clipped and no horizontal scrollbar. */
+@media (max-width: 1279px) {
+  .app-topnav {
+    gap: 10px;
+    padding: 0 12px;
+  }
+
+  .app-topnav-brand-name {
+    max-width: 6.5rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .app-topnav-logout {
+    padding: 8px;
+  }
+
+  .app-topnav-user {
+    display: none;
+  }
+
+  .app-topnav-right {
+    gap: 8px;
+  }
+
+  .app-topnav-nav > button,
+  .top-nav-menu > button {
+    gap: 4px;
+    padding: 6px;
+  }
+
+  .app-topnav-nav > button svg,
+  .top-nav-menu > button > svg:not(.top-nav-chevron) {
+    display: none;
+  }
+
+  .app-topnav-clock-full {
+    display: none;
+  }
+
+  .app-topnav-clock-short {
+    display: inline;
+  }
 }
 
 .app-topnav-logout {
@@ -3406,37 +3492,28 @@ select {
   margin-top: 16px;
 }
 
-.shelf-label {
-  border: 1px solid #111;
-  border-radius: 6px;
-  overflow: hidden;
+.shelf-label-table {
+  width: 100%;
+  border-collapse: collapse;
   background: #fff;
   color: #111;
   break-inside: avoid;
   page-break-inside: avoid;
 }
 
-.shelf-label-name {
-  margin: 0;
-  background: #111;
-  color: #fff;
+.shelf-label-table th,
+.shelf-label-table td {
+  border: 1px solid #111;
+  padding: 4px 6px;
   font-size: 11px;
   font-weight: 700;
-  padding: 4px 6px;
+  text-align: left;
+  background: #fff;
+  color: #111;
   line-height: 1.3;
 }
 
-.shelf-label-meta {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  margin: 0;
-  font-size: 10px;
-  padding: 4px 6px 0;
-}
-
 .shelf-label-barcode {
-  padding: 4px 6px;
   min-height: 42px;
 }
 
@@ -3452,12 +3529,12 @@ select {
   font-size: 11px;
 }
 
-.shelf-label-mrp {
-  margin: 0;
+.shelf-label-table td.shelf-label-barcode {
+  text-align: center;
+}
+
+.shelf-label-table td.shelf-label-mrp {
   text-align: right;
-  font-size: 11px;
-  font-weight: 700;
-  padding: 0 6px 4px;
 }
 
 @media print {

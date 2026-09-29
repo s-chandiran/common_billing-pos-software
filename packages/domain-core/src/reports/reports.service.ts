@@ -3,6 +3,11 @@ import type { DashboardRange, ReportsRepository } from './reports.types.js';
 
 const MAX_DASHBOARD_DAYS = 90;
 
+function blankToNull(q: string | null | undefined): string | null {
+  const term = q?.trim() ?? '';
+  return term.length > 0 ? term : null;
+}
+
 export class ReportsService {
   constructor(private readonly reportsRepo: ReportsRepository) {}
 
@@ -26,6 +31,26 @@ export class ReportsService {
 
   getInventoryReport(shopId: string) {
     return this.reportsRepo.getInventoryReport(shopId);
+  }
+
+  getProductSales(shopId: string, from: string, to: string, q?: string | null) {
+    this.assertRange(from, to);
+    return this.reportsRepo.getProductSales(shopId, from, to, blankToNull(q));
+  }
+
+  getPurchaseLines(shopId: string, from: string, to: string, q?: string | null) {
+    this.assertRange(from, to);
+    return this.reportsRepo.getPurchaseLines(shopId, from, to, blankToNull(q));
+  }
+
+  getStockReport(shopId: string, q?: string | null) {
+    return this.reportsRepo.getStockReport(shopId, blankToNull(q));
+  }
+
+  private assertRange(from: string, to: string) {
+    if (from > to) {
+      throw new DomainError('VALIDATION_ERROR', 'from date must be on or before to date');
+    }
   }
 
   getDashboardAnalytics(shopId: string, days = 14, lowStockThreshold = 5, range?: DashboardRange) {

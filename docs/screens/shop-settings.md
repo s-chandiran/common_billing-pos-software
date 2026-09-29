@@ -130,8 +130,8 @@ row — the header config only adds the print-only lines and the switches.
 - Changing **Invoice Prefix** affects future invoice numbering; the screen gives no warning and no
   preview of the resulting format. Uniqueness/collision behaviour is
   `TBD — needs confirmation`.
-- Shop Name can be saved empty, in which case the sidebar falls back to `Retail POS`
-  ([AppShell.tsx:14](../../apps/web/src/components/AppShell.tsx:14)).
+- Shop Name can be saved empty, in which case the sidebar falls back to `SRP Web Solutions`
+  ([AppShell.tsx:16](../../apps/web/src/components/AppShell.tsx:16)).
 - Status and error are cleared at the start of each submit, so the two never show together.
 
 ## Known gaps

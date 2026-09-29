@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { clearSession, getStoredLicense, getStoredUser, userHasPermission } from '../lib/session.js';
 
 export type AppView =
@@ -11,9 +11,10 @@ export type AppView =
   | 'customers'
   | 'sales'
   | 'gst-summary'
+  | 'reports'
   | 'settings';
 
-const FALLBACK_BRAND = 'Retail POS';
+const FALLBACK_BRAND = 'SRP Web Solutions';
 
 interface AppShellProps {
   view: AppView;
@@ -107,6 +108,36 @@ function formatClock(date: Date): string {
   return `${datePart} ${timePart}`;
 }
 
+/** Time only, no seconds — used below 1280px so the grouped bar still fits. */
+function formatClockShort(date: Date): string {
+  return date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+}
+
+function IconChevron() {
+  return (
+    <svg className="top-nav-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+      <polyline points="6 9 12 15 18 9" />
+    </svg>
+  );
+}
+
+interface TopNavChild {
+  view: AppView;
+  icon: ReactNode;
+  label: string;
+  visible: boolean;
+}
+
+function IconReport() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <line x1="18" y1="20" x2="18" y2="10" />
+      <line x1="12" y1="20" x2="12" y2="4" />
+      <line x1="6" y1="20" x2="6" y2="14" />
+    </svg>
+  );
+}
+
 function IconPOS() {
   return (
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -141,6 +172,8 @@ export function AppShell({ view, onNavigate, onLogout, shopName, children }: App
   const canViewSales = userHasPermission('sales.view');
   const brandName = shopName?.trim() || FALLBACK_BRAND;
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [openMenu, setOpenMenu] = useState<string | null>(null);
+  const topNavRef = useRef<HTMLElement>(null);
   const license = getStoredLicense();
   const [now, setNow] = useState(() => new Date());
 
@@ -161,16 +194,30 @@ export function AppShell({ view, onNavigate, onLogout, shopName, children }: App
   // screen switch on mobile — it would otherwise cover the page the user just picked.
   useEffect(() => {
     setMobileNavOpen(false);
+    setOpenMenu(null);
   }, [view]);
 
   useEffect(() => {
-    if (!mobileNavOpen) return;
+    if (!mobileNavOpen && !openMenu) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMobileNavOpen(false);
+      if (e.key !== 'Escape') return;
+      setMobileNavOpen(false);
+      setOpenMenu(null);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mobileNavOpen]);
+  }, [mobileNavOpen, openMenu]);
+
+  useEffect(() => {
+    if (!openMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (topNavRef.current && !topNavRef.current.contains(e.target as Node)) {
+        setOpenMenu(null);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [openMenu]);
 
   function handleLogout() {
     clearSession();
@@ -207,6 +254,54 @@ export function AppShell({ view, onNavigate, onLogout, shopName, children }: App
     );
   }
 
+  /** Two or more permitted screens share one click menu. A single permitted
+   *  screen renders as that screen's own button, so a cashier never sees an
+   *  empty or one-item dropdown. Zero permitted screens omit the slot. */
+  function topNavMenu(id: string, label: string, icon: ReactNode, children: TopNavChild[]) {
+    const visible = children.filter((child) => child.visible);
+    if (visible.length === 0) return null;
+    const only = visible[0];
+    if (visible.length === 1 && only) {
+      return topNavBtn(only.view, only.icon, only.label);
+    }
+    const open = openMenu === id;
+    const active = visible.some((child) => isActive(child.view));
+    return (
+      <div className={open ? 'top-nav-menu top-nav-menu-open' : 'top-nav-menu'}>
+        <button
+          type="button"
+          className={active ? 'top-nav-active' : ''}
+          aria-expanded={open}
+          aria-haspopup="menu"
+          onClick={() => setOpenMenu((current) => (current === id ? null : id))}
+        >
+          {icon}
+          {label}
+          <IconChevron />
+        </button>
+        {open ? (
+          <div className="top-nav-dropdown" role="menu">
+            {visible.map((child) => (
+              <button
+                key={child.view}
+                type="button"
+                role="menuitem"
+                className={isActive(child.view) ? 'top-nav-active' : ''}
+                onClick={() => {
+                  setOpenMenu(null);
+                  onNavigate(child.view);
+                }}
+              >
+                {child.icon}
+                {child.label}
+              </button>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
   return (
     <div className="app-shell">
       <header className="app-topbar">
@@ -231,6 +326,7 @@ export function AppShell({ view, onNavigate, onLogout, shopName, children }: App
           {canViewInventory ? navBtn('inventory', <IconBox />, 'Inventory') : null}
           {canViewProducts ? navBtn('barcode-labels', <IconBarcode />, 'Barcode Labels') : null}
           {canImportPurchases ? navBtn('purchases', <IconTruck />, 'Purchase') : null}
+          {canViewReports ? navBtn('reports', <IconReport />, 'Reports') : null}
           {canViewCustomers ? navBtn('customers', <IconUsers />, 'Customers') : null}
           {canManageSettings ? navBtn('settings', <IconSettings />, 'Settings') : null}
           <div className="mobile-menu-user">{user?.displayName}</div>
@@ -253,14 +349,19 @@ export function AppShell({ view, onNavigate, onLogout, shopName, children }: App
           <div className="app-topnav-brand-name">{brandName}</div>
         </div>
 
-        <nav className="app-topnav-nav">
+        <nav className="app-topnav-nav" ref={topNavRef}>
           {canViewReports ? topNavBtn('dashboard', <IconGrid />, 'Dashboard') : null}
           {topNavBtn('pos', <IconPOS />, 'POS Checkout')}
-          {canViewSales ? topNavBtn('sales', <IconReceipt />, 'Sales') : null}
-          {canViewReports ? topNavBtn('gst-summary', <IconReceipt />, 'GST Summary') : null}
-          {canViewInventory ? topNavBtn('inventory', <IconBox />, 'Inventory') : null}
-          {canViewProducts ? topNavBtn('barcode-labels', <IconBarcode />, 'Barcode Labels') : null}
-          {canImportPurchases ? topNavBtn('purchases', <IconTruck />, 'Purchase') : null}
+          {topNavMenu('sales', 'Sales', <IconReceipt />, [
+            { view: 'sales', icon: <IconReceipt />, label: 'Sales', visible: canViewSales },
+            { view: 'gst-summary', icon: <IconReceipt />, label: 'GST Summary', visible: canViewReports },
+          ])}
+          {topNavMenu('inventory', 'Inventory', <IconBox />, [
+            { view: 'inventory', icon: <IconBox />, label: 'Inventory', visible: canViewInventory },
+            { view: 'barcode-labels', icon: <IconBarcode />, label: 'Barcode Labels', visible: canViewProducts },
+            { view: 'purchases', icon: <IconTruck />, label: 'Purchase', visible: canImportPurchases },
+          ])}
+          {canViewReports ? topNavBtn('reports', <IconReport />, 'Reports') : null}
           {canViewCustomers ? topNavBtn('customers', <IconUsers />, 'Customers') : null}
           {canManageSettings ? topNavBtn('settings', <IconSettings />, 'Settings') : null}
         </nav>
@@ -271,7 +372,8 @@ export function AppShell({ view, onNavigate, onLogout, shopName, children }: App
               {planBadgeLabel(license)}
             </span>
           ) : null}
-          <span className="app-topnav-clock">{formatClock(now)}</span>
+          <span className="app-topnav-clock app-topnav-clock-full">{formatClock(now)}</span>
+          <span className="app-topnav-clock app-topnav-clock-short">{formatClockShort(now)}</span>
           <span className="app-topnav-user">{user?.displayName}</span>
           <button type="button" className="app-topnav-logout" onClick={handleLogout}>
             <IconLogout />

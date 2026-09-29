@@ -30,6 +30,25 @@ function createRepo(overrides: Partial<ReportsRepository> = {}): ReportsReposito
       totalValuePaise: 10000,
       items: [],
     }),
+    getProductSales: vi.fn().mockResolvedValue({
+      from: '2026-08-01',
+      to: '2026-08-30',
+      query: null,
+      truncated: false,
+      rows: [],
+    }),
+    getPurchaseLines: vi.fn().mockResolvedValue({
+      from: '2026-08-01',
+      to: '2026-08-30',
+      query: null,
+      truncated: false,
+      rows: [],
+    }),
+    getStockReport: vi.fn().mockResolvedValue({
+      query: null,
+      truncated: false,
+      rows: [],
+    }),
     getDashboardAnalytics: vi.fn().mockResolvedValue({
       todaysSaleCount: 0,
       todaysRevenuePaise: 0,
@@ -68,5 +87,19 @@ describe('ReportsService', () => {
     const service = new ReportsService(repo);
     expect(() => service.getGstSummary('default', '2026-08-30', '2026-08-01')).toThrow(DomainError);
     expect(repo.getGstSummary).not.toHaveBeenCalled();
+  });
+
+  it('rejects an inverted product-sales range and never reaches the repository', () => {
+    const repo = createRepo();
+    const service = new ReportsService(repo);
+    expect(() => service.getProductSales('default', '2026-08-30', '2026-08-01', 'amlo')).toThrow(DomainError);
+    expect(repo.getProductSales).not.toHaveBeenCalled();
+  });
+
+  it('passes a blank medicine find through as no filter', async () => {
+    const repo = createRepo();
+    const service = new ReportsService(repo);
+    await service.getStockReport('default', '   ');
+    expect(repo.getStockReport).toHaveBeenCalledWith('default', null);
   });
 });

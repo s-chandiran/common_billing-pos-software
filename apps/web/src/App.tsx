@@ -11,6 +11,7 @@ import { BarcodeLabelsPage } from './pages/BarcodeLabelsPage.js';
 import { CustomersPage } from './pages/CustomersPage.js';
 import { SalesPage } from './pages/SalesPage.js';
 import { GstSummaryPage } from './pages/GstSummaryPage.js';
+import { ReportsPage } from './pages/ReportsPage.js';
 import { ShopSettingsPage } from './pages/ShopSettingsPage.js';
 import { PurchaseImportPage } from './pages/purchases/PurchaseImportPage.js';
 import { PurchaseImportReviewPage } from './pages/purchases/PurchaseImportReviewPage.js';
@@ -171,6 +172,7 @@ export function App() {
       {view === 'customers' ? <CustomersPage /> : null}
       {view === 'sales' ? <SalesPage /> : null}
       {view === 'gst-summary' ? <GstSummaryPage /> : null}
+      {view === 'reports' ? <ReportsPage /> : null}
       {view === 'settings' ? (
         <ShopSettingsPage onBack={() => openScreen('dashboard')} onSaved={setShopName} />
       ) : null}

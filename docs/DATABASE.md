@@ -734,7 +734,7 @@ Migrations live in `apps/local-server/src/infrastructure/database/migrations/`, 
 | `038_user_seats.sql` | `license_plans.included_user_seats` (default 1), `tenants.extra_user_seats` (default 0) — paid user-seat entitlement, independent of `included_terminals`/`extra_terminals`. New permission `users.manage`, granted to `SUPER_ADMIN`. See §26 |
 | `039_purchase_manual_lines.sql` | `purchase_invoice_items.free_qty`/`scheme`/`scheme_percent`/`discount_percent`/`barcode_value` (all nullable) and `is_manual` (`TINYINT(1) NOT NULL DEFAULT 0`) — manual line-item entry on the Review import screen. See §20a |
 | `040_purchase_invoice_bill_discount.sql` | `purchase_invoices.bill_discount_paise`/`net_amount_paise` (both `BIGINT NOT NULL DEFAULT 0`) — whole-invoice discount and the editable "Total printed on the bill" override. See §20a |
-| `041_batch_label_barcodes.sql` | `product_batches.label_barcode VARCHAR(32) NULL` with a global unique key. A shelf sticker's own code; a scan of it pins that batch. Null until the Barcode Labels screen assigns one. See `docs/screens/barcode-labels.md` |
+| `041_batch_label_barcodes.sql` | `product_batches.label_barcode VARCHAR(32) NULL` with a global unique key. A shelf sticker's own code; a scan of it pins that batch. Null until Print Labels assigns one for that batch. See `docs/screens/barcode-labels.md` |
 
 \*Original names from `005`; renamed by `007`.
 

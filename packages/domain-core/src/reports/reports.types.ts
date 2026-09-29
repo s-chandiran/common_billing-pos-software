@@ -61,6 +61,54 @@ export interface InventoryReport {
   items: InventoryReportItem[];
 }
 
+/** Hard stop so a PDF of one report cannot grow without a bound. */
+export const REPORT_ROW_CAP = 2000;
+
+export interface ProductSalesRow {
+  productName: string;
+  quantity: number;
+  amountPaise: Paise;
+}
+
+export interface ProductSalesReport {
+  from: string;
+  to: string;
+  query: string | null;
+  truncated: boolean;
+  rows: ProductSalesRow[];
+}
+
+export interface PurchaseLineRow {
+  billDate: string;
+  billNo: string;
+  supplierName: string;
+  productName: string;
+  batchNo: string;
+  quantity: number;
+  amountPaise: Paise;
+}
+
+export interface PurchaseLinesReport {
+  from: string;
+  to: string;
+  query: string | null;
+  truncated: boolean;
+  rows: PurchaseLineRow[];
+}
+
+export interface StockReportRow {
+  productName: string;
+  batchNumber: string;
+  expiryDate: string;
+  quantity: number;
+}
+
+export interface StockReport {
+  query: string | null;
+  truncated: boolean;
+  rows: StockReportRow[];
+}
+
 export interface DashboardTrendPoint {
   date: string;
   saleCount: number;
@@ -148,6 +196,9 @@ export interface ReportsRepository {
   getSalesSummary(shopId: string, from: string, to: string): Promise<SalesSummaryReport>;
   getGstSummary(shopId: string, from: string, to: string): Promise<GstSummaryReport>;
   getInventoryReport(shopId: string): Promise<InventoryReport>;
+  getProductSales(shopId: string, from: string, to: string, q: string | null): Promise<ProductSalesReport>;
+  getPurchaseLines(shopId: string, from: string, to: string, q: string | null): Promise<PurchaseLinesReport>;
+  getStockReport(shopId: string, q: string | null): Promise<StockReport>;
   /** `range`, when given, replaces the "`days` ending today" window with explicit shop-local days. */
   getDashboardAnalytics(
     shopId: string,

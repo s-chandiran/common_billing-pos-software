@@ -24,11 +24,17 @@ Consequences that apply to every screen doc below:
 - Both bundles are built by Vite from the two `input` entries in
   [vite.config.ts](../../apps/web/vite.config.ts).
 
-**Top nav (`AppShell.tsx`, desktop ≥900px).** Every permitted screen is a button in a horizontal
-`.app-topnav` bar (brand, flat nav list, plan badge, live clock, signed-in user name, Log out) — not
-a left sidebar. Nav items: Dashboard, POS Checkout, Sales, GST Summary, Inventory, Barcode Labels, Purchase,
-Customers, Settings. A screen the user lacks permission for is omitted. POS Checkout is shown to
-every signed-in user. Theme colours are CSS variables on `:root` in `styles.css` (`--primary` teal
+**Top nav (`AppShell.tsx`, desktop ≥900px).** Permitted screens sit in a horizontal `.app-topnav`
+bar (brand, grouped nav, plan badge, live clock, signed-in user name, Log out) — not a left sidebar,
+and the nav does not scroll horizontally. Top-level items: Dashboard, POS Checkout, Sales, Inventory, Reports,
+Customers, Settings. **Sales** opens Sales and GST Summary. **Inventory** opens Inventory, Barcode
+Labels, and Purchase. **Reports** is its own screen (product-wise sales, purchase lines, current stock),
+shown only with `reports.view`. A group the user has no permission for is omitted. A group with only one
+permitted screen renders as that screen's own button (no one-item menu). The group button stays
+highlighted while any of its screens is open, including Purchase review. Click opens a menu; Escape,
+a click outside, or picking an item closes it, and only one menu is open at a time. POS Checkout is
+shown to every signed-in user. The mobile hamburger list below stays flat (every permitted screen,
+not grouped). Theme colours are CSS variables on `:root` in `styles.css` (`--primary` teal
 `#0f766e`, etc.).
 - **Plan badge** (`.app-topnav-plan-badge`) reads `getStoredLicense()` (`pos.license`, set at
   login/signup from `LoginResult.license` — omitted entirely for a system tenant or when
@@ -40,7 +46,11 @@ every signed-in user. Theme colours are CSS variables on `:root` in `styles.css`
 - **Clock** (`.app-topnav-clock`) is `new Date()` re-rendered every second via `setInterval`,
   formatted with the browser's own locale/timezone (`toLocaleDateString`/`toLocaleTimeString`) —
   deliberately **not** forced to `Asia/Kolkata` like the printed-receipt timestamps, since this is
-  the live wall clock for whoever is at the terminal, not a record of a past sale.
+  the live wall clock for whoever is at the terminal, not a record of a past sale. At `≥1280px` it
+  shows the weekday and date plus the time with seconds (`.app-topnav-clock-full`). Below `1280px`
+  (and still above the `900px` hamburger) the bar compacts so the labels still fit on one row:
+  hours and minutes only (`.app-topnav-clock-short`), the signed-in name is hidden, the shop name
+  ellipsizes, and the icons on the top-level buttons are hidden. Dropdown rows keep their icons.
 - Both are desktop-only (`.app-topnav` only) — the mobile `<900px` menu below does not show them.
 
 **Mobile (<900px width).** `.app-topnav` is hidden; a `.app-topbar` (hamburger + brand name) takes
@@ -120,6 +130,7 @@ per-screen doc.
 | Customers | `customers` | [customers.md](customers.md) |
 | Sales | `sales` | [sales.md](sales.md) |
 | GST Summary | `gst-summary` | [gst-summary.md](gst-summary.md) |
+| Reports | `reports` | [reports.md](reports.md) |
 
 ## Vendor admin portal screens
 

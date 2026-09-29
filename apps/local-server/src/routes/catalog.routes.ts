@@ -6,7 +6,7 @@ import {
   createCategorySchema,
   createProductSchema,
   pharmacyImportSchema,
-  prepareLabelBatchesSchema,
+  assignLabelBarcodesSchema,
   productSearchSchema,
   updateBatchSchema,
   updateProductSchema,
@@ -94,16 +94,25 @@ export async function registerCatalogRoutes(
     },
   );
 
+  app.get(
+    '/v1/products/label-batches',
+    { preHandler: [...protectedPreHandlers, authorize('products.view')] },
+    async (request, reply) => {
+      const batches = await catalogRepo.listLabelBatches(shopId(request));
+      reply.send({ success: true, data: batches, requestId: request.id });
+    },
+  );
+
   app.post(
     '/v1/products/label-batches',
     { preHandler: [...protectedPreHandlers, authorize('products.view')] },
     async (request, reply) => {
-      const body = prepareLabelBatchesSchema.parse(request.body ?? {});
-      const q = body.q?.trim();
+      const body = assignLabelBarcodesSchema.parse(request.body);
       try {
-        const batches = await catalogRepo.prepareLabelBatches(shopId(request), q || undefined);
-        reply.send({ success: true, data: batches, requestId: request.id });
+        const assigned = await catalogRepo.assignLabelBarcodes(shopId(request), body.batchIds);
+        reply.send({ success: true, data: assigned, requestId: request.id });
       } catch (err) {
+        if (String(err).includes('NOT_FOUND:')) throw AppError.notFound('Batch not found');
         mapDomainError(err);
       }
     },

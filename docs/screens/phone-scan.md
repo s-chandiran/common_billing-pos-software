@@ -147,7 +147,7 @@ raw message — a malformed or oversized scanned code should never look like a b
 
 The page is a full-screen dark layout (`.phone-scan-page`, `apps/web/src/styles.css`) — this is
 intentional, not a rendering bug, so the camera viewport gets the most screen space on a phone.
-It always renders, in order: a white header (brand icon + name, connected shop, live status
+It always renders, in order: a white header (brand icon + `SRP Web Solutions POS Scanner`, connected shop, live status
 dot, a 3px `var(--primary)` accent underline), the camera viewport (or a black placeholder
 before `phone-info` resolves), the last scan's feedback banner (red/green, rounded), an
 always-visible **"Or enter a barcode manually"** section with a 48px-tall input + Send button

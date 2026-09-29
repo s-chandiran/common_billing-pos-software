@@ -47,7 +47,7 @@ export function AdminLoginPage({ onLoggedIn }: AdminLoginPageProps) {
         onSubmit={handleSubmit}
         style={{ background: '#fff', padding: 32, borderRadius: 12, width: 320, display: 'flex', flexDirection: 'column', gap: 12 }}
       >
-        <h1 style={{ margin: 0, fontSize: 20 }}>POS Vendor Admin</h1>
+        <h1 style={{ margin: 0, fontSize: 20 }}>SRP Web Solutions</h1>
         <p style={{ margin: 0, color: '#64748b', fontSize: 13 }}>Manage tenants and licenses</p>
 
         <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 13 }}>

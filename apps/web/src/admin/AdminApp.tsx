@@ -38,7 +38,7 @@ export function AdminApp() {
   return (
     <div>
       <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 24px', borderBottom: '1px solid #e2e8f0' }}>
-        <strong>POS Vendor Admin</strong>
+        <strong>SRP Web Solutions</strong>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
           <span style={{ fontSize: 13, color: '#64748b' }}>{user?.displayName}</span>
           <button

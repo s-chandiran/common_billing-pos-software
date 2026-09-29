@@ -54,7 +54,7 @@ export function LoginPage({ onLoggedIn, onSignUp, sessionExpired = false }: Logi
         <div className="brand">
           <span className="brand-mark">Rx</span>
           <div>
-            <h1>Retail POS</h1>
+            <h1>SRP Web Solutions</h1>
             <p>Pharmacy counter sign-in</p>
           </div>
         </div>

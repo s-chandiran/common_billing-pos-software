@@ -313,12 +313,12 @@ export const adjustmentSchema = z.object({
   notes: z.string().max(500).optional().nullable(),
 });
 
-/** Body of POST /v1/products/label-batches. `q` filters product name or batch number. */
-export const prepareLabelBatchesSchema = z.object({
-  q: z.string().max(200).optional(),
+/** Body of POST /v1/products/label-batches. Assigns a shelf code only to these batches. */
+export const assignLabelBarcodesSchema = z.object({
+  batchIds: z.array(uuidSchema).min(1).max(500),
 });
 
-export type PrepareLabelBatchesInput = z.infer<typeof prepareLabelBatchesSchema>;
+export type AssignLabelBarcodesInput = z.infer<typeof assignLabelBarcodesSchema>;
 
 export const productSearchSchema = z.object({
   q: z.string().min(1).max(200).optional(),
@@ -376,6 +376,23 @@ export const salesSummaryReportSchema = z.object({
 export const gstSummaryReportSchema = z.object({
   from: dateSchema,
   to: dateSchema,
+});
+
+export const reportExportFormatSchema = z.enum(['json', 'csv', 'pdf']);
+
+const reportFindSchema = z.string().trim().max(100).optional();
+
+/** Product-wise sales and purchase lines share this query. `format` defaults to JSON. */
+export const rangedReportQuerySchema = z.object({
+  from: dateSchema,
+  to: dateSchema,
+  q: reportFindSchema,
+  format: reportExportFormatSchema.optional(),
+});
+
+export const stockReportQuerySchema = z.object({
+  q: reportFindSchema,
+  format: reportExportFormatSchema.optional(),
 });
 
 export const dashboardAnalyticsSchema = z

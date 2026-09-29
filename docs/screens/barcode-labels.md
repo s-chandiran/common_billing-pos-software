@@ -16,7 +16,8 @@ that batch, not the earliest expiry.
 
 | Capability | UI flag | API guard |
 | --- | --- | --- |
-| Open the screen and load batches | nav gate above | `authorize('products.view')` on `POST /v1/products/label-batches` |
+| Open the screen and load batches | nav gate above | `authorize('products.view')` on `GET /v1/products/label-batches` |
+| Print Labels | **Print Labels** | `authorize('products.view')` on `POST /v1/products/label-batches` |
 
 A cashier who can sell but cannot view products does not see this screen. Scanning a sticker
 that was already printed uses `sales.create` on `GET /v1/products/search`, the same gate as any
@@ -26,22 +27,23 @@ other barcode.
 
 | Action | Call |
 | --- | --- |
-| Open the screen | `POST /v1/products/label-batches` with `{}` → `prepareLabelBatches()` |
-| Search | Filters the loaded rows in the browser (product name or batch number). The API also accepts `q`, which the page does not send, so a typed search does not reset label counts |
-| Print Labels | `window.print()`. No extra request |
+| Open the screen | `GET /v1/products/label-batches` → `listLabelBatches()`. Read-only. `labelBarcode` is null until that batch has been printed |
+| Search | Filters the loaded rows in the browser (product name or batch number). A typed search does not reset label counts |
+| Print Labels | `POST /v1/products/label-batches` with `{ batchIds }` for the selected rows only → `assignLabelBarcodes()`. The page stores the returned codes, draws those barcodes, shows the sticker sheet under the table, then calls `window.print()` |
 
-The response row is `{ productId, productName, batchId, batchNumber, expiryDate, mrpPaise, unitsPerPack, quantity, labelBarcode }`.
-`mrpPaise` is per tablet, the same value stored on `product_batches`.
+The list row is `{ productId, productName, batchId, batchNumber, expiryDate, mrpPaise, unitsPerPack, quantity, labelBarcode }`.
+`mrpPaise` is per tablet, the same value stored on `product_batches`. The print response is `{ batchId, labelBarcode }[]`.
 
 ## What the screen shows
 
 - Search box, a running “Selected: N batches · M labels” count, and **Print Labels**
 - Table: checkbox, product, batch, expiry (`MM/YYYY`), pack MRP, stock packs, labels.
   `table-card-mobile` with a `data-label` on each cell
-- A preview under the table of every sticker that will print
+- The sticker sheet appears under the table only after **Print Labels**
 
-A sticker shows the product name, `B.No`, `Exp`, a CODE128 of `labelBarcode` (drawn with the
-existing `JsBarcode` path), and pack MRP. The barcode image is drawn once per batch and repeated.
+A sticker is a small bordered table: medicine name, then `B.No` and `Exp`, a CODE128 of
+`labelBarcode` (drawn with the existing `JsBarcode` path), and pack MRP. Borders are black on
+white. The barcode image is drawn once per printed batch and repeated.
 There is no TEST mark and no PNG/JPG download. Those stay on the Products screen’s single-label modal.
 
 ## Business rules
@@ -52,8 +54,10 @@ There is no TEST mark and no PNG/JPG download. Those stay on the Products screen
   The Labels box starts at that count, can be lowered, and cannot go above it. `0` drops the row
   from the sheet. Checking the box again restores the pack count.
 - Pack MRP on the sticker is `mrpPaise * (unitsPerPack || 1)`.
-- Opening the screen assigns `label_barcode` (`NXB` + 6 digits) to any listed batch that does not
-  have one. A later open only reads. The code is not written into `product_barcodes`.
+- **Print Labels** assigns `label_barcode` (`NXB` + 6 digits) only to the selected batches that
+  do not already have one. Opening the screen does not write codes. A batch left unchecked is
+  not assigned a code. A batch that already has a code is returned unchanged. The code is not
+  written into `product_barcodes`. A batch id that is not in this shop is `404`.
 - Product EAN generation and the purchase-review QR labels are unchanged.
 
 ## Scanning the sticker

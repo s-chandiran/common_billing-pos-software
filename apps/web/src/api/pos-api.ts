@@ -599,14 +599,19 @@ export interface LabelBatch {
   mrpPaise: number;
   unitsPerPack: number | null;
   quantity: number;
-  labelBarcode: string;
+  /** Null until Print Labels assigns a code for this batch. */
+  labelBarcode: string | null;
 }
 
-export function prepareLabelBatches(token: string, q?: string) {
-  return apiRequest<LabelBatch[]>('/v1/products/label-batches', {
+export function listLabelBatches(token: string) {
+  return apiRequest<LabelBatch[]>('/v1/products/label-batches', { token });
+}
+
+export function assignLabelBarcodes(token: string, batchIds: string[]) {
+  return apiRequest<Array<{ batchId: string; labelBarcode: string }>>('/v1/products/label-batches', {
     method: 'POST',
     token,
-    body: JSON.stringify(q ? { q } : {}),
+    body: JSON.stringify({ batchIds }),
   });
 }
 
@@ -1063,6 +1068,76 @@ export interface GstSummaryReport {
 /** `from`/`to` are inclusive shop-local calendar days (YYYY-MM-DD). */
 export function getGstSummary(token: string, from: string, to: string) {
   return apiRequest<GstSummaryReport>(`/v1/reports/gst-summary?from=${from}&to=${to}`, { token });
+}
+
+export interface ProductSalesRow {
+  productName: string;
+  quantity: number;
+  amountPaise: number;
+}
+
+export interface ProductSalesReport {
+  from: string;
+  to: string;
+  query: string | null;
+  truncated: boolean;
+  rows: ProductSalesRow[];
+}
+
+export interface PurchaseLineRow {
+  billDate: string;
+  billNo: string;
+  supplierName: string;
+  productName: string;
+  batchNo: string;
+  quantity: number;
+  amountPaise: number;
+}
+
+export interface PurchaseLinesReport {
+  from: string;
+  to: string;
+  query: string | null;
+  truncated: boolean;
+  rows: PurchaseLineRow[];
+}
+
+export interface StockReportRow {
+  productName: string;
+  batchNumber: string;
+  expiryDate: string;
+  quantity: number;
+}
+
+export interface StockReport {
+  query: string | null;
+  truncated: boolean;
+  rows: StockReportRow[];
+}
+
+function reportSearch(params: Record<string, string | undefined>): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value) search.set(key, value);
+  }
+  const query = search.toString();
+  return query ? `?${query}` : '';
+}
+
+export function getProductSales(token: string, from: string, to: string, q: string) {
+  return apiRequest<ProductSalesReport>(`/v1/reports/product-sales${reportSearch({ from, to, q })}`, { token });
+}
+
+export function getPurchaseLines(token: string, from: string, to: string, q: string) {
+  return apiRequest<PurchaseLinesReport>(`/v1/reports/purchase-lines${reportSearch({ from, to, q })}`, { token });
+}
+
+export function getStockReport(token: string, q: string) {
+  return apiRequest<StockReport>(`/v1/reports/stock${reportSearch({ q })}`, { token });
+}
+
+export function downloadReport(token: string, path: string, params: Record<string, string | undefined>) {
+  return apiRequestBlob(`${path}${reportSearch(params)}`, token);
 }
 
 export interface TerminalView {

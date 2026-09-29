@@ -267,6 +267,18 @@ All in `SqliteReportsRepository` (`reports.repository.ts`). Reporting-only: noth
   *partial* return leaves its bill `COMPLETED` and is **not netted** (known gap — `sale_returns`
   carries its own cgst/sgst). The total row's bill count is distinct bills, not the sum of the
   per-slab counts. Intra-state only: no IGST exists in the schema.
+- **Product-wise sales** (`getProductSales`, `GET /v1/reports/product-sales`) sums `sale_items` of
+  `COMPLETED` bills by product over the same shop-local day window. Quantity is the base-unit count;
+  amount is `SUM(line_total_paise)`. A partial return is not netted, same gap as GST summary.
+- **Purchase lines** (`getPurchaseLines`, `GET /v1/reports/purchase-lines`) lists lines of
+  `CONFIRMED` invoices whose `bill_date` (`YYYY-MM-DD`) falls in the inclusive range. Amount is
+  `amount_paise`. The product name is the catalog snapshot (`product_catalog_name`) when present,
+  otherwise the vendor text on the line.
+- **Current stock** (`getStockReport`, `GET /v1/reports/stock`) is quantity on hand now: every
+  `product_batches` row for the shop with `quantity > 0`, including batches past their expiry.
+  It does not take a date range.
+- All three cap at `REPORT_ROW_CAP` (2,000) and set `truncated` when more rows matched. CSV and PDF
+  (`format=csv|pdf`) are the same rows, not a second query.
 - **Payment share is a share of tender value** — `method amount / total tender amount` over the same
   `COMPLETED` population (returns and voids excluded) — never a share of bill count.
 
@@ -321,8 +333,10 @@ search/scan payload's `availableQuantity` is therefore `min(unexpired batch sum,
 error to scan time where it is cheap. Reporting either term alone reopens the bug.
 
 **A shelf sticker pins one batch.** `product_batches.label_barcode` (migration `041`) is a
-code for that batch, separate from `product_barcodes`. `POST /v1/products/label-batches`
-assigns `NXB` + 6 digits to any in-stock batch that does not have one. Scanning that code
+code for that batch, separate from `product_barcodes`. It stays null until the operator prints
+that batch: `POST /v1/products/label-batches` assigns `NXB` + 6 digits only to the batch ids in
+the request, and only when the code is still null. Opening the Barcode Labels screen
+(`GET /v1/products/label-batches`) does not write codes. Scanning that code
 (`GET /v1/products/search?barcode=`) returns the product with `pinnedBatchId` set, and
 `POST /v1/sales` must send that id on the line. `buildSaleCommit` then allocates **only**
 that batch: a short or expired batch fails even when another batch of the same product has

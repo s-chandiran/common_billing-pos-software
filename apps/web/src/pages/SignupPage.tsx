@@ -65,7 +65,7 @@ export function SignupPage({ onSignedUp, onBackToLogin }: SignupPageProps) {
         <div className="brand">
           <span className="brand-mark">Rx</span>
           <div>
-            <h1>Retail POS</h1>
+            <h1>SRP Web Solutions</h1>
             <p>Start your 14-day free trial</p>
           </div>
         </div>

@@ -64,7 +64,8 @@ export interface LabelBatchView {
   mrpPaise: number;
   unitsPerPack: number | null;
   quantity: number;
-  labelBarcode: string;
+  /** Null until Print Labels assigns a code for this batch. */
+  labelBarcode: string | null;
 }
 
 type BatchRow = {
@@ -678,11 +679,10 @@ export class SqliteCatalogRepository implements CatalogRepository {
   }
 
   /**
-   * In-stock batches for the Barcode Labels screen. Assigns an NXB code to any row that
-   * does not have one yet; a later call only reads. Shop-scoped.
+   * In-stock batches for the Barcode Labels screen. Read-only: a missing label code stays
+   * null until `assignLabelBarcodes` runs for the batches the operator actually prints.
    */
-  async prepareLabelBatches(shopId: string, q?: string): Promise<LabelBatchView[]> {
-    const pattern = q ? buildNameLikePattern(q, 'CONTAINS') : null;
+  async listLabelBatches(shopId: string): Promise<LabelBatchView[]> {
     const rows = await this.db.all<{
       batch_id: string;
       batch_number: string;
@@ -699,33 +699,47 @@ export class SqliteCatalogRepository implements CatalogRepository {
        FROM product_batches b
        JOIN products p ON p.id = b.product_id AND p.shop_id = b.shop_id
        WHERE b.shop_id = ? AND b.quantity > 0 AND p.is_active = 1
-         AND (? IS NULL OR p.name LIKE ? ESCAPE '\\\\' OR b.batch_number LIKE ? ESCAPE '\\\\')
        ORDER BY p.name, b.expiry_date, b.batch_number`,
       shopId,
-      pattern,
-      pattern,
-      pattern,
     );
 
-    const views: LabelBatchView[] = [];
+    return rows.map((row) => ({
+      productId: row.product_id,
+      productName: row.product_name,
+      batchId: row.batch_id,
+      batchNumber: row.batch_number,
+      expiryDate: row.expiry_date,
+      mrpPaise: Number(row.mrp_paise),
+      unitsPerPack: row.units_per_pack == null ? null : Math.trunc(Number(row.units_per_pack)),
+      quantity: Math.trunc(Number(row.quantity)),
+      labelBarcode: row.label_barcode,
+    }));
+  }
+
+  /**
+   * Assigns an NXB code to each of these batches that does not have one yet.
+   * Every id must be a batch of this shop; a foreign id throws NOT_FOUND.
+   */
+  async assignLabelBarcodes(
+    shopId: string,
+    batchIds: string[],
+  ): Promise<Array<{ batchId: string; labelBarcode: string }>> {
+    const unique = [...new Set(batchIds)];
+    const placeholders = unique.map(() => '?').join(', ');
+    const rows = await this.db.all<{ id: string; label_barcode: string | null }>(
+      `SELECT id, label_barcode FROM product_batches
+       WHERE shop_id = ? AND id IN (${placeholders})`,
+      shopId,
+      ...unique,
+    );
+    if (rows.length !== unique.length) throw new Error('NOT_FOUND:batch');
+
+    const assigned: Array<{ batchId: string; labelBarcode: string }> = [];
     for (const row of rows) {
-      let labelBarcode = row.label_barcode;
-      if (!labelBarcode) {
-        labelBarcode = await this.assignLabelBarcode(shopId, row.batch_id);
-      }
-      views.push({
-        productId: row.product_id,
-        productName: row.product_name,
-        batchId: row.batch_id,
-        batchNumber: row.batch_number,
-        expiryDate: row.expiry_date,
-        mrpPaise: Number(row.mrp_paise),
-        unitsPerPack: row.units_per_pack == null ? null : Math.trunc(Number(row.units_per_pack)),
-        quantity: Math.trunc(Number(row.quantity)),
-        labelBarcode,
-      });
+      const labelBarcode = row.label_barcode ?? (await this.assignLabelBarcode(shopId, row.id));
+      assigned.push({ batchId: row.id, labelBarcode });
     }
-    return views;
+    return assigned;
   }
 
   private async assignLabelBarcode(shopId: string, batchId: string): Promise<string> {

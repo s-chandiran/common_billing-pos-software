@@ -9,10 +9,15 @@ import type {
   GstSummaryReport,
   InventoryReport,
   PaymentBreakdown,
+  ProductSalesReport,
+  PurchaseLinesReport,
   ReportsRepository,
   SalesSummaryReport,
+  StockReport,
 } from '@retail-pos/domain-core';
+import { REPORT_ROW_CAP } from '@retail-pos/domain-core';
 import type { PaymentMethod } from '@retail-pos/shared-types';
+import { buildNameLikePattern } from './catalog.repository.js';
 import type { DbClient } from '../connection.js';
 
 /** mysql2 returns BIGINT / DECIMAL aggregates as strings. */
@@ -145,6 +150,21 @@ function dayWindow(from: string, to: string): DayWindow {
  */
 function localDateExpr(alias: string): string {
   return `DATE_FORMAT(DATE_ADD(STR_TO_DATE(SUBSTRING(${alias}.created_at, 1, 19), '%Y-%m-%dT%H:%i:%s'), INTERVAL ? MINUTE), '%Y-%m-%d')`;
+}
+
+/** `LIKE ? ESCAPE '\\'` clause. A blank find adds nothing. */
+function nameLike(expr: string, q: string | null): { sql: string; params: string[] } {
+  const term = q?.trim() ?? '';
+  if (!term) return { sql: '', params: [] };
+  return {
+    sql: ` AND ${expr} LIKE ? ESCAPE '\\\\'`,
+    params: [buildNameLikePattern(term, 'CONTAINS')],
+  };
+}
+
+function capRows<T>(rows: T[]): { rows: T[]; truncated: boolean } {
+  if (rows.length <= REPORT_ROW_CAP) return { rows, truncated: false };
+  return { rows: rows.slice(0, REPORT_ROW_CAP), truncated: true };
 }
 
 export class SqliteReportsRepository implements ReportsRepository {
@@ -382,6 +402,121 @@ export class SqliteReportsRepository implements ReportsRepository {
       itemCount: items.length,
       totalValuePaise,
       items,
+    };
+  }
+
+  async getProductSales(shopId: string, from: string, to: string, q: string | null): Promise<ProductSalesReport> {
+    const window = dayWindow(from, to);
+    const name = nameLike('p.name', q);
+    const rows = await this.db.all<{
+      product_name: string;
+      quantity: number;
+      amount_paise: number;
+    }>(
+      `SELECT p.name AS product_name,
+              SUM(si.quantity) AS quantity,
+              COALESCE(SUM(si.line_total_paise), 0) AS amount_paise
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       JOIN products p ON p.id = si.product_id AND p.shop_id = s.shop_id
+       WHERE s.shop_id = ? AND s.status = 'COMPLETED'
+         AND s.created_at >= ? AND s.created_at < ?${name.sql}
+       GROUP BY p.id, p.name
+       ORDER BY p.name
+       LIMIT ?`,
+      shopId,
+      window.startUtc,
+      window.endUtcExclusive,
+      ...name.params,
+      REPORT_ROW_CAP + 1,
+    );
+    const capped = capRows(rows);
+    return {
+      from,
+      to,
+      query: q?.trim() || null,
+      truncated: capped.truncated,
+      rows: capped.rows.map((row) => ({
+        productName: row.product_name,
+        quantity: sqlInt(row.quantity),
+        amountPaise: sqlInt(row.amount_paise),
+      })),
+    };
+  }
+
+  async getPurchaseLines(shopId: string, from: string, to: string, q: string | null): Promise<PurchaseLinesReport> {
+    const productExpr = `COALESCE(NULLIF(pii.product_catalog_name, ''), pii.product_name)`;
+    const name = nameLike(productExpr, q);
+    const rows = await this.db.all<{
+      bill_date: string;
+      bill_no: string;
+      supplier_name: string;
+      product_name: string;
+      batch_no: string;
+      quantity: number;
+      amount_paise: number;
+    }>(
+      `SELECT pi.bill_date, pi.bill_no, pi.supplier_name,
+              ${productExpr} AS product_name,
+              pii.batch_no, pii.quantity, pii.amount_paise
+       FROM purchase_invoice_items pii
+       JOIN purchase_invoices pi ON pi.id = pii.invoice_id
+       WHERE pi.shop_id = ? AND pi.status = 'CONFIRMED'
+         AND pi.bill_date >= ? AND pi.bill_date <= ?${name.sql}
+       ORDER BY pi.bill_date, pi.bill_no, pii.s_no
+       LIMIT ?`,
+      shopId,
+      from,
+      to,
+      ...name.params,
+      REPORT_ROW_CAP + 1,
+    );
+    const capped = capRows(rows);
+    return {
+      from,
+      to,
+      query: q?.trim() || null,
+      truncated: capped.truncated,
+      rows: capped.rows.map((row) => ({
+        billDate: row.bill_date,
+        billNo: row.bill_no,
+        supplierName: row.supplier_name,
+        productName: row.product_name,
+        batchNo: row.batch_no,
+        quantity: sqlInt(row.quantity),
+        amountPaise: sqlInt(row.amount_paise),
+      })),
+    };
+  }
+
+  async getStockReport(shopId: string, q: string | null): Promise<StockReport> {
+    const name = nameLike('p.name', q);
+    const rows = await this.db.all<{
+      product_name: string;
+      batch_number: string;
+      expiry_date: string;
+      quantity: number;
+    }>(
+      `SELECT p.name AS product_name, b.batch_number, b.expiry_date, b.quantity
+       FROM product_batches b
+       JOIN products p ON p.id = b.product_id AND p.shop_id = b.shop_id
+       WHERE b.shop_id = ? AND b.quantity > 0${name.sql}
+       ORDER BY p.name, b.expiry_date, b.batch_number
+       LIMIT ?`,
+      shopId,
+      ...name.params,
+      REPORT_ROW_CAP + 1,
+    );
+    const capped = capRows(rows);
+    return {
+      query: q?.trim() || null,
+      truncated: capped.truncated,
+      rows: capped.rows.map((row) => ({
+        productName: row.product_name,
+        batchNumber: row.batch_number,
+        expiryDate: row.expiry_date,
+        quantity: sqlInt(row.quantity),
+      })),
     };
   }
 

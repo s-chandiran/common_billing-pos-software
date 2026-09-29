@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import JsBarcode from 'jsbarcode';
 import { formatPaise } from '@retail-pos/shared-utils';
-import { prepareLabelBatches, type LabelBatch } from '../api/pos-api.js';
+import { assignLabelBarcodes, listLabelBatches, type LabelBatch } from '../api/pos-api.js';
 import { ApiError } from '../api/client.js';
 import { getAccessToken } from '../lib/session.js';
 
@@ -48,13 +48,15 @@ export function BarcodeLabelsPage() {
   const [rows, setRows] = useState<LabelRow[]>([]);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(true);
+  const [printing, setPrinting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [sheet, setSheet] = useState<LabelRow[] | null>(null);
   const [barcodeSrc, setBarcodeSrc] = useState<Record<string, string>>({});
 
   useEffect(() => {
     const token = getAccessToken();
     if (!token) return;
-    prepareLabelBatches(token)
+    listLabelBatches(token)
       .then((batches) => {
         setRows(
           batches.map((batch) => ({
@@ -66,6 +68,12 @@ export function BarcodeLabelsPage() {
       .catch((err) => setError(err instanceof ApiError ? err.message : 'Could not load batches'))
       .finally(() => setLoading(false));
   }, []);
+
+  useEffect(() => {
+    if (!sheet) return;
+    const frame = requestAnimationFrame(() => window.print());
+    return () => cancelAnimationFrame(frame);
+  }, [sheet]);
 
   const needle = query.trim().toLowerCase();
   const visible = useMemo(
@@ -82,19 +90,6 @@ export function BarcodeLabelsPage() {
 
   const selected = rows.filter((row) => row.labels > 0);
   const labelTotal = selected.reduce((sum, row) => sum + row.labels, 0);
-
-  const barcodeKey = selected.map((row) => row.labelBarcode).join('|');
-  useEffect(() => {
-    const next: Record<string, string> = {};
-    for (const row of selected) {
-      if (next[row.labelBarcode]) continue;
-      const src = drawBarcode(row.labelBarcode);
-      if (src) next[row.labelBarcode] = src;
-    }
-    setBarcodeSrc(next);
-    // selected is derived from rows; barcodeKey is the stable dependency.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [barcodeKey]);
 
   function setLabels(batchId: string, labels: number) {
     setRows((current) =>
@@ -117,7 +112,40 @@ export function BarcodeLabelsPage() {
     );
   }
 
-  const stickers = selected.flatMap((row) =>
+  async function handlePrint() {
+    const token = getAccessToken();
+    const chosen = rows.filter((row) => row.labels > 0);
+    if (!token || chosen.length === 0 || printing) return;
+    setPrinting(true);
+    setError(null);
+    try {
+      const assigned = await assignLabelBarcodes(
+        token,
+        chosen.map((row) => row.batchId),
+      );
+      const byId = new Map(assigned.map((item) => [item.batchId, item.labelBarcode]));
+      const nextRows = rows.map((row) => {
+        const code = byId.get(row.batchId);
+        return code ? { ...row, labelBarcode: code } : row;
+      });
+      const printed = nextRows.filter((row) => row.labels > 0 && row.labelBarcode);
+      const srcs: Record<string, string> = {};
+      for (const row of printed) {
+        if (!row.labelBarcode || srcs[row.labelBarcode]) continue;
+        const src = drawBarcode(row.labelBarcode);
+        if (src) srcs[row.labelBarcode] = src;
+      }
+      setRows(nextRows);
+      setBarcodeSrc(srcs);
+      setSheet(printed);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not print labels');
+    } finally {
+      setPrinting(false);
+    }
+  }
+
+  const stickers = (sheet ?? []).flatMap((row) =>
     Array.from({ length: row.labels }, (_, copy) => ({ row, copy })),
   );
 
@@ -128,7 +156,7 @@ export function BarcodeLabelsPage() {
           <h2>Barcode Labels</h2>
           <p className="muted">
             Each sticker is one batch: product name, batch number, expiry, MRP, and that batch’s own barcode.
-            Scanning it at checkout adds that batch.
+            Scanning it at checkout adds that batch. Barcodes are created when you print.
           </p>
         </div>
       </div>
@@ -148,8 +176,8 @@ export function BarcodeLabelsPage() {
             Selected: {selected.length} {selected.length === 1 ? 'batch' : 'batches'} · {labelTotal}{' '}
             {labelTotal === 1 ? 'label' : 'labels'}
           </span>
-          <button type="button" disabled={labelTotal === 0} onClick={() => window.print()}>
-            Print Labels
+          <button type="button" disabled={labelTotal === 0 || printing} onClick={() => void handlePrint()}>
+            {printing ? 'Preparing…' : 'Print Labels'}
           </button>
         </div>
       </div>
@@ -214,21 +242,31 @@ export function BarcodeLabelsPage() {
       {stickers.length > 0 ? (
         <section className="barcode-label-sheet" aria-label="Label preview">
           {stickers.map(({ row, copy }) => (
-            <article className="shelf-label" key={`${row.batchId}-${copy}`}>
-              <p className="shelf-label-name">{row.productName}</p>
-              <p className="shelf-label-meta">
-                <span>B.No: {row.batchNumber}</span>
-                <span>Exp: {formatLabelExpiry(row.expiryDate)}</span>
-              </p>
-              <div className="shelf-label-barcode">
-                {barcodeSrc[row.labelBarcode] ? (
-                  <img src={barcodeSrc[row.labelBarcode]} alt="" />
-                ) : (
-                  <span className="shelf-label-code">{row.labelBarcode}</span>
-                )}
-              </div>
-              <p className="shelf-label-mrp">MRP {formatPaise(packMrpPaise(row.mrpPaise, row.unitsPerPack))}</p>
-            </article>
+            <table className="shelf-label-table" key={`${row.batchId}-${copy}`}>
+              <tbody>
+                <tr>
+                  <th colSpan={2}>{row.productName}</th>
+                </tr>
+                <tr>
+                  <td>B.No: {row.batchNumber}</td>
+                  <td>Exp: {formatLabelExpiry(row.expiryDate)}</td>
+                </tr>
+                <tr>
+                  <td colSpan={2} className="shelf-label-barcode">
+                    {row.labelBarcode && barcodeSrc[row.labelBarcode] ? (
+                      <img src={barcodeSrc[row.labelBarcode]} alt="" />
+                    ) : (
+                      <span className="shelf-label-code">{row.labelBarcode}</span>
+                    )}
+                  </td>
+                </tr>
+                <tr>
+                  <td colSpan={2} className="shelf-label-mrp">
+                    MRP {formatPaise(packMrpPaise(row.mrpPaise, row.unitsPerPack))}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
           ))}
         </section>
       ) : null}

@@ -45,6 +45,7 @@ export type {
   StockMovement,
 } from './inventory/inventory.types.js';
 export { ReportsService } from './reports/reports.service.js';
+export { REPORT_ROW_CAP } from './reports/reports.types.js';
 export type {
   DailySalesReport,
   DashboardAnalytics,
@@ -63,8 +64,14 @@ export type {
   InventoryReport,
   InventoryReportItem,
   PaymentBreakdown,
+  ProductSalesReport,
+  ProductSalesRow,
+  PurchaseLineRow,
+  PurchaseLinesReport,
   ReportsRepository,
   SalesSummaryReport,
+  StockReport,
+  StockReportRow,
 } from './reports/reports.types.js';
 export { SalesService } from './sales/sales.service.js';
 export { buildSaleCommit, formatInvoiceNumber } from './sales/build-sale-commit.js';

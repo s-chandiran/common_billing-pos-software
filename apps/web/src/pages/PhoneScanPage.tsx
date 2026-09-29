@@ -165,7 +165,7 @@ export function PhoneScanPage({ sessionId, scanToken }: PhoneScanPageProps) {
           <span className="phone-scan-brand-icon" aria-hidden="true">
             📷
           </span>
-          <strong>Nexcod POS Scanner</strong>
+          <strong>SRP Web Solutions POS Scanner</strong>
         </div>
         {info ? <div className="phone-scan-shop">{info.shopName}</div> : null}
         <div className={`phone-scanner-status${info ? ' live' : ''}`}>
