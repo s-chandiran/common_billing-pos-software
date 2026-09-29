@@ -1,8 +1,12 @@
 import { splitGst } from '@retail-pos/shared-utils';
 
+export type CartUnitMode = 'STRIP' | 'TABLET';
+
 export interface CartLine {
   productId: string;
   name: string;
+  /** Effective per-tablet price for the currently selected unitMode. quantity is ALWAYS the
+   *  base tablet count — see docs/BUSINESS_RULES.md § strip/tablet pricing. */
   unitPricePaise: number;
   quantity: number;
   gstRatePercent: number;
@@ -10,6 +14,23 @@ export interface CartLine {
   expiryDate?: string | null;
   mrpPaise?: number | null;
   availableQuantity?: number | undefined;
+  /** Null when this product has no strip pricing set — no Strip/Tablet toggle is shown then,
+   *  and unitMode/stripPricePaise/tabletPricePaise are irrelevant. */
+  unitsPerPack: number | null;
+  unitMode: CartUnitMode;
+  /** Whole-strip/pack price. Only meaningful when unitsPerPack is set. */
+  stripPricePaise: number | null;
+  /** Per-tablet price. Only meaningful when unitsPerPack is set. */
+  tabletPricePaise: number | null;
+  /** Line-level discount, 0-100. Applied to this line's gross (unitPricePaise × quantity)
+   *  before GST — see lineDiscountPaise(). A separate bill-level discount (entered once for
+   *  the whole cart, not stored per line) is layered on top by distributeBillDiscount(). */
+  discountPercent: number;
+  /**
+   * Set when the line was added by scanning that batch's shelf sticker.
+   * Null for a normal product scan, which still merges by product and uses FEFO.
+   */
+  pinnedBatchId?: string | null;
 }
 
 export interface CartState {
@@ -20,40 +41,114 @@ export function createCart(): CartState {
   return { lines: [] };
 }
 
-export function addProduct(
-  cart: CartState,
-  product: {
-    id: string;
-    name: string;
-    sellingPricePaise: number;
-    gstRatePercent?: number;
-    batchNumber?: string | null;
-    expiryDate?: string | null;
-    mrpPaise?: number | null;
-    availableQuantity?: number | undefined;
-  },
-): CartState {
-  const existing = cart.lines.find((line) => line.productId === product.id);
+export interface AddableProduct {
+  id: string;
+  name: string;
+  sellingPricePaise: number;
+  gstRatePercent?: number;
+  batchNumber?: string | null;
+  expiryDate?: string | null;
+  mrpPaise?: number | null;
+  availableQuantity?: number | undefined;
+  unitsPerPack?: number | null;
+  unitSellingPricePaise?: number | null;
+  /** Coherent batch-level override — see the coherent-set rule in docs/BUSINESS_RULES.md.
+   *  Only used together; never mixed with the product-level fields above. */
+  batchSellingPricePaise?: number | null;
+  batchUnitsPerPack?: number | null;
+  batchUnitSellingPricePaise?: number | null;
+  /** Shelf-sticker scan. Keeps this add on its own line instead of merging into the product. */
+  pinnedBatchId?: string | null;
+}
+
+/** Identity of a cart line. Unpinned lines stay keyed by product so existing callers keep working. */
+export function cartLineKey(line: { productId: string; pinnedBatchId?: string | null | undefined }): string {
+  return line.pinnedBatchId || line.productId;
+}
+
+/**
+ * Resolves strip/tablet pricing per the coherent-set rule: prefer the batch's own complete
+ * set (unitsPerPack + sellingPricePaise + unitSellingPricePaise) when present, otherwise fall
+ * back to the product's complete set. Never mixes a batch price with the product's pack size,
+ * or vice versa.
+ */
+function resolveStripPricing(product: AddableProduct): {
+  unitsPerPack: number | null;
+  stripPricePaise: number | null;
+  tabletPricePaise: number | null;
+} {
+  if (product.batchUnitsPerPack != null) {
+    return {
+      unitsPerPack: product.batchUnitsPerPack,
+      stripPricePaise: product.batchSellingPricePaise ?? product.sellingPricePaise,
+      tabletPricePaise: product.batchUnitSellingPricePaise ?? null,
+    };
+  }
+  if (product.unitsPerPack != null) {
+    return {
+      unitsPerPack: product.unitsPerPack,
+      stripPricePaise: product.sellingPricePaise,
+      tabletPricePaise: product.unitSellingPricePaise ?? null,
+    };
+  }
+  return { unitsPerPack: null, stripPricePaise: null, tabletPricePaise: null };
+}
+
+/** Quantity a Strip-mode +/- step or add moves by; Tablet mode always steps by 1 base unit. */
+export function unitStep(line: Pick<CartLine, 'unitMode' | 'unitsPerPack'>): number {
+  return line.unitMode === 'STRIP' ? (line.unitsPerPack ?? 1) : 1;
+}
+
+/** How many base units the next addProduct() call for this product will add — a full strip for
+ *  a product defaulting to Strip mode, matching the current line's step if it's already in the
+ *  cart. Callers use this to size their available-stock check before calling addProduct(). */
+export function pendingAddQuantity(cart: CartState, product: AddableProduct): number {
+  const existing = cart.lines.find((line) => cartLineKey(line) === cartLineKey({ productId: product.id, pinnedBatchId: product.pinnedBatchId }));
+  if (existing) return unitStep(existing);
+  const { unitsPerPack } = resolveStripPricing(product);
+  return unitsPerPack ?? 1;
+}
+
+export function addProduct(cart: CartState, product: AddableProduct): CartState {
+  const key = cartLineKey({ productId: product.id, pinnedBatchId: product.pinnedBatchId });
+  const existing = cart.lines.find((line) => cartLineKey(line) === key);
   if (existing) {
     return {
       lines: cart.lines.map((line) =>
-        line.productId === product.id ? { ...line, quantity: line.quantity + 1 } : line,
+        cartLineKey(line) === key ? { ...line, quantity: line.quantity + unitStep(line) } : line,
       ),
     };
   }
+  const { unitsPerPack, stripPricePaise, tabletPricePaise } = resolveStripPricing(product);
+  // A product with coherent strip pricing defaults to STRIP mode — one full strip added at a
+  // time, priced the same way setUnitMode()'s STRIP branch derives the per-tablet price, so the
+  // two paths never disagree. Without strip pricing (unitsPerPack null), behaviour is unchanged:
+  // TABLET mode, 1 base unit at the per-unit price.
+  const unitMode: CartUnitMode = unitsPerPack != null ? 'STRIP' : 'TABLET';
+  const quantity = unitsPerPack ?? 1;
+  const unitPricePaise =
+    unitsPerPack != null
+      ? Math.round((stripPricePaise ?? product.sellingPricePaise * unitsPerPack) / unitsPerPack)
+      : product.sellingPricePaise;
   return {
     lines: [
       ...cart.lines,
       {
         productId: product.id,
         name: product.name,
-        unitPricePaise: product.sellingPricePaise,
-        quantity: 1,
+        unitPricePaise,
+        quantity,
         gstRatePercent: product.gstRatePercent ?? 0,
         batchNumber: product.batchNumber ?? null,
         expiryDate: product.expiryDate ?? null,
         mrpPaise: product.mrpPaise ?? null,
         availableQuantity: product.availableQuantity,
+        unitsPerPack,
+        unitMode,
+        stripPricePaise,
+        tabletPricePaise,
+        discountPercent: 0,
+        pinnedBatchId: product.pinnedBatchId ?? null,
       },
     ],
   };
@@ -61,10 +156,56 @@ export function addProduct(
 
 export function updateQuantity(cart: CartState, productId: string, quantity: number): CartState {
   if (quantity <= 0) {
-    return { lines: cart.lines.filter((line) => line.productId !== productId) };
+    return { lines: cart.lines.filter((line) => cartLineKey(line) !== productId) };
   }
   return {
-    lines: cart.lines.map((line) => (line.productId === productId ? { ...line, quantity } : line)),
+    lines: cart.lines.map((line) => (cartLineKey(line) === productId ? { ...line, quantity } : line)),
+  };
+}
+
+/** True when the current tablet quantity already divides evenly into whole strips — no rounding
+ *  needed to switch to Strip mode. */
+export function canSelectStripMode(line: Pick<CartLine, 'unitsPerPack' | 'quantity'>): boolean {
+  return line.unitsPerPack != null && line.quantity % line.unitsPerPack === 0;
+}
+
+/** True when a line can switch to Strip mode: either it's already a whole number of strips, or
+ *  rounding its quantity up to the next full strip still fits within available stock. Used to
+ *  gate the Strip control in the UI — setUnitMode() applies the same rounding. */
+export function canSwitchToStrip(
+  line: Pick<CartLine, 'unitsPerPack' | 'quantity' | 'availableQuantity'>,
+): boolean {
+  if (line.unitsPerPack == null) return false;
+  if (canSelectStripMode(line)) return true;
+  const roundedUp = Math.ceil(line.quantity / line.unitsPerPack) * line.unitsPerPack;
+  return roundedUp <= sellableQuantity(line.availableQuantity);
+}
+
+/**
+ * Switches a line's display/pricing unit. Switching to Strip mode when the quantity isn't
+ * already a whole number of strips rounds it UP to the next full strip (never down — a
+ * half-consumed strip is not something the app tracks), as long as that fits within
+ * availableQuantity; otherwise the line is returned unchanged (mirrors canSwitchToStrip(),
+ * which callers should use to disable the Strip control before this is ever reached).
+ * Tablet mode never changes quantity. Both modes charge the same per-tablet price:
+ * round(strip price ÷ current tablets per strip). A stored tabletPricePaise left over from an
+ * older pack size (for example ÷10 after the strip was changed to 12) is not used.
+ */
+export function setUnitMode(cart: CartState, productId: string, mode: CartUnitMode): CartState {
+  return {
+    lines: cart.lines.map((line) => {
+      if (cartLineKey(line) !== productId || line.unitsPerPack == null) return line;
+      let quantity = line.quantity;
+      if (mode === 'STRIP' && !canSelectStripMode(line)) {
+        const roundedUp = Math.ceil(line.quantity / line.unitsPerPack) * line.unitsPerPack;
+        if (roundedUp > sellableQuantity(line.availableQuantity)) return line;
+        quantity = roundedUp;
+      }
+      const unitPricePaise = Math.round(
+        (line.stripPricePaise ?? line.unitPricePaise * line.unitsPerPack) / line.unitsPerPack,
+      );
+      return { ...line, unitMode: mode, unitPricePaise, quantity };
+    }),
   };
 }
 
@@ -72,8 +213,19 @@ export function clearCart(): CartState {
   return createCart();
 }
 
-export function lineTotalPaise(line: CartLine): number {
+export function lineGrossPaise(line: CartLine): number {
   return line.unitPricePaise * line.quantity;
+}
+
+/** This line's own %-based discount, in paise — never the bill-level discount, which isn't
+ *  stored per line. See distributeBillDiscount() for the combined figure sent at Charge. */
+export function lineDiscountPaise(line: CartLine): number {
+  if (!line.discountPercent) return 0;
+  return Math.round((lineGrossPaise(line) * line.discountPercent) / 100);
+}
+
+export function lineTotalPaise(line: CartLine): number {
+  return lineGrossPaise(line) - lineDiscountPaise(line);
 }
 
 export function lineGst(line: CartLine) {
@@ -86,6 +238,103 @@ export function lineMrpTotalPaise(line: CartLine): number {
 
 export function cartTotalPaise(cart: CartState): number {
   return cart.lines.reduce((sum, line) => sum + lineTotalPaise(line), 0);
+}
+
+export function cartGrossPaise(cart: CartState): number {
+  return cart.lines.reduce((sum, line) => sum + lineGrossPaise(line), 0);
+}
+
+export function cartLineDiscountPaise(cart: CartState): number {
+  return cart.lines.reduce((sum, line) => sum + lineDiscountPaise(line), 0);
+}
+
+/** Sets a line's discount as a percent of its gross amount, clamped to 0-100. */
+export function setLineDiscountPercent(cart: CartState, productId: string, percent: number): CartState {
+  const clamped = Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0));
+  return {
+    lines: cart.lines.map((line) => (cartLineKey(line) === productId ? { ...line, discountPercent: clamped } : line)),
+  };
+}
+
+/** Sets a line's discount as a rupee amount, back-solving the equivalent percent against the
+ *  line's gross so Dis% and Dis₹ always agree — editing either field keeps the other in sync. */
+export function setLineDiscountPaise(cart: CartState, productId: string, paise: number): CartState {
+  return {
+    lines: cart.lines.map((line) => {
+      if (cartLineKey(line) !== productId) return line;
+      const gross = lineGrossPaise(line);
+      const clampedPaise = Math.max(0, Math.min(gross, Number.isFinite(paise) ? paise : 0));
+      const percent = gross > 0 ? (clampedPaise / gross) * 100 : 0;
+      return { ...line, discountPercent: percent };
+    }),
+  };
+}
+
+export interface LineDiscountShare {
+  productId: string;
+  /** This line's own %-based discount alone. */
+  lineDiscountPaise: number;
+  /** This line's proportional share of the bill-level discount. */
+  billSharePaise: number;
+  /** The combined figure to submit as this line's `discountPaise` at Charge. */
+  totalDiscountPaise: number;
+  /** Line total after both discounts — feeds the GST split shown on screen. */
+  netPaise: number;
+}
+
+/**
+ * Distributes a single bill-level discount (entered once, e.g. "Bill Discount ₹") across cart
+ * lines proportional to each line's already-line-discounted total, floor-rounded with the last
+ * line absorbing the remainder — the same allocation the server's applyLineDiscount() uses for
+ * a lump discount, so the totals shown here and the discountPaise sent per item at Charge never
+ * disagree. Clamped to the cart's post-line-discount total: a bill discount can never exceed
+ * what's actually owed.
+ */
+export function distributeBillDiscount(cart: CartState, billDiscountPaise: number): LineDiscountShare[] {
+  const afterLineDiscount = cartTotalPaise(cart);
+  const clamped = Math.max(0, Math.min(billDiscountPaise, afterLineDiscount));
+  let remaining = clamped;
+  return cart.lines.map((line, index) => {
+    const netBefore = lineTotalPaise(line);
+    const share =
+      index === cart.lines.length - 1
+        ? remaining
+        : afterLineDiscount > 0
+          ? Math.floor((clamped * netBefore) / afterLineDiscount)
+          : 0;
+    remaining -= share;
+    const ownDiscount = lineDiscountPaise(line);
+    return {
+      productId: line.productId,
+      lineDiscountPaise: ownDiscount,
+      billSharePaise: share,
+      totalDiscountPaise: ownDiscount + share,
+      netPaise: netBefore - share,
+    };
+  });
+}
+
+/** Cart total after both line-level and bill-level discounts — what the customer actually pays. */
+export function cartNetTotalPaise(cart: CartState, billDiscountPaise: number): number {
+  const afterLineDiscount = cartTotalPaise(cart);
+  return afterLineDiscount - Math.max(0, Math.min(billDiscountPaise, afterLineDiscount));
+}
+
+/** Bill-level CGST/SGST after both discounts, split per line off distributeBillDiscount()'s
+ *  net figure — this is what the printed/screen GST summary must show once a bill discount
+ *  is entered, not cartGstTotals() (line-discount only). */
+export function cartNetGstTotals(
+  cart: CartState,
+  billDiscountPaise: number,
+): { cgstPaise: number; sgstPaise: number } {
+  const breakdown = distributeBillDiscount(cart, billDiscountPaise);
+  return cart.lines.reduce(
+    (totals, line, index) => {
+      const gst = splitGst(breakdown[index]!.netPaise, line.gstRatePercent);
+      return { cgstPaise: totals.cgstPaise + gst.cgstPaise, sgstPaise: totals.sgstPaise + gst.sgstPaise };
+    },
+    { cgstPaise: 0, sgstPaise: 0 },
+  );
 }
 
 /** Bill-level CGST/SGST, summed from the same per-line split the printed invoice uses, so the
@@ -108,13 +357,18 @@ export function cartItemCount(cart: CartState): number {
 }
 
 export function quantityInCart(cart: CartState, productId: string): number {
-  return cart.lines.find((line) => line.productId === productId)?.quantity ?? 0;
+  return cart.lines.find((line) => cartLineKey(line) === productId)?.quantity ?? 0;
 }
 
 export function sellableQuantity(availableQuantity: number | undefined): number {
   return Math.max(0, availableQuantity ?? 0);
 }
 
-export function canAddUnit(cart: CartState, productId: string, availableQuantity: number | undefined): boolean {
-  return quantityInCart(cart, productId) < sellableQuantity(availableQuantity);
+export function canAddUnit(
+  cart: CartState,
+  productId: string,
+  availableQuantity: number | undefined,
+  increment = 1,
+): boolean {
+  return quantityInCart(cart, productId) + increment <= sellableQuantity(availableQuantity);
 }

@@ -77,8 +77,9 @@ router — tab selection is local `useState`, not a URL or `AdminView` change.
   session for that user (`sessions.revoked_at`), so a compromised or departing login stops working
   immediately rather than waiting for its token to expire naturally.
 - **Add-user role is restricted to an explicit allow-list**
-  (`ALLOWED_TENANT_USER_ROLE_IDS` in
-  [tenant-admin-ops.service.ts](../../apps/local-server/src/application/tenant-admin-ops.service.ts)),
+  (`ASSIGNABLE_SHOP_ROLE_IDS` in
+  [assignable-roles.ts](../../apps/local-server/src/application/assignable-roles.ts), shared with
+  the pharmacy's own self-service Users screen),
   currently `role-cashier` and `role-inventory-manager` only. `role-super-admin` (each pharmacy's own
   full-access admin, created once by `provisionTenant()`) and `role-vendor-admin` (this router's own
   gate) can never be assigned through this endpoint — accepting any `roleId` that merely exists in
@@ -130,9 +131,33 @@ router — tab selection is local `useState`, not a URL or `AdminView` change.
 - Contact name/phone/email are fetched but never displayed.
 - No "expired" styling, so a stale license looks active.
 - No way to deactivate/remove a user from the Users tab (only reset password and create).
-- No password-strength enforcement in the UI beyond the server's `min(6)` — the "generate" random
-  password in **Reset password** is an 8-character base36 string, not a cryptographically strong
-  generator.
+- No password-strength enforcement in the UI beyond the server's minimum (now 8 characters,
+  `newPasswordSchema`). The **Reset password** generator is a 16-character
+  `crypto.getRandomValues` draw over an alphabet with no look-alike characters (SEC-05); it was
+  an 8-character `Math.random().toString(36)` slice, which is not a CSPRNG.
 - Activity tab shows only what's instrumented (login, sale creation, purchase-invoice confirm, stock
   movement) — no coverage yet for other admin actions like license renewal/revoke or user creation
   itself.
+
+## POS Terminals tab
+
+`TerminalsTab` in [TenantDetailPage.tsx](../../apps/web/src/admin/pages/TenantDetailPage.tsx). Shows
+Included + Additional = Total and Active `x / y`, an editable **Additional POS licenses** count
+(`PATCH /v1/admin/tenants/:tenantId/terminal-entitlement`), and the terminal list with key prefix,
+last-seen and **Revoke** (`POST .../terminals/:terminalId/revoke`); loaded via `GET .../terminals`.
+Lowering the count below active usage is refused with `TERMINAL_ENTITLEMENT_BELOW_USAGE`. Payment
+for add-ons is manual (UPI/cash), like renewal.
+
+## Users tab — user-seat entitlement
+
+`UsersTab` (same component as above) now also loads `GET /v1/admin/tenants/:tenantId/user-seats`
+alongside the user list and shows Included + Additional = Total and Active `x / y`, with an
+editable **Additional user seats** count (`PATCH /v1/admin/tenants/:tenantId/user-seats`) right
+above the existing user table and Add user form. This is an entitlement **independent** of the POS
+Terminals tab's — buying more terminals never changes it and vice versa. Lowering it below active
+usage is refused with `USER_SEAT_ENTITLEMENT_BELOW_USAGE`. **Add user** itself is unchanged in this
+screen but now also enforces the entitlement server-side — creating past the seat limit fails with
+`USER_SEAT_LIMIT_REACHED`, surfaced through the tab's existing error paragraph (no dedicated upsell
+copy on the vendor side, unlike the pharmacy's own Shop Settings → Users tab — see
+`docs/screens/shop-settings.md`). Payment for add-on seats is manual (UPI/cash), like renewal and
+POS terminals.

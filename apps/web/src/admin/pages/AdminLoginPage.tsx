@@ -8,8 +8,11 @@ interface AdminLoginPageProps {
 }
 
 export function AdminLoginPage({ onLoggedIn }: AdminLoginPageProps) {
-  const [tenantCode, setTenantCode] = useState('SYSTEM');
-  const [username, setUsername] = useState('vendor-admin');
+  // Same rule as the POS login: no credential — not even the username or the SYSTEM
+  // tenant code — is prefilled in a production bundle. This form is the front door to
+  // every tenant, so naming its account for a visitor is a gift.
+  const [tenantCode, setTenantCode] = useState(import.meta.env.DEV ? 'SYSTEM' : '');
+  const [username, setUsername] = useState(import.meta.env.DEV ? 'vendor-admin' : '');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);

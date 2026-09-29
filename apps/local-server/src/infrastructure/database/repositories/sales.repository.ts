@@ -137,6 +137,17 @@ export class SqliteSalesRepository implements SalesRepository {
 
       let itemCounter = 0;
 
+      // A customer id from the client is not proof of ownership: a foreign or
+      // soft-deleted id must fail the sale, never link it to another pharmacy's record.
+      if (request.customerId) {
+        const customer = await tx.get<{ id: string }>(
+          'SELECT id FROM customers WHERE shop_id = ? AND id = ? AND is_active = 1',
+          request.shopId,
+          request.customerId,
+        );
+        if (!customer) throw new DomainError('NOT_FOUND', 'Customer not found');
+      }
+
       {
         const context = await this.loadBuildContext(tx, request, createdAt);
         const commit = buildSaleCommit(
@@ -164,9 +175,9 @@ export class SqliteSalesRepository implements SalesRepository {
           `INSERT INTO sales (
             id, shop_id, terminal_id, client_transaction_id, invoice_number, status,
             subtotal_paise, tax_paise, discount_paise, total_paise, mrp_total_paise,
-            notes, doctor_name, patient_name, patient_age, patient_address, patient_phone,
+            customer_id, notes, doctor_name, patient_name, patient_age, patient_address, patient_phone,
             user_id, created_at
-          ) VALUES (?, ?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           commit.saleId,
           commit.shopId,
           commit.terminalId,
@@ -177,6 +188,7 @@ export class SqliteSalesRepository implements SalesRepository {
           commit.discountPaise ?? 0,
           commit.totalPaise,
           commit.mrpTotalPaise ?? 0,
+          commit.customerId ?? null,
           commit.notes ?? null,
           commit.doctorName ?? null,
           commit.patientName ?? null,
@@ -697,8 +709,11 @@ export class SqliteSalesRepository implements SalesRepository {
         gst_rate_percent: number;
         hsn_code: string | null;
         pack_size: string | null;
+        units_per_pack: number | null;
+        unit_selling_price_paise: number | null;
       }>(
-        `SELECT id, name, selling_price_paise, is_pharmacy, is_active, gst_rate_percent, hsn_code, pack_size
+        `SELECT id, name, selling_price_paise, is_pharmacy, is_active, gst_rate_percent, hsn_code, pack_size,
+                units_per_pack, unit_selling_price_paise
          FROM products WHERE shop_id = ? AND id = ?`,
         request.shopId,
         productId,
@@ -715,6 +730,8 @@ export class SqliteSalesRepository implements SalesRepository {
         gstRatePercent: Number(row.gst_rate_percent),
         hsnCode: row.hsn_code ?? null,
         packSize: row.pack_size ?? null,
+        unitsPerPack: row.units_per_pack ?? null,
+        unitSellingPricePaise: row.unit_selling_price_paise ?? null,
       });
 
       const balanceRow = await tx.get<{ quantity: number }>(
@@ -733,11 +750,14 @@ export class SqliteSalesRepository implements SalesRepository {
           quantity: number;
           selling_price_paise: number;
           mrp_paise: number;
+          units_per_pack: number | null;
+          unit_selling_price_paise: number | null;
         }>(
           // FOR UPDATE: lock candidate batches so two concurrent sales can't both read the same
           // batch as available and one lose to a late, generic INSUFFICIENT_STOCK at allocation
           // time — the second transaction now queues here instead of racing recordStockMovement.
-          `SELECT id, product_id, batch_number, expiry_date, quantity, selling_price_paise, mrp_paise
+          `SELECT id, product_id, batch_number, expiry_date, quantity, selling_price_paise, mrp_paise,
+                  units_per_pack, unit_selling_price_paise
            FROM product_batches WHERE shop_id = ? AND product_id = ? FOR UPDATE`,
           request.shopId,
           productId,
@@ -753,6 +773,8 @@ export class SqliteSalesRepository implements SalesRepository {
             quantity: b.quantity,
             sellingPricePaise: b.selling_price_paise,
             mrpPaise: b.mrp_paise,
+            unitsPerPack: b.units_per_pack ?? null,
+            unitSellingPricePaise: b.unit_selling_price_paise ?? null,
           })),
         );
       }
@@ -874,6 +896,44 @@ export class SqliteSalesRepository implements SalesRepository {
     };
   }
 
+  /**
+   * One bill for the read-only detail view: everything `findSaleWithItems` returns plus the
+   * status, the header totals and the tenders. `findSaleWithItems` is the ownership check
+   * (`shop_id = ? AND id = ?`), so a foreign id is `null` here too and the payments query
+   * beneath it can key on the verified sale id alone.
+   */
+  async findSaleDetail(shopId: string, saleId: string) {
+    const base = await this.findSaleWithItems(shopId, saleId);
+    if (!base) return null;
+
+    const head = await this.db.get<{
+      status: string;
+      subtotal_paise: number;
+      discount_paise: number;
+      tax_paise: number;
+    }>(
+      `SELECT status, subtotal_paise, discount_paise, tax_paise
+       FROM sales WHERE shop_id = ? AND id = ?`,
+      shopId,
+      saleId,
+    );
+    if (!head) return null;
+
+    const paymentRows = await this.db.all<{ method: string; amount_paise: number }>(
+      `SELECT method, amount_paise FROM payments WHERE sale_id = ? ORDER BY created_at, id`,
+      base.id,
+    );
+
+    return {
+      ...base,
+      status: head.status,
+      subtotalPaise: Number(head.subtotal_paise),
+      discountPaise: Number(head.discount_paise),
+      taxPaise: Number(head.tax_paise),
+      payments: paymentRows.map((row) => ({ method: row.method, amountPaise: Number(row.amount_paise) })),
+    };
+  }
+
   /** Paginated bill list for the Sales screen. Every clause is anchored on
    *  `shop_id = ?` — a bill list is exactly the query that would leak another
    *  pharmacy's takings if the scope were dropped. `q` matches the invoice
@@ -886,12 +946,18 @@ export class SqliteSalesRepository implements SalesRepository {
       from?: string;
       to?: string;
       status?: string;
+      customerId?: string;
       limit: number;
       offset: number;
     },
   ): Promise<{ rows: SaleListRow[]; total: number }> {
     const where: string[] = ['s.shop_id = ?'];
     const params: unknown[] = [shopId];
+
+    if (filters.customerId) {
+      where.push('s.customer_id = ?');
+      params.push(filters.customerId);
+    }
 
     if (filters.q) {
       where.push('(s.invoice_number LIKE ? OR s.patient_name LIKE ?)');

@@ -1,36 +1,19 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { clearSession, getStoredUser, userHasPermission } from '../lib/session.js';
+import { clearSession, getStoredLicense, getStoredUser, userHasPermission } from '../lib/session.js';
 
 export type AppView =
   | 'dashboard'
   | 'pos'
   | 'inventory'
+  | 'barcode-labels'
   | 'purchases'
   | 'purchase-review'
   | 'customers'
   | 'sales'
+  | 'gst-summary'
   | 'settings';
 
 const FALLBACK_BRAND = 'Retail POS';
-const COLLAPSED_KEY = 'pos.sidebar.collapsed';
-
-function loadCollapsed(): string[] {
-  try {
-    const raw = localStorage.getItem(COLLAPSED_KEY);
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
-  } catch {
-    return [];
-  }
-}
-
-function IconChevron() {
-  return (
-    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-      <polyline points="6 9 12 15 18 9" />
-    </svg>
-  );
-}
 
 interface AppShellProps {
   view: AppView;
@@ -93,6 +76,14 @@ function IconSettings() {
   );
 }
 
+function IconMenu() {
+  return (
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <line x1="3" y1="6" x2="21" y2="6" /><line x1="3" y1="12" x2="21" y2="12" /><line x1="3" y1="18" x2="21" y2="18" />
+    </svg>
+  );
+}
+
 function IconLogout() {
   return (
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -100,6 +91,20 @@ function IconLogout() {
       <polyline points="16 17 21 12 16 7" /><line x1="21" y1="12" x2="9" y2="12" />
     </svg>
   );
+}
+
+/** Short badge label for a plan code — the trial's DB display name
+ *  ("Trial (14 days)") is too long for the top-bar badge, everything else
+ *  ("1 Month", "3 Months", ...) is already short enough to use as-is. */
+function planBadgeLabel(license: { planCode: string | null; planName: string | null }): string {
+  if (license.planCode === 'TRIAL') return 'TRIAL';
+  return (license.planName ?? license.planCode ?? 'LICENSED').toUpperCase();
+}
+
+function formatClock(date: Date): string {
+  const datePart = date.toLocaleDateString(undefined, { weekday: 'short', day: '2-digit', month: 'short' });
+  const timePart = date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  return `${datePart} ${timePart}`;
 }
 
 function IconPOS() {
@@ -135,19 +140,14 @@ export function AppShell({ view, onNavigate, onLogout, shopName, children }: App
   // a CASHIER even though the API would have served them their own bills.
   const canViewSales = userHasPermission('sales.view');
   const brandName = shopName?.trim() || FALLBACK_BRAND;
-  const [collapsed, setCollapsed] = useState<string[]>(loadCollapsed);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const license = getStoredLicense();
+  const [now, setNow] = useState(() => new Date());
 
-  function toggleSection(title: string) {
-    setCollapsed((current) => {
-      const next = current.includes(title) ? current.filter((t) => t !== title) : [...current, title];
-      try {
-        localStorage.setItem(COLLAPSED_KEY, JSON.stringify(next));
-      } catch {
-        /* storage unavailable — collapse state just won't persist */
-      }
-      return next;
-    });
-  }
+  useEffect(() => {
+    const timer = setInterval(() => setNow(new Date()), 1000);
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     const previousTitle = document.title;
@@ -157,16 +157,35 @@ export function AppShell({ view, onNavigate, onLogout, shopName, children }: App
     };
   }, [brandName]);
 
+  // Closing on every navigation means the drawer never stays open across a
+  // screen switch on mobile — it would otherwise cover the page the user just picked.
+  useEffect(() => {
+    setMobileNavOpen(false);
+  }, [view]);
+
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileNavOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileNavOpen]);
+
   function handleLogout() {
     clearSession();
     onLogout();
+  }
+
+  function isActive(targetView: AppView) {
+    return view === targetView || (targetView === 'purchases' && view === 'purchase-review');
   }
 
   function navBtn(targetView: AppView, icon: ReactNode, label: string) {
     return (
       <button
         type="button"
-        className={view === targetView || (targetView === 'purchases' && view === 'purchase-review') ? 'nav-active' : ''}
+        className={isActive(targetView) ? 'nav-active' : ''}
         onClick={() => onNavigate(targetView)}
       >
         {icon}
@@ -175,31 +194,55 @@ export function AppShell({ view, onNavigate, onLogout, shopName, children }: App
     );
   }
 
-  // A section renders only when at least one of its items is permitted.
-  function section(title: string, items: ReactNode[]) {
-    const visible = items.filter(Boolean);
-    if (visible.length === 0) return null;
-    const isCollapsed = collapsed.includes(title);
+  function topNavBtn(targetView: AppView, icon: ReactNode, label: string) {
     return (
-      <div key={title}>
-        <button
-          type="button"
-          className={`nav-section-toggle${isCollapsed ? ' collapsed' : ''}`}
-          aria-expanded={!isCollapsed}
-          onClick={() => toggleSection(title)}
-        >
-          {title}
-          <IconChevron />
-        </button>
-        {isCollapsed ? null : visible.map((item, i) => <div key={i}>{item}</div>)}
-      </div>
+      <button
+        type="button"
+        className={isActive(targetView) ? 'top-nav-active' : ''}
+        onClick={() => onNavigate(targetView)}
+      >
+        {icon}
+        {label}
+      </button>
     );
   }
 
   return (
     <div className="app-shell">
-      <aside className="app-sidebar">
-        <div className="sidebar-brand">
+      <header className="app-topbar">
+        <button
+          type="button"
+          className="app-topbar-menu-btn"
+          aria-label="Toggle navigation menu"
+          aria-expanded={mobileNavOpen}
+          onClick={() => setMobileNavOpen((open) => !open)}
+        >
+          <IconMenu />
+        </button>
+        <div className="app-topbar-brand">{brandName}</div>
+      </header>
+
+      {mobileNavOpen ? (
+        <nav className="mobile-menu">
+          {canViewReports ? navBtn('dashboard', <IconGrid />, 'Dashboard') : null}
+          {navBtn('pos', <IconPOS />, 'POS Checkout')}
+          {canViewSales ? navBtn('sales', <IconReceipt />, 'Sales') : null}
+          {canViewReports ? navBtn('gst-summary', <IconReceipt />, 'GST Summary') : null}
+          {canViewInventory ? navBtn('inventory', <IconBox />, 'Inventory') : null}
+          {canViewProducts ? navBtn('barcode-labels', <IconBarcode />, 'Barcode Labels') : null}
+          {canImportPurchases ? navBtn('purchases', <IconTruck />, 'Purchase') : null}
+          {canViewCustomers ? navBtn('customers', <IconUsers />, 'Customers') : null}
+          {canManageSettings ? navBtn('settings', <IconSettings />, 'Settings') : null}
+          <div className="mobile-menu-user">{user?.displayName}</div>
+          <button type="button" className="mobile-menu-logout" onClick={handleLogout}>
+            <IconLogout />
+            Log out
+          </button>
+        </nav>
+      ) : null}
+
+      <header className="app-topnav">
+        <div className="app-topnav-brand">
           <div className="sidebar-brand-icon">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z" />
@@ -207,37 +250,35 @@ export function AppShell({ view, onNavigate, onLogout, shopName, children }: App
               <path d="M16 10a4 4 0 0 1-8 0" />
             </svg>
           </div>
-          <div>
-            <div className="sidebar-brand-name">{brandName}</div>
-            <div className="sidebar-brand-sub">{user?.roleName ?? 'Staff'}</div>
-          </div>
+          <div className="app-topnav-brand-name">{brandName}</div>
         </div>
 
-        <nav className="sidebar-nav">
-          {canViewReports ? navBtn('dashboard', <IconGrid />, 'Dashboard') : null}
-          {section('Sales', [
-            navBtn('pos', <IconPOS />, 'POS Checkout'),
-            canViewSales ? navBtn('sales', <IconReceipt />, 'Sales') : null,
-          ])}
-          {section('Inventory', [canViewInventory ? navBtn('inventory', <IconBox />, 'Inventory') : null])}
-          {section('Purchases', [
-            canImportPurchases ? navBtn('purchases', <IconTruck />, 'Import invoice') : null,
-          ])}
-          {section('CRM', [canViewCustomers ? navBtn('customers', <IconUsers />, 'Customers') : null])}
-          {section('Settings', [
-            canManageSettings ? navBtn('settings', <IconSettings />, 'Settings') : null,
-          ])}
+        <nav className="app-topnav-nav">
+          {canViewReports ? topNavBtn('dashboard', <IconGrid />, 'Dashboard') : null}
+          {topNavBtn('pos', <IconPOS />, 'POS Checkout')}
+          {canViewSales ? topNavBtn('sales', <IconReceipt />, 'Sales') : null}
+          {canViewReports ? topNavBtn('gst-summary', <IconReceipt />, 'GST Summary') : null}
+          {canViewInventory ? topNavBtn('inventory', <IconBox />, 'Inventory') : null}
+          {canViewProducts ? topNavBtn('barcode-labels', <IconBarcode />, 'Barcode Labels') : null}
+          {canImportPurchases ? topNavBtn('purchases', <IconTruck />, 'Purchase') : null}
+          {canViewCustomers ? topNavBtn('customers', <IconUsers />, 'Customers') : null}
+          {canManageSettings ? topNavBtn('settings', <IconSettings />, 'Settings') : null}
         </nav>
 
-        <div className="sidebar-user">{user?.displayName}</div>
-
-        <div className="sidebar-footer">
-          <button type="button" onClick={handleLogout}>
+        <div className="app-topnav-right">
+          {license ? (
+            <span className="app-topnav-plan-badge" title={`Expires ${new Date(license.expiresAt).toLocaleDateString()}`}>
+              {planBadgeLabel(license)}
+            </span>
+          ) : null}
+          <span className="app-topnav-clock">{formatClock(now)}</span>
+          <span className="app-topnav-user">{user?.displayName}</span>
+          <button type="button" className="app-topnav-logout" onClick={handleLogout}>
             <IconLogout />
             Log out
           </button>
         </div>
-      </aside>
+      </header>
 
       <main className="app-main">{children}</main>
     </div>

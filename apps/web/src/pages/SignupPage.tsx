@@ -43,6 +43,7 @@ export function SignupPage({ onSignedUp, onBackToLogin }: SignupPageProps) {
           permissions: result.user.permissions,
         },
         { id: result.tenant.id, code: result.tenant.code, displayName: result.tenant.displayName },
+        result.license,
       );
       onSignedUp(result.licenseWarning);
     } catch (err) {
@@ -104,6 +105,8 @@ export function SignupPage({ onSignedUp, onBackToLogin }: SignupPageProps) {
           />
         </label>
 
+        {/* minLength mirrors newPasswordSchema (min 8) in shared-validation. Client-side
+            hint only — the API re-validates and is the real gate. */}
         <label>
           Admin Password
           <input
@@ -113,7 +116,7 @@ export function SignupPage({ onSignedUp, onBackToLogin }: SignupPageProps) {
             autoComplete="new-password"
             disabled={loading}
             required
-            minLength={6}
+            minLength={8}
           />
         </label>
 

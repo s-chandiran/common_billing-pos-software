@@ -11,7 +11,13 @@ import {
   canConfigureIntegrations,
   WhatsappSettingsSection,
 } from '../components/WhatsappSettingsSection.js';
-import { getAccessToken } from '../lib/session.js';
+import { EmailSettingsSection } from '../components/EmailSettingsSection.js';
+import { TerminalsSection } from '../components/TerminalsSection.js';
+import { UsersSection } from '../components/UsersSection.js';
+import { getAccessToken, userHasPermission } from '../lib/session.js';
+import { applyTheme, getStoredTheme, THEMES, type ThemeId } from '../lib/theme.js';
+
+type SettingsTab = 'info' | 'print' | 'whatsapp' | 'email' | 'terminals' | 'users' | 'theme';
 
 interface ShopSettingsPageProps {
   onBack: () => void;
@@ -73,6 +79,8 @@ export function ShopSettingsPage({ onBack, onSaved }: ShopSettingsPageProps) {
   const [logoPreviewUrl, setLogoPreviewUrl] = useState<string | null>(null);
   const [logoFileName, setLogoFileName] = useState<string | null>(null);
   const [uploadingLogo, setUploadingLogo] = useState(false);
+  const [tab, setTab] = useState<SettingsTab>('info');
+  const [theme, setTheme] = useState<ThemeId>(getStoredTheme);
   const logoObjectUrlRef = useRef<string | null>(null);
   const logoInputRef = useRef<HTMLInputElement>(null);
 
@@ -169,6 +177,17 @@ export function ShopSettingsPage({ onBack, onSaved }: ShopSettingsPageProps) {
     }
   }
 
+  const showWhatsapp = canConfigureIntegrations();
+  const tabs: Array<{ id: SettingsTab; label: string }> = [
+    { id: 'info', label: 'Pharmacy Info' },
+    { id: 'print', label: 'Print Header' },
+    ...(showWhatsapp ? [{ id: 'whatsapp' as const, label: 'WhatsApp' }] : []),
+    ...(showWhatsapp ? [{ id: 'email' as const, label: 'Email report' }] : []),
+    ...(userHasPermission('terminals.manage') ? [{ id: 'terminals' as const, label: 'POS Terminals' }] : []),
+    ...(userHasPermission('users.manage') ? [{ id: 'users' as const, label: 'Users' }] : []),
+    { id: 'theme', label: 'Theme' },
+  ];
+
   return (
     <div className="pos-shell">
       <header className="pos-header">
@@ -188,7 +207,30 @@ export function ShopSettingsPage({ onBack, onSaved }: ShopSettingsPageProps) {
           {loading ? (
             <p className="muted">Loading…</p>
           ) : (
+            <>
+            <div className="settings-tabs" role="tablist">
+              {tabs.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === t.id}
+                  className={`settings-tab${tab === t.id ? ' active' : ''}`}
+                  onClick={() => {
+                    setTab(t.id);
+                    setStatus(null);
+                    setError(null);
+                  }}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            {tab === 'info' || tab === 'print' ? (
             <form onSubmit={handleSubmit} className="settings-form">
+              {tab === 'info' ? (
+              <>
               <div className="settings-logo-row">
                 <div className="settings-logo-preview">
                   {logoPreviewUrl ? (
@@ -205,7 +247,7 @@ export function ShopSettingsPage({ onBack, onSaved }: ShopSettingsPageProps) {
                     ref={logoInputRef}
                     className="file-upload-input"
                     type="file"
-                    accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                    accept="image/png,image/jpeg,image/webp"
                     disabled={uploadingLogo}
                     onChange={handleLogoChange}
                   />
@@ -275,6 +317,8 @@ export function ShopSettingsPage({ onBack, onSaved }: ShopSettingsPageProps) {
                 </div>
               </div>
 
+              </>
+              ) : (
               <div className="settings-section">
                 <h3 className="settings-section-title">Print Header</h3>
                 <p className="settings-section-hint">
@@ -414,6 +458,7 @@ export function ShopSettingsPage({ onBack, onSaved }: ShopSettingsPageProps) {
                   </div>
                 </div>
               </div>
+              )}
 
               {status ? <p className="status">{status}</p> : null}
               {error ? <p className="error">{error}</p> : null}
@@ -424,15 +469,59 @@ export function ShopSettingsPage({ onBack, onSaved }: ShopSettingsPageProps) {
                 </button>
               </div>
             </form>
-          )}
+            ) : null}
 
-          {/* Integration credentials live in their own form against their own
-              SUPER_ADMIN-gated endpoints, so this screen never fetches a WhatsApp token
-              for a user who is not allowed to see one. The server enforces the same
-              gate; this check only keeps the section off the page. */}
-          {!loading && settings && canConfigureIntegrations() ? (
-            <WhatsappSettingsSection shopName={settings.name} />
-          ) : null}
+            {/* Integration credentials live in their own form against their own
+                SUPER_ADMIN-gated endpoints, so this screen never fetches a WhatsApp token
+                for a user who is not allowed to see one. The server enforces the same
+                gate; the tab is also hidden when the user lacks it. */}
+            {tab === 'whatsapp' && settings && showWhatsapp ? (
+              <WhatsappSettingsSection shopName={settings.name} />
+            ) : null}
+
+            {tab === 'email' && settings && showWhatsapp ? (
+              <EmailSettingsSection shopName={settings.name} />
+            ) : null}
+
+            {tab === 'terminals' && userHasPermission('terminals.manage') ? <TerminalsSection /> : null}
+
+            {tab === 'users' && userHasPermission('users.manage') ? <UsersSection /> : null}
+
+            {tab === 'theme' ? (
+              <div className="settings-section">
+                <h3 className="settings-section-title">Theme</h3>
+                <p className="settings-section-hint">
+                  Applies to this browser only and is saved immediately.
+                </p>
+                <div className="theme-grid">
+                  {(Object.keys(THEMES) as ThemeId[]).map((id) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className={`theme-card${theme === id ? ' selected' : ''}`}
+                      aria-pressed={theme === id}
+                      onClick={() => {
+                        applyTheme(id);
+                        setTheme(id);
+                      }}
+                    >
+                      <span className="theme-card-swatch">
+                        {THEMES[id].swatch.map((c) => (
+                          <span key={c} style={{ background: c }} />
+                        ))}
+                      </span>
+                      <span className="theme-card-name">
+                        {THEMES[id].label}
+                        {theme === id ? ' ✓' : ''}
+                      </span>
+                      <span className="theme-card-desc">{THEMES[id].description}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+            </>
+          )}
         </section>
       </main>
     </div>

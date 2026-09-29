@@ -1,6 +1,6 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { DomainError } from '@retail-pos/domain-core';
-import { updatePurchaseInvoiceItemsSchema } from '@retail-pos/shared-validation';
+import { confirmPurchaseUploadSchema, updatePurchaseInvoiceItemsSchema } from '@retail-pos/shared-validation';
 import type { DatabaseConnection } from '../infrastructure/database/connection.js';
 import { isSessionRevoked } from '../infrastructure/database/repositories/auth.repository.js';
 import { PurchasesRepository } from '../infrastructure/database/repositories/purchases.repository.js';
@@ -28,6 +28,7 @@ export async function registerPurchasesRoutes(
   db: DatabaseConnection,
   jwtSecret: string,
   uploadDir: string,
+  licenseEnforcementDisabled = false,
 ): Promise<void> {
   const repo = new PurchasesRepository(db.db, db.pool);
   const service = new PurchasesService(repo, uploadDir);
@@ -37,6 +38,7 @@ export async function registerPurchasesRoutes(
     (token) => tokenSigner.verifyAccessToken(token),
     (sessionId) => isSessionRevoked(db.db, sessionId),
     new SqlTenantRepository(db.db),
+    licenseEnforcementDisabled,
   );
 
   const shopId = requireShopId;
@@ -61,10 +63,31 @@ export async function registerPurchasesRoutes(
       try {
         const result = await service.upload({
           shopId: shopId(request),
-          userId: userId(request),
           fileName: file.filename,
           mimeType: file.mimetype,
           buffer,
+        });
+        reply.status(201).send({ success: true, data: result, requestId: request.id });
+      } catch (err) {
+        mapDomainError(err);
+      }
+    },
+  );
+
+  app.post(
+    '/v1/purchases/import/confirm',
+    { preHandler: [...protectedPreHandlers, authorize('purchases.create')] },
+    async (request, reply) => {
+      const uploaded = await readConfirmUpload(request);
+      const body = confirmPurchaseUploadSchema.parse(uploaded.payload);
+      try {
+        const result = await service.confirmUpload({
+          shopId: shopId(request),
+          userId: userId(request),
+          fileName: uploaded.fileName,
+          mimeType: uploaded.mimeType,
+          buffer: uploaded.buffer,
+          body,
         });
         reply.status(201).send({ success: true, data: result, requestId: request.id });
       } catch (err) {
@@ -127,4 +150,48 @@ export async function registerPurchasesRoutes(
       }
     },
   );
+}
+
+async function readConfirmUpload(request: FastifyRequest): Promise<{
+  buffer: Buffer;
+  fileName: string;
+  mimeType: string;
+  payload: unknown;
+}> {
+  let buffer: Buffer | null = null;
+  let fileName = '';
+  let mimeType = '';
+  let payloadRaw: string | null = null;
+
+  for await (const part of request.parts()) {
+    if (part.type === 'file') {
+      if (part.fieldname !== 'file') {
+        part.file.resume();
+        continue;
+      }
+      try {
+        buffer = await part.toBuffer();
+      } catch {
+        throw AppError.validation('PDF must be 10MB or smaller');
+      }
+      fileName = part.filename;
+      mimeType = part.mimetype;
+    } else if (part.fieldname === 'payload') {
+      payloadRaw = String(part.value ?? '');
+    }
+  }
+
+  if (!buffer) {
+    throw AppError.validation('PDF file is required (multipart field "file")');
+  }
+  if (!payloadRaw) {
+    throw AppError.validation('Reviewed invoice is required (multipart field "payload")');
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(payloadRaw) as unknown;
+  } catch {
+    throw AppError.validation('Reviewed invoice payload is not valid JSON');
+  }
+  return { buffer, fileName, mimeType, payload };
 }

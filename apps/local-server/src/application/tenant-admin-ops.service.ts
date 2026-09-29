@@ -5,13 +5,8 @@ import { AppError } from '../shared/errors/app-error.js';
 import type { DbClient } from '../infrastructure/database/connection.js';
 import { runInTransaction, isDuplicateKeyError } from '../infrastructure/database/connection.js';
 import { assertTenantExists } from './tenant-admin.service.js';
-
-/** Roles a vendor admin may hand out when creating a pharmacy's user. Deliberately excludes
- *  role-super-admin (each pharmacy's own full-access admin — created only once, by
- *  provisionTenant()) and role-vendor-admin (the cross-tenant role this whole router runs
- *  under). Accepting any roleId that merely exists in `roles` would let a vendor admin mint
- *  an unexpectedly privileged pharmacy account if the DB ever grows more roles later. */
-const ALLOWED_TENANT_USER_ROLE_IDS = new Set(['role-cashier', 'role-inventory-manager']);
+import { ASSIGNABLE_SHOP_ROLE_IDS } from './assignable-roles.js';
+import { includedUserSeats, usedSeatCountForTenant } from './user-seats.service.js';
 
 export interface TenantUserSummary {
   id: string;
@@ -86,15 +81,17 @@ export interface CreateTenantUserInput {
 }
 
 /** Creates an additional login for one of the tenant's shops. Never lets the caller hand out
- *  role-super-admin or role-vendor-admin (see ALLOWED_TENANT_USER_ROLE_IDS), and verifies the
+ *  role-super-admin or role-vendor-admin (see ASSIGNABLE_SHOP_ROLE_IDS), and verifies the
  *  target shopId actually belongs to tenantId before inserting — a shopId from the request
- *  body is never proof of ownership. */
+ *  body is never proof of ownership. Also enforces the tenant's paid user-seat entitlement
+ *  (user-seats.service.ts) — the vendor portal can raise the entitlement via
+ *  setExtraUserSeats(), but cannot bypass it here. */
 export async function createTenantUser(
   pool: Pool,
   tenantId: string,
   input: CreateTenantUserInput,
 ): Promise<TenantUserSummary> {
-  if (!ALLOWED_TENANT_USER_ROLE_IDS.has(input.roleId)) {
+  if (!ASSIGNABLE_SHOP_ROLE_IDS.has(input.roleId)) {
     throw AppError.validation('Role not assignable via this endpoint');
   }
 
@@ -102,7 +99,9 @@ export async function createTenantUser(
   const passwordHash = await hashPassword(input.password);
 
   return runInTransaction(pool, async (tx) => {
-    const tenant = await tx.get<{ id: string }>('SELECT id FROM tenants WHERE id = ?', tenantId);
+    // FOR UPDATE serializes concurrent creates on the same tenant against the seat check
+    // below, mirroring terminal.service.ts's lockTenant().
+    const tenant = await tx.get<{ id: string }>('SELECT id FROM tenants WHERE id = ? FOR UPDATE', tenantId);
     if (!tenant) {
       throw AppError.notFound('Tenant not found');
     }
@@ -114,6 +113,22 @@ export async function createTenantUser(
     );
     if (!shop) {
       throw AppError.notFound('Shop not found for this tenant');
+    }
+
+    const total = await includedUserSeats(tx, tenantId);
+    const tenantRow = await tx.get<{ extra_user_seats: number }>(
+      'SELECT extra_user_seats FROM tenants WHERE id = ?',
+      tenantId,
+    );
+    const entitlement = total + Number(tenantRow?.extra_user_seats ?? 0);
+    if ((await usedSeatCountForTenant(tx, tenantId)) >= entitlement) {
+      throw new AppError(
+        'USER_SEAT_LIMIT_REACHED',
+        `This pharmacy's plan includes ${entitlement} user${entitlement === 1 ? '' : 's'}. ` +
+          'Grant an additional seat before creating another login.',
+        409,
+        { entitlement },
+      );
     }
 
     const userId = randomUUID();

@@ -3,12 +3,88 @@ import { splitGst } from './gst.js';
 import type {
   CreateSaleRequest,
   FefoAllocator,
+  FefoBatch,
   SaleBuildContext,
   SaleCommitItem,
   SaleCommitMovement,
   SaleCommitPayload,
   SaleLineRequest,
+  SaleProductContext,
 } from './sales.types.js';
+
+/**
+ * The per-tablet prices a client is allowed to submit as `line.unitPricePaise`, resolved
+ * server-side (never trusting whatever price the browser last displayed). Follows the
+ * coherent-set rule: uses the batch's own complete strip/tablet pricing set when present,
+ * otherwise the product's — never mixes a batch price with the product's pack size or
+ * vice versa. When no strip pricing is configured, the only permitted value is the existing
+ * single sellingPricePaise, preserving today's behaviour unchanged.
+ */
+function resolvePermittedUnitPrices(product: SaleProductContext, batch: FefoBatch | undefined): number[] {
+  const coherentBatch = batch != null && batch.unitsPerPack != null;
+  const unitsPerPack = coherentBatch ? batch!.unitsPerPack : product.unitsPerPack;
+  const stripPricePaise = coherentBatch ? batch!.sellingPricePaise : product.sellingPricePaise;
+  const tabletPricePaise = coherentBatch ? batch!.unitSellingPricePaise : product.unitSellingPricePaise;
+
+  if (unitsPerPack == null || unitsPerPack <= 0) {
+    return [stripPricePaise];
+  }
+  const permitted = [Math.round(stripPricePaise / unitsPerPack)];
+  if (tabletPricePaise != null) permitted.push(tabletPricePaise);
+  return permitted;
+}
+
+/**
+ * Resolves the price actually charged for a line, validating any client-submitted override
+ * against the server's own independently-computed permitted prices at commit time — never
+ * against whatever the browser previously fetched. See docs/BUSINESS_RULES.md § strip/tablet
+ * pricing for the full resolution/validation rule and its FEFO multi-batch limitation.
+ */
+/**
+ * Price charged for one base unit (one tablet when strip pricing is set).
+ * `sellingPricePaise` is the whole-strip price, so it must not be multiplied
+ * by a tablet quantity. Prefer the stored per-tablet price; otherwise divide
+ * the strip price by tablets per strip.
+ */
+function defaultChargedUnitPrice(product: SaleProductContext, batch: FefoBatch | undefined): number {
+  const coherentBatch = batch != null && batch.unitsPerPack != null;
+  const unitsPerPack = coherentBatch ? batch.unitsPerPack : product.unitsPerPack;
+  const stripPricePaise = coherentBatch ? batch.sellingPricePaise : product.sellingPricePaise;
+  const tabletPricePaise = coherentBatch ? batch.unitSellingPricePaise : product.unitSellingPricePaise;
+  if (unitsPerPack == null || unitsPerPack <= 0) return stripPricePaise;
+  if (tabletPricePaise != null) return tabletPricePaise;
+  return Math.round(stripPricePaise / unitsPerPack);
+}
+
+function resolveUnitPrice(line: SaleLineRequest, product: SaleProductContext, batch: FefoBatch | undefined): number {
+  const defaultPrice = defaultChargedUnitPrice(product, batch);
+  if (line.unitPricePaise == null) return defaultPrice;
+
+  const permitted = resolvePermittedUnitPrices(product, batch);
+  if (!permitted.includes(line.unitPricePaise)) {
+    throw new DomainError(
+      'VALIDATION_ERROR',
+      `Submitted price for "${product.name}" is not a permitted price for this product.`,
+    );
+  }
+  return line.unitPricePaise;
+}
+
+function cloneBatches(source: Map<string, FefoBatch[]>): Map<string, FefoBatch[]> {
+  const copy = new Map<string, FefoBatch[]>();
+  for (const [productId, batches] of source) {
+    copy.set(
+      productId,
+      batches.map((batch) => ({ ...batch })),
+    );
+  }
+  return copy;
+}
+
+function consumeBatch(batches: FefoBatch[], batchId: string, quantity: number): void {
+  const batch = batches.find((item) => item.id === batchId);
+  if (batch) batch.quantity -= quantity;
+}
 
 export function formatInvoiceNumber(prefix: string, sequenceDate: string, sequenceNumber: number): string {
   const ymd = sequenceDate.replace(/-/g, '');
@@ -24,8 +100,29 @@ export function buildSaleCommit(
 ): SaleCommitPayload {
   const items: SaleCommitItem[] = [];
   const movements: SaleCommitMovement[] = [];
+  // Pinned sticker lines reserve their batch before any FEFO pass, so a normal line
+  // later on the same bill cannot take those units. The working copy is request-local.
+  const workingBatches = cloneBatches(context.batchesByProduct);
+  const pinnedByIndex = new Map<number, SaleCommitItem[]>();
 
-  for (const line of request.items) {
+  for (let index = 0; index < request.items.length; index++) {
+    const line = request.items[index]!;
+    if (!line.batchId) continue;
+    const product = context.products.get(line.productId);
+    if (!product || !product.isActive) {
+      throw new DomainError('NOT_FOUND', `Product not found: ${line.productId}`);
+    }
+    if (!product.isPharmacy) {
+      throw new DomainError('VALIDATION_ERROR', 'A batch can only be pinned on a pharmacy product.');
+    }
+    pinnedByIndex.set(
+      index,
+      buildPinnedLines(line, product, workingBatches.get(product.id) ?? [], context.today, ids.nextItemId),
+    );
+  }
+
+  for (let index = 0; index < request.items.length; index++) {
+    const line = request.items[index]!;
     const product = context.products.get(line.productId);
     if (!product || !product.isActive) {
       throw new DomainError('NOT_FOUND', `Product not found: ${line.productId}`);
@@ -37,7 +134,16 @@ export function buildSaleCommit(
     }
 
     if (product.isPharmacy) {
-      const batchLines = buildPharmacyLines(line, product, context, allocateFefo, ids.nextItemId);
+      const batchLines = line.batchId
+        ? pinnedByIndex.get(index)!
+        : buildPharmacyLines(
+            line,
+            product,
+            workingBatches.get(product.id) ?? [],
+            context.today,
+            allocateFefo,
+            ids.nextItemId,
+          );
       applyLineDiscount(batchLines, discountPaise);
       for (const item of batchLines) {
         const gst = splitGst(item.lineTotalPaise, product.gstRatePercent);
@@ -63,7 +169,7 @@ export function buildSaleCommit(
         );
       }
 
-      const unitPricePaise = line.unitPricePaise ?? product.sellingPricePaise;
+      const unitPricePaise = resolveUnitPrice(line, product, undefined);
       const gross = unitPricePaise * line.quantity;
       if (discountPaise > gross) {
         throw new DomainError('VALIDATION_ERROR', 'Discount exceeds line total');
@@ -115,6 +221,7 @@ export function buildSaleCommit(
     sequenceDate: context.today,
     createdBy: request.createdBy,
     createdAt: ids.createdAt,
+    customerId: request.customerId ?? null,
     notes: request.notes ?? null,
     doctorName: request.doctorName ?? null,
     patientName: request.patientName ?? null,
@@ -132,22 +239,66 @@ export function buildSaleCommit(
   };
 }
 
+function buildPinnedLines(
+  line: SaleLineRequest,
+  product: SaleProductContext,
+  batches: FefoBatch[],
+  today: string,
+  nextItemId: () => string,
+): SaleCommitItem[] {
+  const batch = batches.find((item) => item.id === line.batchId);
+  if (!batch) {
+    throw new DomainError('NOT_FOUND', `Batch not found for "${product.name}".`);
+  }
+  const sellable = batch.expiryDate >= today ? batch.quantity : 0;
+  if (batch.quantity > 0 && sellable === 0) {
+    throw new DomainError(
+      'PRODUCT_EXPIRED',
+      `Batch ${batch.batchNumber} of "${product.name}" is past its expiry date.`,
+    );
+  }
+  if (sellable < line.quantity) {
+    throw new DomainError(
+      'INSUFFICIENT_STOCK',
+      `Insufficient stock for "${product.name}" batch ${batch.batchNumber}: ${line.quantity} requested, ${sellable} available.`,
+    );
+  }
+
+  const unitPricePaise = resolveUnitPrice(line, product, batch);
+  const gross = unitPricePaise * line.quantity;
+  consumeBatch(batches, batch.id, line.quantity);
+  return [
+    {
+      id: nextItemId(),
+      productId: product.id,
+      productName: product.name,
+      batchId: batch.id,
+      batchNumber: batch.batchNumber,
+      expiryDate: batch.expiryDate,
+      hsnCode: product.hsnCode ?? null,
+      packSize: product.packSize ?? null,
+      quantity: line.quantity,
+      unitPricePaise,
+      discountPaise: 0,
+      lineTotalPaise: gross,
+      mrpPaise: batch.mrpPaise * line.quantity,
+      cgstRatePercent: 0,
+      cgstPaise: 0,
+      sgstRatePercent: 0,
+      sgstPaise: 0,
+    },
+  ];
+}
+
 function buildPharmacyLines(
   line: SaleLineRequest,
-  product: {
-    id: string;
-    name: string;
-    sellingPricePaise: number;
-    gstRatePercent: number;
-    hsnCode?: string | null;
-    packSize?: string | null;
-  },
-  context: SaleBuildContext,
+  product: SaleProductContext,
+  batches: FefoBatch[],
+  today: string,
   allocateFefo: FefoAllocator,
   nextItemId: () => string,
 ): SaleCommitItem[] {
-  const batches = context.batchesByProduct.get(product.id) ?? [];
-  const allocations = allocateFefo(batches, line.quantity, context.today);
+  const allocations = allocateFefo(batches, line.quantity, today);
 
   if (allocations.length === 0) {
     // Mirrors allocateFefo's own filter (quantity > 0 && not expired) so the error
@@ -159,7 +310,7 @@ function buildPharmacyLines(
     // a product with 30 good ones — as an expiry problem, which is simply false.
     const hasStock = batches.some((b) => b.quantity > 0);
     const sellableQuantity = batches
-      .filter((b) => b.quantity > 0 && b.expiryDate >= context.today)
+      .filter((b) => b.quantity > 0 && b.expiryDate >= today)
       .reduce((sum, b) => sum + b.quantity, 0);
 
     if (hasStock && sellableQuantity === 0) {
@@ -176,9 +327,13 @@ function buildPharmacyLines(
   }
 
   const batchMap = new Map(batches.map((b) => [b.id, b]));
-  return allocations.map((alloc) => {
+  const lines = allocations.map((alloc) => {
     const batch = batchMap.get(alloc.batchId);
-    const unitPricePaise = line.unitPricePaise ?? batch?.sellingPricePaise ?? product.sellingPricePaise;
+    // Known limitation: FEFO can split one line across batches with different strip/tablet
+    // pricing. A single validated unitPricePaise is applied to every chunk of this line
+    // (from whichever batch produced the price used in permitted-price validation) — see
+    // docs/BUSINESS_RULES.md § strip/tablet pricing for why this is accepted, not solved, here.
+    const unitPricePaise = resolveUnitPrice(line, product, batch);
     const gross = unitPricePaise * alloc.quantity;
 
     return {
@@ -201,6 +356,8 @@ function buildPharmacyLines(
       sgstPaise: 0,
     };
   });
+  for (const alloc of allocations) consumeBatch(batches, alloc.batchId, alloc.quantity);
+  return lines;
 }
 
 function applyLineDiscount(items: SaleCommitItem[], discountPaise: number): void {

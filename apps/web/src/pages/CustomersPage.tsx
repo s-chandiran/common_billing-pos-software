@@ -10,6 +10,8 @@ import {
 } from '../api/pos-api.js';
 import { ApiError } from '../api/client.js';
 import { getAccessToken, userHasPermission } from '../lib/session.js';
+import { CustomerHistoryModal } from '../components/CustomerHistoryModal.js';
+import { TooltipButton } from '../components/TooltipButton.js';
 
 const SEARCH_DEBOUNCE_MS = 250;
 
@@ -63,6 +65,10 @@ function errorMessage(err: unknown, fallback: string): string {
 export function CustomersPage() {
   const token = getAccessToken();
   const canWrite = userHasPermission('customers.create');
+  // History reads GET /v1/sales, which is gated on sales.view.
+  const canViewHistory = userHasPermission('sales.view');
+  const showActions = canWrite || canViewHistory;
+  const [historyTarget, setHistoryTarget] = useState<Customer | null>(null);
 
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [search, setSearch] = useState('');
@@ -181,9 +187,15 @@ export function CustomersPage() {
   }
 
   const formOpen = addOpen || editTarget !== null;
+  // Optional columns stay out of the table when the current result has no
+  // values for them, so a name-and-phone directory is not a row of dashes.
+  const showGender = customers.some((customer) => customer.gender);
+  const showEmail = customers.some((customer) => customer.email);
+  const showAge = customers.some((customer) => customer.age != null);
+  const showAddress = customers.some((customer) => customer.address);
 
   return (
-    <div className="dashboard-page">
+    <div className="dashboard-page customers-page">
       <div className="dashboard-header">
         <div>
           <h2>Customers</h2>
@@ -225,48 +237,98 @@ export function CustomersPage() {
           </p>
         ) : (
           <div className="table-wrap">
-            <table className="dashboard-table catalog-table">
+            <table className="dashboard-table customers-table table-card-mobile">
               <thead>
                 <tr>
-                  <th>Name</th>
-                  <th>Phone</th>
-                  <th>Gender</th>
-                  <th>Email</th>
-                  <th>Age</th>
-                  <th>Address</th>
-                  {canWrite ? <th>Actions</th> : null}
+                  <th className="customer-name">Name</th>
+                  <th className="customer-phone">Phone</th>
+                  {showGender ? <th className="customer-gender">Gender</th> : null}
+                  {showEmail ? <th className="customer-email">Email</th> : null}
+                  {showAge ? <th className="customer-age">Age</th> : null}
+                  {showAddress ? <th className="customer-address">Address</th> : null}
+                  {showActions ? <th className="customer-actions">Actions</th> : null}
                 </tr>
               </thead>
               <tbody>
                 {customers.map((customer) => (
                   <tr key={customer.id}>
-                    <td>{customer.name}</td>
-                    <td>{customer.phone ?? '—'}</td>
-                    <td>{customer.gender ? GENDER_LABELS[customer.gender] : '—'}</td>
-                    <td>{customer.email ?? '—'}</td>
-                    <td>{customer.age ?? '—'}</td>
-                    <td>{customer.address ?? '—'}</td>
-                    {canWrite ? (
-                      <td>
+                    <td className="customer-name" data-label="Name">
+                      {customer.name}
+                    </td>
+                    <td
+                      className={customer.phone ? 'customer-phone' : 'customer-phone customer-blank'}
+                      data-label="Phone"
+                    >
+                      {customer.phone ?? '—'}
+                    </td>
+                    {showGender ? (
+                      <td
+                        className={customer.gender ? 'customer-gender' : 'customer-gender customer-blank'}
+                        data-label="Gender"
+                      >
+                        {customer.gender ? GENDER_LABELS[customer.gender] : '—'}
+                      </td>
+                    ) : null}
+                    {showEmail ? (
+                      <td
+                        className={customer.email ? 'customer-email' : 'customer-email customer-blank'}
+                        data-label="Email"
+                      >
+                        {customer.email ?? '—'}
+                      </td>
+                    ) : null}
+                    {showAge ? (
+                      <td
+                        className={customer.age != null ? 'customer-age' : 'customer-age customer-blank'}
+                        data-label="Age"
+                      >
+                        {customer.age ?? '—'}
+                      </td>
+                    ) : null}
+                    {showAddress ? (
+                      <td
+                        className={customer.address ? 'customer-address' : 'customer-address customer-blank'}
+                        data-label="Address"
+                      >
+                        {customer.address ?? '—'}
+                      </td>
+                    ) : null}
+                    {showActions ? (
+                      <td className="customer-actions" data-label="Actions">
                         <div className="row-actions">
-                          <button
-                            type="button"
-                            className="ghost icon-btn"
-                            title="Edit customer"
-                            aria-label={`Edit ${customer.name}`}
-                            onClick={() => openEdit(customer)}
-                          >
-                            ✎
-                          </button>
-                          <button
-                            type="button"
-                            className="ghost icon-btn danger"
-                            title="Remove customer"
-                            aria-label={`Remove ${customer.name}`}
-                            onClick={() => void handleDelete(customer)}
-                          >
-                            🗑
-                          </button>
+                          {canViewHistory ? (
+                            <TooltipButton
+                              type="button"
+                              className="ghost"
+                              tooltip="Purchase history"
+                              aria-label={`Purchase history for ${customer.name}`}
+                              onClick={() => setHistoryTarget(customer)}
+                            >
+                              History
+                            </TooltipButton>
+                          ) : null}
+                          {canWrite ? (
+                            <>
+                              <TooltipButton
+                                type="button"
+                                className="ghost icon-btn"
+                                tooltip="Edit customer"
+                                aria-label={`Edit ${customer.name}`}
+                                onClick={() => openEdit(customer)}
+                              >
+                                ✎
+                              </TooltipButton>
+                              <TooltipButton
+                                type="button"
+                                className="ghost icon-btn danger"
+                                tooltip="Remove customer"
+                                aria-label={`Remove ${customer.name}`}
+                                onClick={() => void handleDelete(customer)}
+                              >
+                                🗑
+                              </TooltipButton>
+                            </>
+                          ) : null}
                         </div>
                       </td>
                     ) : null}
@@ -285,12 +347,12 @@ export function CustomersPage() {
           aria-modal="true"
           aria-label={editTarget ? 'Edit customer' : 'Add customer'}
         >
-          <div className="modal">
+          <div className="modal modal-wide">
             <div className="modal-header-row">
               <h3>{editTarget ? 'Edit customer' : 'Add customer'}</h3>
-              <button type="button" className="ghost" onClick={closeForms} aria-label="Close">
+              <TooltipButton type="button" className="ghost icon-btn" tooltip="Close" onClick={closeForms}>
                 ✕
-              </button>
+              </TooltipButton>
             </div>
             <form className="product-form" onSubmit={handleSubmit}>
               <label>
@@ -312,37 +374,39 @@ export function CustomersPage() {
                   disabled={saving}
                 />
               </label>
-              <label>
-                Gender
-                <select
-                  value={form.gender}
-                  onChange={(e) => setForm({ ...form, gender: e.target.value as GenderCode | '' })}
-                  disabled={saving}
-                >
-                  <option value="">—</option>
-                  <option value="M">Male</option>
-                  <option value="F">Female</option>
-                  <option value="O">Other</option>
-                </select>
-              </label>
+              <div className="form-row-2">
+                <label>
+                  Gender
+                  <select
+                    value={form.gender}
+                    onChange={(e) => setForm({ ...form, gender: e.target.value as GenderCode | '' })}
+                    disabled={saving}
+                  >
+                    <option value="">—</option>
+                    <option value="M">Male</option>
+                    <option value="F">Female</option>
+                    <option value="O">Other</option>
+                  </select>
+                </label>
+                <label>
+                  Age
+                  <input
+                    type="number"
+                    min="0"
+                    max="150"
+                    step="1"
+                    value={form.age}
+                    onChange={(e) => setForm({ ...form, age: e.target.value })}
+                    disabled={saving}
+                  />
+                </label>
+              </div>
               <label>
                 Email
                 <input
                   type="email"
                   value={form.email}
                   onChange={(e) => setForm({ ...form, email: e.target.value })}
-                  disabled={saving}
-                />
-              </label>
-              <label>
-                Age
-                <input
-                  type="number"
-                  min="0"
-                  max="150"
-                  step="1"
-                  value={form.age}
-                  onChange={(e) => setForm({ ...form, age: e.target.value })}
                   disabled={saving}
                 />
               </label>
@@ -361,6 +425,10 @@ export function CustomersPage() {
             </form>
           </div>
         </div>
+      ) : null}
+
+      {historyTarget ? (
+        <CustomerHistoryModal customer={historyTarget} onClose={() => setHistoryTarget(null)} />
       ) : null}
     </div>
   );

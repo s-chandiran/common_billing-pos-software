@@ -45,9 +45,26 @@ export const SETTING_DEFS: Record<string, SettingDef> = {
 
   'notifications.on_sale_completed': { type: 'bool', default: true },
   'notifications.min_total_paise': { type: 'int', default: 0 },
+
+  // Daily sales email to the pharmacy's MD. Credentials are per shop, same rule as
+  // WhatsApp: no environment fallback. `smtp_verified` and `md_verified` are written
+  // only by the test-connection and test-email routes — they are not in the client
+  // patch schema, so a caller cannot mark an address verified without a real send.
+  'email.report_enabled': { type: 'bool', default: false },
+  'email.report_hour': { type: 'int', default: 21 },
+  'email.smtp_host': { type: 'string' },
+  'email.smtp_port': { type: 'int', default: 587 },
+  'email.smtp_secure': { type: 'bool', default: false },
+  'email.smtp_user': { type: 'string' },
+  'email.smtp_password': { type: 'string', secret: true },
+  'email.from_address': { type: 'string' },
+  'email.from_name': { type: 'string' },
+  'email.md_recipient': { type: 'string' },
+  'email.smtp_verified': { type: 'bool', default: false },
+  'email.md_verified': { type: 'bool', default: false },
 };
 
-export const GROUPS = ['whatsapp', 'notifications'] as const;
+export const GROUPS = ['whatsapp', 'notifications', 'email'] as const;
 export type SettingGroup = (typeof GROUPS)[number];
 
 export function isGroup(value: string): value is SettingGroup {

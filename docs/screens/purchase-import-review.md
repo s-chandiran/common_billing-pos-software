@@ -7,11 +7,13 @@ then confirm — which creates products and batches.
 
 ## Entry and exit
 
-- `AppView = 'purchase-review'`, and only renders when `App` holds an `importId`
-  ([App.tsx:92](../../apps/web/src/App.tsx:92)) — it is reachable only by completing an upload on
-  [Import invoice](purchase-import.md).
-- **Back** returns to the upload screen. There is no other exit; confirming keeps you here, with a
-  **Print QR labels** button available for whoever needs to print pack labels.
+- `AppView = 'purchase-review'`. It renders when `App` holds either a pending upload (parsed view
+  + original `File`, not yet stored) or a `savedImportId` for an invoice already in the database.
+  Reachable from [Import invoice](purchase-import.md) after a successful parse, or by opening a
+  history row.
+- **Back**, or any sidebar navigation, returns to another screen and drops the pending bill.
+  Nothing is deleted on the server, because a pending bill was never written. Confirming keeps you
+  here, with a **Print QR labels** button available for whoever needs to print pack labels.
 
 ## Permissions
 
@@ -22,16 +24,18 @@ then confirm — which creates products and batches.
 
 | Action | Call |
 | --- | --- |
-| Mount | `GET /v1/purchases/import/:id` → `PurchaseInvoiceView` |
-| Save draft | `PUT /v1/purchases/import/:id/items` with the full `PurchaseItemPatch[]` |
-| Confirm import | `PUT .../items` (persist first), then `POST .../confirm`, then re-`GET` |
+| Mount, pending upload | No request. The parsed `PurchaseInvoiceView` is already in memory. |
+| Mount, stored invoice | `GET /v1/purchases/import/:id` → `PurchaseInvoiceView` |
+| Save draft | Shown only for a stored `REVIEW` invoice. `PUT /v1/purchases/import/:id/items` with the full `PurchaseItemPatch[]`. A pending upload has no Save draft button. |
+| Confirm import, pending upload | `POST /v1/purchases/import/confirm` (multipart `file` + JSON `payload` of the reviewed bill), then `GET` the new id. This is the only write. |
+| Confirm import, stored invoice | `PUT .../items` (persist first), then `POST /v1/purchases/import/:id/confirm`, then re-`GET` |
 
-Every save sends **all** rows, not a delta.
+Every save or confirm sends **all** rows, not a delta.
 
 ## UI structure
 
-- Header: supplier · bill no · bill date · grand total, with **Back**, **Save draft**,
-  **Confirm import** (the last two hidden once status is `CONFIRMED`), and a **Print QR labels**
+- Header: supplier · bill no · bill date · grand total, with **Back**, **Save draft** (stored
+  drafts only), **Confirm import** (both hidden once status is `CONFIRMED`), and a **Print QR labels**
   toggle button (shown once confirmed, only if any row created a barcoded product).
 - Amber banner of `invoice.validationWarnings`, when any.
 - Explanatory paragraph + a "why Confirm is disabled" line.
@@ -39,66 +43,200 @@ Every save sends **all** rows, not a delta.
   invoice is confirmed and at least one row created a product. Not shown automatically, so the
   review table is the first thing visible right after confirming. Toggling hides it again, and it
   resets to hidden whenever a different invoice is loaded or the same one is re-confirmed.
-- 25-column review table, 10 rows per page, with a totals footer (`quantity`, amount, taxable,
-  CGST, SGST, total, plus an "N rows (X OK, Y review)" label) and prev/next pagination.
+- Review table, 10 rows per page, with a totals footer (`quantity`, purchase total, sales total,
+  profit, plus an "N rows (X OK, Y review)" label) and prev/next pagination. Imported invoice
+  figures that are not needed to price the line sit in a per-row **Invoice details** accordion,
+  closed by default.
 
-Per-row columns: S No, HSN, Product Name, **SKU**, **Pack**, **GST %**, **Pharmacy**, Batch No.,
-Exp. Date, MRP (Pack), Sale Rate, Quantity, Purchase Unit, Base Unit, Pack Size, Purchase Cost,
-Amount, Taxable Amount, CGST %, CGST Amount, SGST %, SGST Amount, Total, Status, Actions.
+Always-visible columns: Product Name, **Match**, Batch No., Exp. Date, Quantity, **Tablets / strip**,
+Purchase Unit, Base Unit, Sale Rate, **Tablet Price**, Purchase Cost, **Purchase total** (the
+invoice line total, tax included), **Sales total**, **Profit**, Status, Actions. Six more columns
+(Barcode, Free, Scheme, Sch %, Disc %, Margin) can be shown or hidden per browser via the
+**Columns** button — see "Manual line entry" below.
 
-The four bolded columns are the **catalog snapshot** (`productSku`, `productPackLabel`,
+**Match** shows how the row's product name resolved against the shop's catalog:
+- One existing product with that name → `Matched: <product name>`, read-only. Confirm will add
+  stock to that product, not create a new one.
+- No existing product with that name → `New product`, read-only. Confirm creates it.
+- **More than one** existing product shares that name → a required `<select>` listing every
+  candidate plus an **Add as new product** option. Confirm is blocked until every such row is
+  resolved (see "Confirm is gated" below). Picking a candidate sets that row to match the chosen
+  product; picking "Add as new product" creates a new one anyway.
+
+**Invoice details** (one control per row) shows S No, HSN, MRP, Pack Size, Amount, Taxable Amount,
+CGST %, CGST Amount, SGST %, SGST Amount, and — when any row has them — the catalog snapshot
+fields **SKU**, **Pack**, **GST %**, **Pharmacy**. Those fields stay editable when Edit or Edit
+price is on. Opening details does not change what Confirm sends.
+
+The four catalog-snapshot fields (`productSku`, `productPackLabel`,
 `productGstRatePercent`, `productIsPharmacy`), copied server-side from the linked `products` row
-when `product_id` is set. They are read-only in every row state — never editable, because they
-record what the catalog said at import time rather than what the reviewer wants.
+when `product_id` is set, stay out of Invoice details whenever every row on the
+invoice is still blank for all four — which today is always, since every row is imported as a NEW
+product (see below) and the snapshot only fills in after Confirm. They appear inside Invoice details
+once any row has snapshot data (e.g. after Confirm, or once matching-to-existing-
+products ships). They stay read-only — they record what the
+catalog said, not what the reviewer wants. The API returns four more snapshot fields the screen
+does not show (`productCategoryId`, `productSellingPricePaise`, `productIsActive`,
+`productHsnCode`, `productCatalogName`, and the `barcodeId` / `qrcodeId` code links added in
+migration `023`). `qrcodeId` is always `null` —
+`product_qrcodes` exists but nothing writes it yet.
 
-**Known gap:** because `withImportDefaults` blanks `productId` on every load and every save (see
-below), these four cells show `—` for the whole review stage. They only fill in after **Confirm**
-creates the product and the page re-fetches. That is a consequence of the deferred-matching
-decision, not of the snapshot itself — once matching is re-enabled the columns populate during
-review too. The API returns four more snapshot fields the table does not show
-(`productCategoryId`, `productSellingPricePaise`, `productIsActive`, `productHsnCode`,
-`productCatalogName`, and the `barcodeId` / `qrcodeId` code links added in migration `023`); the
-table is already wide, so they stay API-only. `qrcodeId` is always `null` — `product_qrcodes`
-exists but nothing writes it yet.
+**Tablets / strip** is shown for a row whose Purchase Unit is `STRIP` and Base Unit is `TABLET`.
+It defaults to **10** (the common strip size) when the PDF didn't already supply a value, so the
+row is import-ready without a manual edit. The reviewer can still type a different value (12, 20,
+or any whole number ≥ 1) before Confirm; whatever is in the field at Confirm is what gets imported.
+The cell shows the conversion, for example `10 × 12 = 120 tablets`. That number is `packSize`. Pack Size inside Invoice details shows the same number and is not a second input. Purchase Cost, Amount,
+taxable, and GST stay as imported. Under Purchase Cost the screen shows the derived per-tablet
+cost (`amount ÷ tablet quantity`) and does not write it back into Amount or Purchase Cost.
+Choosing STRIP and TABLET on a row that still holds the default pack size of `1` (i.e. it wasn't
+already a strip row) resets the field to the strip default `10`, not to empty.
+
+**"Sale Rate is per: Strip / Tablet" toggle on a strip row.** The PDF never states which
+convention the vendor used, so the reviewer picks it per row via two small buttons next to Sale
+Rate — defaults to **per strip** (matches every real invoice seen so far). With **per strip**
+chosen, a Sale Rate of ₹5.90 for a 10-tablet strip derives Tablet Price = ₹0.59; with **per
+tablet** chosen (the screen's previous, unconditional behavior), Sale Rate ₹5.90 stays the tablet
+price directly and the whole-strip price becomes ₹5.90 × 10. Tablet Price is always directly
+editable regardless of the toggle, and a manual edit there always wins over the derivation. See
+`docs/BUSINESS_RULES.md` § Strip/tablet pricing.
+
+**Tablet Price** on every other (non-strip) row still displays `Sale Rate ÷ Pack Size` as a
+live-computed placeholder until the reviewer edits it via **Edit price**.
+
+**Purchase total** is the invoice line total already stored on the row (`totalPaise`, tax
+included). **Sales total** is what that line sells for at the Sale Rate on the row: per-tablet
+rate × tablets (`quantity × tablets per strip`) on a strip row, otherwise sale rate × quantity.
+A strip row with no tablets-per-strip yet shows `—`. **Profit** is sales total minus purchase
+total, in rupees. The footer sums all three. Changing Sale Rate, quantity, or tablets per strip
+updates Sales total and Profit immediately. These two columns are display-only and are not sent
+to the API.
+
+## Manual line entry (migration 039 + 040)
+
+- **"+ New medicine"** (panel header, next to Columns, hidden once `CONFIRMED`) appends a blank row and opens it for
+  editing immediately, reusing the existing Edit/Edit price machinery rather than a separate mode.
+  The line grid is wider than the screen and scrolls sideways inside the panel; the header (and this
+  button) stay in view. No scaffolding existed for this before; every row previously came only from the parsed PDF.
+  A manual row starts `matchStatus: 'NEW'`, `parseStatus: 'OK'`, and must satisfy the same
+  `rowReady()` gate as any PDF row before Confirm enables (batch, expiry, pack size, purchase cost,
+  selling price).
+- **Product Name** on a manual row is a typeahead (`MedicineAutocomplete`, reusing the same
+  debounced `searchProducts()` + keyboard-nav pattern as POS Checkout's product search — no second
+  search implementation). Selecting a suggestion resolves the row to that product (`MATCHED`,
+  pre-filling MRP/GST %/pack size); leaving free-typed text with no selection keeps it `NEW`,
+  identical to an unmatched PDF row.
+- **Barcode** column (optional, see Columns below): editable only for a `matchStatus: 'NEW'` row —
+  overrides the auto-generated EAN13 at Confirm. Rejected with a named error if it collides with an
+  existing barcode in the shop. A `MATCHED` row always keeps its existing product's barcode; this
+  field is ignored for it. Stored on `purchase_invoice_items.barcode_value` so it survives between
+  Save draft and a later Confirm (two separate requests) on the saved-draft path.
+- **Free / Scheme / Sch % / Disc %** (optional columns): recorded on the row
+  (`purchase_invoice_items.free_qty/scheme/scheme_percent/discount_percent`) but **never fed into
+  Purchase Cost or Selling Price arithmetic** — the reviewer still sets Purchase Cost directly,
+  exactly as before this feature. A scheme/discount pricing engine (redistributing cost across
+  quantity, "Free qty extra" vs "Less on amount") is explicitly out of scope here.
+- **Margin** (optional column): `(sellingPricePaise − purchaseCostPaise) / sellingPricePaise`,
+  computed and displayed only, same rule as the existing Profit column — never sent to the server.
+- **"Flat rate + GST" / "Net rate (incl. GST)" toggle**, shown under Purchase Cost while Edit price
+  is on: purely how the typed Purchase Cost is interpreted, mirroring the existing per-row
+  Sale-Rate-unit toggle. "Net rate" divides the typed amount by `1 + (CGST %+SGST %)/100` before
+  storing it in `purchaseCostPaise`; switching the toggle re-interprets whatever is already typed,
+  it never silently changes the charged amount. Not a stored field.
+- **Columns button** (panel header) shows a checklist for Barcode/Free/Scheme/Sch %/Disc %/Margin,
+  persisted to `localStorage['pos.purchaseReview.columns']` — a per-browser UI convenience, not
+  shared state (same pattern as the Theme picker, `apps/web/src/lib/theme.ts`). MRP, HSN, and Sale
+  Rate are deliberately **not** toggleable columns — they already live in the Invoice details
+  accordion, and a second top-level edit point for the same field would be a correctness risk.
+- **Saved-draft manual add**: `PUT /v1/purchases/import/:id/items` now accepts a submitted item
+  whose `id` the invoice doesn't already have — it's inserted (server-assigns the next `sNo`) rather
+  than rejected with `Unknown item <id>`, which is what happened before this feature. Both the
+  insert and the existing patches happen in one transaction (`addAndUpdateItems()` in
+  `purchases.repository.ts`).
+- **Pending-upload manual add**: `POST /v1/purchases/import/confirm` used to require the submitted
+  `sNo` set to exactly equal the PDF-parsed set. It now only requires every parsed `sNo` to still be
+  present (no silently dropped PDF line) — extra `sNo` values are allowed and are the manually-added
+  lines (`isManual: true` on the resulting row).
+
+## Whole-invoice totals footer (migration 040)
+
+Below the item grid (hidden once `CONFIRMED`): **Goods** (sum of line amounts), **Bill Discount**
+(editable, whole-invoice), **Taxable**, **GST** (CGST+SGST), **Round off** (derived, never stored:
+`Net amount − (grandTotal − Bill Discount)`), and **Total printed on the bill** (editable, defaults
+to `grandTotal − Bill Discount` rounded to the nearest rupee until the reviewer types into it
+directly — tracked with a `netAmountTouched` flag so an edited Bill Discount never clobbers a manual
+override). Both editable values persist to `purchase_invoices.bill_discount_paise` /
+`net_amount_paise` via the same `PUT .../items` call as the item edits (and via
+`POST /v1/purchases/import/confirm`'s `invoice` object for the pending-upload path). **Known
+limitation**: Goods/Taxable/GST are summed from each row's `amountPaise`/`taxablePaise`/
+`cgstPaise`/`sgstPaise`, which — same as the existing per-row Purchase total column — are **not**
+live-recalculated from Purchase Cost/Quantity edits (see "Amount/taxable/CGST/SGST amounts are
+display-only" below); a manual row in particular starts at 0 for all four and stays there unless a
+future change recomputes them.
 
 ## Business rules and behaviour
 
-- **Every row is imported as a NEW product.** `withImportDefaults` forcibly sets
-  `matchStatus: 'NEW'`, `productId: null`, `matchedProduct: null` on load *and* after every save
-  ([:45](../../apps/web/src/pages/purchases/PurchaseImportReviewPage.tsx:45)). The API's matching
-  result (`MATCHED` / `UNMATCHED` / candidates) is fetched but deliberately discarded — matching to
-  existing products is an explicitly deferred task, called out in the on-screen copy and in the
-  code comment at [:19](../../apps/web/src/pages/purchases/PurchaseImportReviewPage.tsx:19).
+- **A row's product match comes from the backend and is trusted, not defaulted away.**
+  `withImportDefaults` only fills in the purely cosmetic phase-1 defaults below; it leaves
+  `matchStatus`/`productId`/`matchedProduct` as the API computed them
+  ([PurchaseImportReviewPage.tsx](../../apps/web/src/pages/purchases/PurchaseImportReviewPage.tsx)),
+  except that a name with **zero** existing candidates is defaulted straight to `NEW` (there is only
+  one possible answer, no need to make the reviewer confirm it). A name matching **exactly one**
+  existing product arrives as `MATCHED` and is shown read-only. A name matching **two or more**
+  existing products arrives as `UNMATCHED` with `matchCandidates` populated, and the Match column
+  renders a required picker — see above. This replaced an earlier "Phase 1" behavior that forced
+  every row to `NEW` regardless of what the backend found, which meant re-importing an invoice for
+  a product that already existed created a duplicate product every time instead of adding to its
+  stock.
 - **Phase-1 defaults** fill the fields the UI does not expose:
-  `purchaseUnit = 'UNIT'`, `baseUnit = 'UNIT'`, `packSize = 1` (when null),
-  `sellingPricePaise = mrpPaise` (when null), `baseQuantity = quantity × packSize`.
-  **Selling price therefore defaults to MRP**, i.e. zero margin unless corrected later in
-  Inventory.
-- **Review rows sort to the top.** `REVIEW_REQUIRED` before `OK`, S.No order within each group, so
-  problems land on page 1 instead of being buried
-  ([:152](../../apps/web/src/pages/purchases/PurchaseImportReviewPage.tsx:152)).
-- **Two levels of editability:**
-  - *Row edit* (**Edit** → **Done**) unlocks HSN, name, MRP, sale rate, quantity, purchase unit,
-    base unit, pack size, purchase cost, CGST %, SGST %, batch and expiry. Purchase unit and base
-    unit are `<select>`s constrained to `PurchaseUnit` (`STRIP`, `BOTTLE`, `BOX`, `TUBE`, `SACHET`,
-    `UNIT`) and `PurchaseBaseUnit` (`TABLET`, `ML`, `G`, `CAPSULE`, `UNIT`) respectively, so they
-    can never hold a free-text/invalid value. Editing quantity or pack size recomputes
+  `purchaseUnit = 'STRIP'`, `baseUnit = 'TABLET'` (every row defaults to strip/tablet pricing,
+  since this pharmacy sells almost everything by the strip — previously `'UNIT'`/`'UNIT'`),
+  `packSize` defaults to `10` on a strip/tablet row (never the `1` placeholder used elsewhere),
+  editable via **Tablets / strip** to any other whole number, `sellingPricePaise = mrpPaise`
+  (when null), `baseQuantity = quantity × packSize`. **Selling price therefore defaults to MRP**, i.e. zero margin unless corrected later
+  in Inventory. A row can still be switched to a different Purchase Unit/Base Unit manually.
+  **The derived strip price never exceeds MRP.** On a strip/tablet row, once tablets-per-strip and
+  a tablet price are entered, the computed strip price (`tablet price × tablets per strip`) is
+  clamped down to MRP if it would otherwise exceed it — only the strip amount is capped, the
+  tablet price stays exactly what was typed. The server enforces the same ceiling independently
+  (`updatePurchaseInvoiceItemSchema` rejects `sellingPricePaise > mrpPaise`), so this can't be
+  bypassed by calling the API directly.
+- **Rows that still block Confirm sort to the top.** `needsAttention(item)` — `REVIEW_REQUIRED`
+  parse, an unresolved (`UNMATCHED`) product match, or a row failing `rowReady()` (missing/invalid
+  batch, expiry, unit, or price) — sorts before everything else, S.No order preserved within each
+  group, so any row the reviewer still has to act on lands on page 1 instead of being buried among
+  clean rows further down the list. Previously only `REVIEW_REQUIRED` sorted up, so an ambiguous
+  match on an otherwise `OK`-parsed row (the "2 unresolved" case) could sit on a later page with no
+  way to find it except scrolling/paging through every row
+  ([:319](../../apps/web/src/pages/purchases/PurchaseImportReviewPage.tsx:319)).
+- **Two independent per-row actions, each with its own edit state:**
+  - **Edit price** (→ **Done**) unlocks Sale Rate, Tablet Price, and Purchase Cost on the row, and MRP inside Invoice details. Focusing a box that shows `0.00` clears it so the next digit replaces the zero. Leaving the box empty stores `0` and shows `0.00` again. Any other amount stays in the box when focused.
+  - **Edit** (→ **Done**) unlocks Product Name, Quantity, Purchase Unit, Base Unit, and batch and expiry on the row. HSN, Pack Size (read-only on a strip row — Tablets / strip is the input), CGST %, and SGST % are inside Invoice details. **Tablets / strip** is editable on a strip row without opening Edit, while the invoice is still `REVIEW`. Purchase unit and base unit are `<select>`s
+    constrained to `PurchaseUnit` (`STRIP`, `BOTTLE`, `BOX`, `TUBE`, `SACHET`, `UNIT`) and
+    `PurchaseBaseUnit` (`TABLET`, `ML`, `G`, `CAPSULE`, `UNIT`) respectively, so they can never
+    hold a free-text/invalid value. Editing quantity or pack size recomputes
     `baseQuantity = quantity × packSize` client-side, same as the load-time default.
-  - *Batch and expiry stay editable on a `REVIEW_REQUIRED` row even outside edit mode* — the parsed
-    value is missing or impossible (e.g. `30-02-2028`), so manual correction is the only route to
-    acceptance ([:101](../../apps/web/src/pages/purchases/PurchaseImportReviewPage.tsx:101)).
+  - The two actions toggle independently — either, both, or neither can be open on a row at once.
+  - *Batch and expiry stay editable on a `REVIEW_REQUIRED` row even with neither action open* —
+    the parsed value is missing or impossible (e.g. `30-02-2028`), so manual correction is the
+    only route to acceptance ([:101](../../apps/web/src/pages/purchases/PurchaseImportReviewPage.tsx:101)).
 - **Accept checkbox** flips a row's `parseStatus` to `OK`. It is disabled until the row has a
   usable batch and expiry, so a bad row cannot be waved through.
   - *Usable batch* = non-empty and not the literal `UNKNOWN`.
   - *Usable expiry* = matches `YYYY-MM-DD` and is neither `1970-01-01` nor `0000-00-00`.
-- **Confirm is gated** on `status === 'REVIEW'` **and** zero `REVIEW_REQUIRED` rows **and**
-  `rowReady()` for every row — which additionally requires purchase unit, base unit, `packSize > 0`,
-  a non-null `purchaseCostPaise` and a non-null `sellingPricePaise`
-  ([:60](../../apps/web/src/pages/purchases/PurchaseImportReviewPage.tsx:60)).
-- **Confirm does not add stock.** The success message says so explicitly: it creates products and
-  batches only, and stock must be recorded separately.
-- Editing is re-locked after Save draft or Confirm (`editingIds` is reset and the state is
-  re-hydrated from the server response).
+- **Confirm is gated** on `status === 'REVIEW'` **and** zero `REVIEW_REQUIRED` rows **and** zero
+  unresolved (`UNMATCHED`) product matches **and** `rowReady()` for every row — which additionally
+  requires purchase unit, base unit, `packSize > 0` (for a strip row, the default or typed
+  tablets-per-strip — defaulting to 10 means a strip row no longer blocks Confirm by itself),
+  a non-null `purchaseCostPaise` and a non-null `sellingPricePaise`. The backend enforces the match
+  requirement independently: a submission with any row still `UNMATCHED`, or a `MATCHED` row whose
+  `productId` isn't one of this shop's own products, is rejected — the UI gate is a convenience, not
+  the only check.
+- **Confirm adds stock as tablets.** A strip row stocks `quantity × tablets per strip`. The line
+  purchase amount is unchanged; unit cost is that amount divided by the tablet count. The stored
+  sale price of one tablet is the sale rate set on the row, and the strip price is that times
+  tablets per strip.
+- Editing is re-locked after Save draft or Confirm (both `editingIds` and `editingPriceIds` are
+  reset and the state is re-hydrated from the server response).
 - **Amount/taxable/CGST/SGST amounts are display-only.** Editing MRP, sale rate, quantity or a GST
   percentage does **not** recompute them client-side — the footer totals will disagree with the
   edited row until the server recalculates on save.
@@ -120,9 +258,18 @@ exists but nothing writes it yet.
 
 ## Known gaps
 
-- **No product matching UI** — the single biggest gap. `matchCandidates` are fetched and thrown
-  away, so re-importing a supplier's invoice creates duplicate products every time.
-- Client-side totals do not track edits (see above).
-- No row delete/skip: the `SKIPPED` match status exists in the type but has no UI.
+- **A merge before this fix shipped can still leave duplicate products in the catalog.** The
+  picker stops *new* duplicates; it does not retroactively fix products that were already
+  duplicated by earlier imports. Run `npm run fix:duplicate-products -- --shop <id>` (inside
+  `apps/local-server`) to consolidate those — see its header comment for what it does and does not
+  touch.
+- Client-side totals do not track edits (see above) — this also applies to a manually-added row's
+  contribution to the whole-invoice footer (Goods/Taxable/GST), which stays at 0 unless a future
+  change recomputes line amounts live.
+- No row delete/skip: the `SKIPPED` match status exists in the type but has no UI. A manually-added
+  row can't be removed once added — the reviewer must set an unusable batch/expiry to keep Confirm
+  blocked, or abandon the whole draft.
 - No way to reopen or re-list a confirmed import later.
 - Pagination is fixed at 10 rows with no page-size control.
+- Scheme/Sch %/Disc %/Free Qty are recorded but never computed into pricing — see "Manual line
+  entry" above.

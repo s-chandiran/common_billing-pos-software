@@ -5,6 +5,8 @@ import {
   issueLicenseSchema,
   renewLicenseSchema,
   resetTenantUserPasswordSchema,
+  setTerminalEntitlementSchema,
+  setUserSeatEntitlementSchema,
   setTenantActiveSchema,
   tenantListQuerySchema,
 } from '@retail-pos/shared-validation';
@@ -28,6 +30,12 @@ import {
   listTenantUsers,
   resetTenantUserPassword,
 } from '../application/tenant-admin-ops.service.js';
+import {
+  getTenantTerminals,
+  revokeTenantTerminal,
+  setExtraTerminals,
+} from '../application/terminal.service.js';
+import { getTenantUserSeats, setExtraUserSeats } from '../application/user-seats.service.js';
 import { hashPassword } from '../infrastructure/auth/password.js';
 import { AppError } from '../shared/errors/app-error.js';
 import { authorizeExact, createAuthenticateMiddleware } from '../shared/middleware/auth.middleware.js';
@@ -37,6 +45,7 @@ import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
 
 const tenantIdParamSchema = z.object({ tenantId: z.string().min(1) });
 const licenseIdParamSchema = z.object({ tenantId: z.string().min(1), licenseId: z.string().min(1) });
+const tenantTerminalParamSchema = z.object({ tenantId: z.string().min(1), terminalId: z.string().min(1) });
 const tenantUserIdParamSchema = z.object({ tenantId: z.string().min(1), userId: z.string().min(1) });
 
 export async function registerAdminRoutes(
@@ -216,6 +225,58 @@ export async function registerAdminRoutes(
         meta: { page: result.page, pageSize: result.pageSize, total: result.total },
         requestId: request.id,
       });
+    },
+  );
+
+  app.get(
+    '/v1/admin/tenants/:tenantId/terminals',
+    { preHandler: [authenticate, requireTenantManage] },
+    async (request, reply) => {
+      const { tenantId } = tenantIdParamSchema.parse(request.params);
+      const data = await getTenantTerminals(db.db, tenantId);
+      reply.status(200).send({ success: true, data, requestId: request.id });
+    },
+  );
+
+  app.patch(
+    '/v1/admin/tenants/:tenantId/terminal-entitlement',
+    { preHandler: [authenticate, requireTenantManage] },
+    async (request, reply) => {
+      const { tenantId } = tenantIdParamSchema.parse(request.params);
+      const body = setTerminalEntitlementSchema.parse(request.body);
+      const data = await setExtraTerminals(db.pool, tenantId, body.extraTerminals);
+      reply.status(200).send({ success: true, data, requestId: request.id });
+    },
+  );
+
+  app.post(
+    '/v1/admin/tenants/:tenantId/terminals/:terminalId/revoke',
+    { preHandler: [authenticate, requireTenantManage] },
+    async (request, reply) => {
+      const { tenantId, terminalId } = tenantTerminalParamSchema.parse(request.params);
+      const data = await revokeTenantTerminal(db.pool, tenantId, terminalId);
+      reply.status(200).send({ success: true, data, requestId: request.id });
+    },
+  );
+
+  app.get(
+    '/v1/admin/tenants/:tenantId/user-seats',
+    { preHandler: [authenticate, requireTenantManage] },
+    async (request, reply) => {
+      const { tenantId } = tenantIdParamSchema.parse(request.params);
+      const data = await getTenantUserSeats(db.db, tenantId);
+      reply.status(200).send({ success: true, data, requestId: request.id });
+    },
+  );
+
+  app.patch(
+    '/v1/admin/tenants/:tenantId/user-seats',
+    { preHandler: [authenticate, requireTenantManage] },
+    async (request, reply) => {
+      const { tenantId } = tenantIdParamSchema.parse(request.params);
+      const body = setUserSeatEntitlementSchema.parse(request.body);
+      const data = await setExtraUserSeats(db.pool, tenantId, body.extraUserSeats);
+      reply.status(200).send({ success: true, data, requestId: request.id });
     },
   );
 }

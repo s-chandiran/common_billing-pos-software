@@ -10,6 +10,8 @@ import {
 import { ApiError } from '../api/client.js';
 import { downloadBlob, printReceiptHtml } from '../lib/print.js';
 import { getAccessToken } from '../lib/session.js';
+import { SaleDetailModal } from '../components/SaleDetailModal.js';
+import { TooltipButton } from '../components/TooltipButton.js';
 
 const PAGE_SIZE = 25;
 const SEARCH_DEBOUNCE_MS = 250;
@@ -18,6 +20,12 @@ const STATUS_LABELS: Record<SaleStatus, string> = {
   COMPLETED: 'Completed',
   CANCELLED: 'Returned',
   VOID: 'Void',
+};
+
+const STATUS_BADGE_CLASS: Record<SaleStatus, string> = {
+  COMPLETED: 'badge-success',
+  CANCELLED: 'badge-warning',
+  VOID: 'badge-danger',
 };
 
 function errorMessage(err: unknown, fallback: string): string {
@@ -42,6 +50,7 @@ export function SalesPage() {
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [status, setStatus] = useState<SaleStatus | ''>('');
+  const [detailId, setDetailId] = useState<string | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -132,7 +141,15 @@ export function SalesPage() {
         </div>
       </div>
 
-      <section className="panel">
+      <div className="stat-grid">
+        <article className="stat-card">
+          <p className="stat-label">Bills</p>
+          <p className="stat-value">{total}</p>
+          {hasFilters ? <p className="stat-note">Matching current filters</p> : null}
+        </article>
+      </div>
+
+      <section className="panel sales-toolbar">
         <div className="filter-row">
           <label>
             Search
@@ -204,7 +221,9 @@ export function SalesPage() {
       {error ? <p className="error import-feedback">{error}</p> : null}
 
       <section className="panel">
-        <h3>Bills ({total})</h3>
+        <div className="panel-header-row">
+          <h3>Bill history</h3>
+        </div>
         {loading ? (
           <p className="muted">Loading sales…</p>
         ) : sales.length === 0 ? (
@@ -231,34 +250,44 @@ export function SalesPage() {
                 <tbody>
                   {sales.map((sale) => (
                     <tr key={sale.id}>
-                      <td>{sale.invoiceNumber}</td>
-                      <td>{formatBilledAt(sale.createdAt)}</td>
-                      <td>{sale.patientName ?? '—'}</td>
-                      <td>{sale.doctorName ?? '—'}</td>
-                      <td>{sale.itemCount}</td>
-                      <td>{sale.paymentMethods.length ? sale.paymentMethods.join(', ') : '—'}</td>
-                      <td>{formatPaise(sale.totalPaise)}</td>
-                      <td>{STATUS_LABELS[sale.status] ?? sale.status}</td>
-                      <td>
+                      <td data-label="Invoice">
+                        <button type="button" className="link-button" onClick={() => setDetailId(sale.id)}>
+                          {sale.invoiceNumber}
+                        </button>
+                      </td>
+                      <td data-label="Billed on">{formatBilledAt(sale.createdAt)}</td>
+                      <td data-label="Patient">{sale.patientName ?? '—'}</td>
+                      <td data-label="Doctor">{sale.doctorName ?? '—'}</td>
+                      <td data-label="Items">{sale.itemCount}</td>
+                      <td data-label="Payment">{sale.paymentMethods.length ? sale.paymentMethods.join(', ') : '—'}</td>
+                      <td data-label="Total" className="sales-table-amount">
+                        {formatPaise(sale.totalPaise)}
+                      </td>
+                      <td data-label="Status">
+                        <span className={`badge ${STATUS_BADGE_CLASS[sale.status] ?? ''}`}>
+                          {STATUS_LABELS[sale.status] ?? sale.status}
+                        </span>
+                      </td>
+                      <td data-label="Actions">
                         <div className="row-actions">
-                          <button
+                          <TooltipButton
                             type="button"
-                            className="ghost"
+                            className="ghost icon-btn"
+                            tooltip={`Print ${sale.invoiceNumber}`}
                             onClick={() => void handlePrint(sale)}
                             disabled={busy !== null}
-                            title={`Print ${sale.invoiceNumber}`}
                           >
-                            {busy?.id === sale.id && busy.kind === 'print' ? 'Printing…' : 'Print'}
-                          </button>
-                          <button
+                            {busy?.id === sale.id && busy.kind === 'print' ? '…' : '🖨'}
+                          </TooltipButton>
+                          <TooltipButton
                             type="button"
-                            className="ghost"
+                            className="ghost icon-btn"
+                            tooltip={`Download ${sale.invoiceNumber} as PDF`}
                             onClick={() => void handleDownloadPdf(sale)}
                             disabled={busy !== null}
-                            title={`Download ${sale.invoiceNumber} as PDF`}
                           >
-                            {busy?.id === sale.id && busy.kind === 'pdf' ? 'Preparing…' : 'PDF'}
-                          </button>
+                            {busy?.id === sale.id && busy.kind === 'pdf' ? '…' : '⬇'}
+                          </TooltipButton>
                         </div>
                       </td>
                     </tr>
@@ -295,6 +324,7 @@ export function SalesPage() {
           </>
         )}
       </section>
+      {detailId ? <SaleDetailModal saleId={detailId} onClose={() => setDetailId(null)} /> : null}
     </div>
   );
 }

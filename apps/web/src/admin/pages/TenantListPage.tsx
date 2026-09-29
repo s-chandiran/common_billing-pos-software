@@ -41,28 +41,30 @@ export function TenantListPage({ onSelectTenant, onCreateTenant }: TenantListPag
       {loading ? <p>Loading…</p> : null}
       {error ? <p style={{ color: '#b91c1c' }}>{error}</p> : null}
 
-      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-        <thead>
-          <tr style={{ textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
-            <th style={{ padding: 8 }}>Pharmacy</th>
-            <th style={{ padding: 8 }}>Code</th>
-            <th style={{ padding: 8 }}>Status</th>
-            <th style={{ padding: 8 }}>License</th>
-          </tr>
-        </thead>
-        <tbody>
-          {tenants
-            .filter((t) => !t.isSystemTenant)
-            .map((t) => (
-              <tr key={t.id} onClick={() => onSelectTenant(t.id)} style={{ cursor: 'pointer', borderBottom: '1px solid #f1f5f9' }}>
-                <td style={{ padding: 8 }}>{t.displayName}</td>
-                <td style={{ padding: 8 }}>{t.tenantCode}</td>
-                <td style={{ padding: 8 }}>{t.isActive ? 'Active' : 'Disabled'}</td>
-                <td style={{ padding: 8 }}>{licenseLabel(t)}</td>
-              </tr>
-            ))}
-        </tbody>
-      </table>
+      <div className="table-wrap">
+        <table className="admin-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <thead>
+            <tr style={{ textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
+              <th style={{ padding: 8 }}>Pharmacy</th>
+              <th style={{ padding: 8 }}>Code</th>
+              <th style={{ padding: 8 }}>Status</th>
+              <th style={{ padding: 8 }}>License</th>
+            </tr>
+          </thead>
+          <tbody>
+            {tenants
+              .filter((t) => !t.isSystemTenant)
+              .map((t) => (
+                <tr key={t.id} onClick={() => onSelectTenant(t.id)} style={{ cursor: 'pointer', borderBottom: '1px solid #f1f5f9' }}>
+                  <td style={{ padding: 8 }} data-label="Pharmacy">{t.displayName}</td>
+                  <td style={{ padding: 8 }} data-label="Code">{t.tenantCode}</td>
+                  <td style={{ padding: 8 }} data-label="Status">{t.isActive ? 'Active' : 'Disabled'}</td>
+                  <td style={{ padding: 8 }} data-label="License">{licenseLabel(t)}</td>
+                </tr>
+              ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

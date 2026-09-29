@@ -9,6 +9,7 @@ describe('sales vertical slice', () => {
   let db: Awaited<ReturnType<typeof buildApp>>['db'];
   let tempDir: string;
   let accessToken: string;
+  let terminalKey: string;
 
   beforeAll(async () => {
     tempDir = mkdtempSync(join(tmpdir(), 'pos-sales-test-'));
@@ -27,6 +28,14 @@ describe('sales vertical slice', () => {
       payload: { username: 'admin', password: 'admin123' },
     });
     accessToken = login.json().data.accessToken;
+
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/v1/terminals/register',
+      headers: { authorization: `Bearer ${accessToken}` },
+      payload: {},
+    });
+    terminalKey = reg.json().data.deviceKey;
   });
 
   afterAll(async () => {
@@ -34,7 +43,7 @@ describe('sales vertical slice', () => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  const authHeaders = () => ({ authorization: `Bearer ${accessToken}` });
+  const authHeaders = () => ({ authorization: `Bearer ${accessToken}`, 'x-terminal-key': terminalKey });
 
   async function createRetailProductWithStock(quantity: number) {
     const productRes = await app.inject({
@@ -198,6 +207,7 @@ describe('sales vertical slice', () => {
         expiryDate: '2027-03-01',
         purchasePricePaise: 300,
         sellingPricePaise: 500,
+        mrpPaise: 500,
         quantity: 0,
       },
     });
@@ -210,6 +220,7 @@ describe('sales vertical slice', () => {
         expiryDate: '2027-09-01',
         purchasePricePaise: 300,
         sellingPricePaise: 500,
+        mrpPaise: 500,
         quantity: 0,
       },
     });
@@ -267,6 +278,7 @@ describe('sales vertical slice', () => {
         expiryDate: '2027-12-31',
         purchasePricePaise: 300,
         sellingPricePaise: 500,
+        mrpPaise: 500,
         quantity: 0,
       },
     });
@@ -279,7 +291,7 @@ describe('sales vertical slice', () => {
       payload: { productId, quantity: 10, batchId },
     });
 
-    db.sqlite.exec(`UPDATE product_batches SET expiry_date = '2020-01-01' WHERE id = '${batchId}'`);
+    await db.db.run('UPDATE product_batches SET expiry_date = ? WHERE id = ?', '2020-01-01', batchId);
 
     const res = await app.inject({
       method: 'POST',
@@ -294,5 +306,70 @@ describe('sales vertical slice', () => {
 
     expect(res.statusCode).toBe(422);
     expect(res.json().error.code).toBe('PRODUCT_EXPIRED');
+  });
+
+  describe('GET /v1/sales/:id', () => {
+    it('returns the bill with items, tax split and tenders', async () => {
+      const productId = await createRetailProductWithStock(10);
+      const saleRes = await app.inject({
+        method: 'POST',
+        url: '/v1/sales',
+        headers: authHeaders(),
+        payload: {
+          clientTransactionId: crypto.randomUUID(),
+          items: [{ productId, quantity: 2 }],
+          payments: [{ method: 'CASH', amountPaise: 2000 }],
+        },
+      });
+      expect(saleRes.statusCode).toBe(201);
+      const saleId = saleRes.json().data.id;
+
+      const res = await app.inject({ method: 'GET', url: `/v1/sales/${saleId}`, headers: authHeaders() });
+      expect(res.statusCode).toBe(200);
+      const sale = res.json().data;
+      expect(sale.id).toBe(saleId);
+      expect(sale.status).toBe('COMPLETED');
+      expect(sale.totalPaise).toBe(2000);
+      expect(sale.items).toHaveLength(1);
+      expect(sale.items[0].quantity).toBe(2);
+      expect(sale.items[0].lineTotalPaise).toBe(2000);
+      expect(sale.payments).toEqual([{ method: 'CASH', amountPaise: 2000 }]);
+    });
+
+    it('404s for an unknown id', async () => {
+      const res = await app.inject({ method: 'GET', url: '/v1/sales/does-not-exist', headers: authHeaders() });
+      expect(res.statusCode).toBe(404);
+    });
+
+    it("404s for another pharmacy's bill, never leaking it", async () => {
+      const productId = await createRetailProductWithStock(5);
+      const saleRes = await app.inject({
+        method: 'POST',
+        url: '/v1/sales',
+        headers: authHeaders(),
+        payload: {
+          clientTransactionId: crypto.randomUUID(),
+          items: [{ productId, quantity: 1 }],
+          payments: [{ method: 'CASH', amountPaise: 1000 }],
+        },
+      });
+      const saleId = saleRes.json().data.id;
+
+      const code = `ISO${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`.toUpperCase();
+      const signup = await app.inject({
+        method: 'POST',
+        url: '/v1/auth/signup',
+        payload: { tenantCode: code, displayName: 'Isolation Pharmacy', adminUsername: 'owner', adminPassword: 'secret123' },
+      });
+      expect(signup.statusCode).toBe(201);
+      const otherToken = signup.json().data.accessToken;
+
+      const res = await app.inject({
+        method: 'GET',
+        url: `/v1/sales/${saleId}`,
+        headers: { authorization: `Bearer ${otherToken}` },
+      });
+      expect(res.statusCode).toBe(404);
+    });
   });
 });

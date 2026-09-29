@@ -24,8 +24,8 @@ None — this is the pre-auth screen. The API decides what the credentials are w
 | Field | Required | Notes |
 | --- | --- | --- |
 | Pharmacy Code | No | Tenant code. Sent as `tenantCode`; omitted entirely from the request body when blank, in which case the API resolves the `DEFAULT` tenant. |
-| Username | Yes (by API) | Pre-filled with `admin`. |
-| Password | Yes (by API) | Pre-filled with `admin123`. |
+| Username | Yes (by API) | Pre-filled with `admin` **in a dev build only** (`import.meta.env.DEV`); empty in a production bundle. |
+| Password | Yes (by API) | Pre-filled with `admin123` **in a dev build only**; empty in a production bundle. |
 
 Neither field is marked `required` in the markup, so an empty submit reaches the API and fails
 server-side validation.
@@ -68,8 +68,9 @@ checkout will fail with `409 NO_ACTIVE_TERMINAL`; nothing on this screen surface
 
 ## Edge cases
 
-- **Seeded credentials are hard-coded as the default field values** (`admin` / `admin123`). Fine
-  for dev, wrong for any deployed install — see gaps.
+- **Seeded credentials prefill the fields in a dev build only.** `admin` / `admin123` are wrapped
+  in `import.meta.env.DEV`, which Vite evaluates to `false` when building for production, so the
+  strings are dropped from the shipped bundle and both fields start empty (SEC-03).
 - Successful login into a tenant whose license is expiring shows the warning but does not block
   use.
 - Because there is no router, a failed login leaves no URL trace and a reload just re-renders the
@@ -77,9 +78,8 @@ checkout will fail with `409 NO_ACTIVE_TERMINAL`; nothing on this screen surface
 
 ## Known gaps
 
-- Default username/password are baked into the component
-  ([LoginPage.tsx:12](../../apps/web/src/pages/LoginPage.tsx:12)) and ship in the production
-  bundle.
+- ~~Default username/password ship in the production bundle.~~ Fixed (SEC-03): prefill is behind
+  `import.meta.env.DEV` in [LoginPage.tsx](../../apps/web/src/pages/LoginPage.tsx).
 - A forced re-login (silent refresh failed) discards whatever was in the POS cart — there is no
   auto-park, same as a manual logout.
 - No client-side "field required" validation, no caps-lock or rate-limit feedback.

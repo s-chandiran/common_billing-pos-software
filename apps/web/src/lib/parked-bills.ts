@@ -13,6 +13,9 @@ export interface ParkedBill {
   doctorName: string;
   customerName: string;
   customerPhone: string;
+  /** Bill-level discount, in paise — see distributeBillDiscount() in cart.ts. */
+  billDiscountPaise: number;
+  remark: string;
 }
 
 const FIRST_NUMBER = 101;
@@ -40,6 +43,8 @@ function hydrate(bill: ParkedBill): ParkedBill {
     doctorName: typeof bill.doctorName === 'string' ? bill.doctorName : '',
     customerName: typeof bill.customerName === 'string' ? bill.customerName : '',
     customerPhone: typeof bill.customerPhone === 'string' ? bill.customerPhone : '',
+    billDiscountPaise: typeof bill.billDiscountPaise === 'number' ? bill.billDiscountPaise : 0,
+    remark: typeof bill.remark === 'string' ? bill.remark : '',
   };
 }
 

@@ -78,7 +78,11 @@ laggy earlier query cannot overwrite a newer result (same guard as `CustomersPag
   dropped.
 - **Ordering** — `created_at DESC, id DESC`; newest bill first.
 - **Search** — a `LIKE '%term%'` on `invoice_number` **or** `patient_name`. Not on doctor name,
-  not on product, not on customer (sales are not linked to customers — see below).
+  not on product. POS now stamps `patient_name` with the entered customer name, so new bills are
+  findable by customer name here.
+- **`customerId` filter** — `GET /v1/sales?customerId=<uuid>` restricts the list to one customer's
+  bills (`s.customer_id = ?`, still inside `s.shop_id = ?`). This screen does not send it; the
+  Customers screen's History modal does ([customers.md](customers.md)).
 - **Date range** — `from`/`to` are inclusive calendar days compared against the ISO `created_at`
   string. `to` is padded to `T23:59:59.999Z` server-side; without that padding a bare
   `'YYYY-MM-DD'` upper bound would exclude everything billed on that day.
@@ -109,14 +113,15 @@ laggy earlier query cannot overwrite a newer result (same guard as `CustomersPag
 
 ## Known gaps
 
-- **No line-item detail view.** There is no `GET /v1/sales/:id` JSON route, so the screen can list
-  and reprint a bill but cannot show what was on it without opening the PDF.
+- **Line items are read-only.** Clicking an invoice number opens `SaleDetailModal`
+  (`GET /v1/sales/:id`, `sales.view`): items with batch/expiry, discount, GST included, total and
+  tenders. It offers no edit, return or void action, and no Print/PDF button of its own (use the row's).
 - **No returns or void UI.** `POST /v1/sales/:id/returns` and `POST /v1/sales/:id/void` exist and
   are unreachable from any screen — this screen is their natural home (`tasks/task-013.md`).
 - **A reprinted VOID/CANCELLED bill carries no "cancelled" marking** on the receipt or PDF.
-- **No customer column.** Sales are not linked to customers: `sales.customer_id` exists and
-  `createSaleSchema` accepts `customerId`, but `SalesService` ignores it. See
-  [customers.md](customers.md) § Known gaps.
+- **No customer column or customer filter in this screen.** Sales are linked to customers
+  (`sales.customer_id`, written by POS Checkout), but the list only shows `patient_name`; the
+  per-customer view lives on the Customers screen. Bills from before linking have neither.
 - **No totals row.** The screen lists bills but does not sum the filtered set; day/period takings
   still come from `/v1/reports/*` on the Dashboard.
 - **No CSV/export.**

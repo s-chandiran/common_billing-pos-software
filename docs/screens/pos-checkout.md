@@ -9,7 +9,7 @@ cart logic in [cart.ts](../../apps/web/src/lib/cart.ts) (unit-tested in
 ## Entry and exit
 
 - `AppView = 'pos'`. Sidebar entry **POS Checkout**, shown to **every** signed-in user — the nav
-  button is not permission-gated ([AppShell.tsx:160](../../apps/web/src/components/AppShell.tsx:160)).
+  button is not permission-gated ([AppShell.tsx:227](../../apps/web/src/components/AppShell.tsx:227)).
 - Landing screen after login for users without `reports.view`.
 - Never navigates away on its own; a completed sale stays on this screen.
 
@@ -24,6 +24,14 @@ cart logic in [cart.ts](../../apps/web/src/lib/cart.ts) (unit-tested in
   ([sales.routes.ts](../../apps/local-server/src/routes/sales.routes.ts)), used by **Print** and
   **Download PDF**.
 
+- **A registered POS terminal**: `POST /v1/sales` also requires the `X-Terminal-Key` header
+  (`requireRegisteredTerminal`); `createSale()` sends the key from `localStorage['pos.terminalKey']`.
+  If the server answers `403 TERMINAL_NOT_REGISTERED`, `PosPage` shows
+  [TerminalSetupPanel](../../apps/web/src/components/TerminalSetupPanel.tsx): an admin can take a
+  free slot ("Set up this computer as POS"); anyone can enter a pairing code from Shop Settings,
+  POS Terminals. The cart is kept and the operator presses Charge again. See `BUSINESS_RULES.md`
+  Multi-tenancy and licensing.
+
 Because the nav entry is ungated, a user with neither permission can open this screen and will
 only discover the problem when search or checkout returns a permission error.
 
@@ -32,13 +40,14 @@ only discover the problem when search or checkout returns a permission error.
 | Action | Call |
 | --- | --- |
 | Type ≥2 chars | `GET /v1/products/search?q=&limit=10` — debounced 250 ms; server answers with a prefix match, falling back to a substring match only when the prefix pass is empty, and reports which in `meta.matchMode` |
-| Submit / scan (keyboard-wedge or camera) | `GET /v1/products/search?barcode=` — matches either `product_barcodes` or `product_qrcodes` |
-| Charge, when a customer name + phone were entered | `GET /v1/customers?q=<phone>&limit=5` then, if no exact phone match, `POST /v1/customers` (name + phone only) |
-| Charge | `POST /v1/sales` |
+| Submit / scan (keyboard-wedge or camera) | `GET /v1/products/search?barcode=` — a batch shelf sticker (`label_barcode`) pins that batch; otherwise `product_barcodes` or `product_qrcodes`, and earliest-expiry still applies |
+| Charge, when a customer name + phone were entered | `GET /v1/customers?q=<normalized phone>&limit=5` then, if no exact phone match, `POST /v1/customers` (name + phone only) |
+| Charge | `POST /v1/sales` — with `customerId`, `patientName`, `patientPhone` when a customer was entered |
 | Print | `GET /v1/sales/:id/invoice.html` — the A4 invoice, same layout as the PDF (blob → text → hidden iframe `srcdoc` → `print()`) |
 | Download PDF | `GET /v1/sales/:id/invoice.pdf?download=1` (blob → `<a download>` → object URL revoked) |
 
-The customer quick-add runs before `POST /v1/sales` and is not linked to the sale row — see Business
+The customer quick-add runs before `POST /v1/sales` and resolves to a customer id, which the sale
+carries as `customerId` — that link is what the Customers screen's **History** reads. See Business
 rules below and `docs/screens/customers.md`.
 
 Both A4 documents share one set of print conventions — bare amounts in the item table, `₹` only on
@@ -52,49 +61,152 @@ Checkout payload:
 
 ```
 { clientTransactionId: crypto.randomUUID(),
-  items: [{ productId, quantity }],
-  payments: [{ method: 'CASH', amountPaise: <cart total> }],
-  doctorName?: <trimmed, omitted when blank> }
+  items: [{ productId, quantity, unitPricePaise?, discountPaise? }],
+  payments: [{ method: 'CASH', amountPaise: <cart total after all discounts> }],
+  doctorName?: <trimmed, omitted when blank>,
+  notes?: <Remark field, trimmed, omitted when blank> }
 ```
 
-`clientTransactionId` is the idempotency key — a fresh UUID per checkout attempt.
+`discountPaise` per item combines that line's own Dis% discount with its proportional share of
+the bill-level "Bill Discount ₹" field (`distributeBillDiscount()` in
+[cart.ts](../../apps/web/src/lib/cart.ts)) — omitted when zero. The backend
+(`saleItemSchema`/`buildSaleCommit()`) already accepted a per-item `discountPaise` before this
+screen ever sent one; this is the first UI wiring for it. See § Discounts below.
+
+`clientTransactionId` is the idempotency key — a fresh UUID per checkout attempt. `quantity` is
+always the base tablet count, never a strip count. `unitPricePaise` is only sent for a line whose
+product has strip/tablet pricing set (migration `035`) — it carries the per-tablet price for
+whichever unit mode (Strip or Tablet) is selected on that cart line; the server independently
+re-resolves and validates it against the FEFO-allocated batch/product before accepting it — see
+[BUSINESS_RULES.md § Strip/tablet pricing](../BUSINESS_RULES.md#strip-tablet-pricing-migration-035).
 
 ## UI structure
 
 **Layout** — a two-column CSS grid (`.pos-grid`: `1fr | 360px`, viewport-height, collapses to one
-column under 1100px). Left: search bar + cart table. Right: checkout panel. The cart table scrolls
-internally, so the checkout panel and Charge button never leave the screen.
+column under 1100px) for search bar + cart table (left) and the customer/payment checkout panel
+(right), followed by a full-width **bill bar** (`.pos-billbar`) spanning both columns: totals,
+Bill Discount ₹, Remark, and the Go & Print Bill (F9) action plus a `?` shortcuts icon. The cart
+table scrolls internally, so the checkout panel is never pushed off screen by a long bill.
 
 **Search bar** (`.pos-searchbar`)
 - Autofocused input, doubling as barcode scanner target and type-ahead search box. Enter adds; the
   submit button is visually hidden (`.pos-add-hidden`), kept only for assistive tech.
-- **"Camera" button** opens `CameraScannerModal`
-  ([CameraScannerModal.tsx](../../apps/web/src/components/CameraScannerModal.tsx)), a
-  conditionally-mounted modal that decodes barcodes/QR codes from the device camera via
-  `@zxing/browser`'s `BrowserMultiFormatReader` (no format restriction — 1D barcodes, QR,
-  DataMatrix, etc. are all tried). A decoded value is handed to the same `handleScannedCode()`
-  lookup used by the keyboard-wedge path, so behaviour (including the not-found message) is
-  identical between the two input methods. The modal stops the camera track on close, on a
-  successful scan, and on unmount, so the camera is never left running in the background.
+- **"📷 Phone Scanner" button** opens `PhoneScannerModal`
+  ([PhoneScannerModal.tsx](../../apps/web/src/components/PhoneScannerModal.tsx)): it calls
+  `POST /v1/scanner/sessions` to start a short-lived (10-minute) pairing session and shows the
+  returned QR. The operator scans that QR with a **phone**, which opens the public
+  [phone-scan.md](phone-scan.md) page — no login on the phone. Every barcode/QR that page decodes
+  (or the operator types manually there) is relayed to `POST /v1/scanner/sessions/:id/scan`; the
+  desktop polls `GET /v1/scanner/sessions/:id/events` every ~1.5s and feeds each relayed code
+  through the same `handleScannedCode()` lookup the keyboard-wedge path uses, so cart-add
+  behaviour (stock checks, "Added <name>", the not-found message) is identical across every input
+  method. The status line reads "Waiting for scan…" until the phone's first hit, then "LIVE".
+  Closing the modal calls `POST /v1/scanner/sessions/:id/close`. There is no websocket/SSE
+  anywhere in this codebase — this is deliberately polling, the same "near-live" pattern as the
+  Dashboard's 60s refresh, just faster because it needs to feel live mid-bill.
+- A small **🎥** icon button next to it keeps the original single-device behaviour: it opens
+  `CameraScannerModal` ([CameraScannerModal.tsx](../../apps/web/src/components/CameraScannerModal.tsx))
+  and decodes from *this* device's own camera via `@zxing/browser`'s `BrowserMultiFormatReader` (no
+  format restriction — 1D barcodes, QR, DataMatrix, etc. are all tried), for a desktop/laptop with
+  a webcam. Also routes through `handleScannedCode()`. Stops the camera track on close, on a
+  successful scan, and on unmount, so it is never left running in the background.
+- **Find Invoice** opens a modal that searches `GET /v1/sales?q=` (same query the Sales screen
+  uses — invoice number or patient name) and lists matches; **View** opens the read-only
+  `SaleDetailModal` for that sale. This is lookup-only — there is no way to load a past sale back
+  into the active cart for editing.
+- **New Bill** clears the active cart — same guarded path as **Clear** in the cart title bar and
+  the `F2` shortcut (`handleClearCart()`: parks-or-discards if the cart isn't empty).
+- **Hold** is a single merged button (previously two: "Hold" and a separate "Parked (n)"): with
+  items in the cart it parks the active bill (`handleParkBill()`, same as the `F5` shortcut); with
+  an empty cart it opens the parked-bills list instead (same modal the old **Parked (n)** button
+  opened). Disabled only when the cart is empty *and* there are no parked bills. Moved here (next
+  to New Bill) from the bill bar so the bar's own actions stay charge-only.
+- **Keys** opens a modal listing the keyboard shortcuts, grouped into **The Bill** (F1/F2/F3/F5/F6/F9)
+  and **Lines** (the row-level Enter/Ctrl+Delete behaviour) — previously a flat list, restyled into
+  two cards to match the reference's grouped layout; also reachable from the bill bar's `?` icon.
 - Suggestion dropdown (max 10) showing name + selling price.
-- **Parked (n)** opens the parked-bills list.
 - Status line (green) and error line (red) sit under the bar.
 
 **Cart table** (`.cart-table`) — header with live item count and **Clear**; columns
-`# | Medicine (batch/expiry) | Qty stepper | MRP | Rate | Amount | ✕`. Per-line CGST/SGST are no
-longer columns — they are in each row's `title` tooltip and totalled in the Bill summary. ✕ removes
-the line (`updateQuantity(…, 0)`). Empty cart shows an empty state.
+`# | Product | Batch | Expiry | Unit | Pack | Qty (input + stepper) | Rate | MRP | Dis% | Dis ₹ | GST% | Amount | ✕`.
+Batch/Expiry moved out of a Medicine-column subtitle into their own columns; GST% is a plain,
+read-only column (per-line CGST/SGST are still in each row's `title` tooltip, not repeated here).
+**Rate is also read-only** — it is never an editable per-line price override; the server
+independently re-derives and validates the charged price (`resolveUnitPrice()` in
+`build-sale-commit.ts`) and rejects anything else, so an editable Rate field would either be
+cosmetic-only or reopen that anti-tampering guard — see BUSINESS_RULES.md § strip/tablet pricing.
+**Dis%** and **Dis ₹** are two views of the same line-level discount (`CartLine.discountPercent` in
+[cart.ts](../../apps/web/src/lib/cart.ts)) — editing either field recomputes the other against the
+line's gross (`unitPricePaise × quantity`); **Amount** is always net of this discount. The −, +
+and ✕ controls show an immediate tooltip (Decrease quantity, Increase quantity, Remove item). ✕
+removes the line (`updateQuantity(…, 0)`). Empty cart shows an empty state.
+
+**Qty is also a direct-entry input**, not only the +/- stepper — typing a value applies the same
+`canAddUnit()` stock cap the stepper buttons already enforce (an over-cap value is silently
+ignored, matching the disabled-button behaviour) and, in Strip mode, is interpreted as a strip
+count and converted to the equivalent base tablet quantity before being written to the line.
+**Row keyboard flow**: `Enter` in the Qty input moves focus to that row's Dis% input; `Enter` in
+Dis% returns focus to the search box, ready for the next medicine (`focusSiblingInRow()` /
+`handleCartRowKeyDown()` in `PosPage.tsx` — it queries the row's own `.dis-input` via
+`closest('tr')` rather than holding an array of refs). `Ctrl+Delete` in either field removes that
+line and refocuses the search box, same effect as the ✕ button.
+
+A line for a product with strip/tablet pricing set (`CartLine.unitsPerPack != null`) also shows a
+**Tablet / Strip** toggle under the qty stepper. Adding such a product starts the line in **Strip**
+mode at `quantity: unitsPerPack` (one full strip), not one loose tablet — `addProduct()` in
+`apps/web/src/lib/cart.ts` defaults this way whenever the coherent strip/tablet set is present.
+Tablet mode steps the quantity by 1; Strip mode steps it by `unitsPerPack` and displays the
+equivalent strip count — both the add-to-cart pre-flight check and the qty stepper's +/- buttons
+size their available-stock check to the line's actual step (`unitStep()`/`pendingAddQuantity()` in
+`cart.ts`), not always +1, so a strip can't be added or stepped past what's really in stock. Strip
+mode, when the current tablet quantity doesn't already divide evenly by `unitsPerPack`, rounds the
+quantity **up** to the next full strip (e.g. 1 tablet becomes 1 full strip) — never down, so a
+switch never drops tablets already in the cart. The Strip button is only disabled when that
+round-up would exceed the line's available stock (`canSwitchToStrip()`); the underlying
+`quantity` is always the tablet count regardless of which mode is selected. Both modes charge
+the same per-tablet price, `round(strip price ÷ unitsPerPack)` (`setUnitMode()` in
+`apps/web/src/lib/cart.ts`) — switching to Tablet does not keep an older stored per-tablet price
+(for example a ÷10 price after tablets per strip was changed to 12), and the amount for the same
+tablets does not change. Only the step size and the displayed count change. A product without
+strip pricing shows no toggle — unchanged single-price behaviour, Tablet mode, quantity 1.
 
 **Checkout panel** (`.pos-checkout`) — Customer name, phone and prescribing doctor inputs (all
-optional; same both-or-neither name/phone rule) → **Bill summary** (Taxable value, CGST, SGST, Total —
-GST is split out of the GST-inclusive total, never added on top) → Cash / UPI / Card selector →
-Cash Received + quick buttons `₹100 ₹200 ₹500 ₹1000 Exact` (set the received amount) + Change Due
-(cash only) → `Charge ₹X (<method>)` (visually dominant) and **Park Bill**.
+optional; same both-or-neither name/phone rule) → Cash / UPI / Card selector → Cash Received +
+quick buttons `₹100 ₹200 ₹500 ₹1000 Exact` (set the received amount) + Change Due (cash only).
+Bill totals and the Charge action live in the bill bar below, not in this panel. `F3` steps focus
+through Customer name → Phone → Doctor and wraps back to Customer name (`cycleCustomerFields()` in
+`PosPage.tsx`, comparing `document.activeElement` against the three field refs); there is no
+separate "Patient" field or shortcut — the customer name typed here is what `POST /v1/sales`
+carries as `patientName`, so a distinct F4/Patient shortcut would have nothing new to focus.
+
+**Bill bar** (`.pos-billbar`, full width, below the two-column grid) — **Items** (line count),
+**Qty** (total units), **Subtotal** (the *taxable* value, i.e. Total minus GST plus Discount —
+algebraically derived so the row always reads `Subtotal − Discount + GST = Total`; display-only,
+since prices are GST-inclusive under the hood and `Total` itself is unchanged), **Discount** (line
+discounts + Bill Discount ₹, combined), **Bill Discount ₹** (an editable input — a single lump
+discount applied on top of any per-line Dis%, distributed proportionally across lines by
+`distributeBillDiscount()` so screen totals and the amount actually submitted per line agree),
+**GST** (post-discount CGST+SGST, already included in `Total`), **Total** (what the customer
+pays — computed the same, GST-inclusive way as before this reconciliation was added), a
+**Remark** input (sent as the sale's `notes`),
+and the action **Go & Print Bill (F9)** (same handler as the old "Charge" button — renamed to match
+the printed-bill workflow; it still opens the existing Payment Received popup with explicit
+Print/Download, there is no silent auto-print) plus a round **`?`** icon that opens the same Keys
+modal as the toolbar's **Keys** button. **Park Bill** was moved out of this bar to the top toolbar
+(**Hold**, next to New Bill) so the bar's own action stays charge-only, matching the reference
+layout at `docs`-referenced `nexcodpos.in/billing`.
 
 **Keyboard shortcuts** (window `keydown`, ignored while any modal — payment, parked list, guard,
-camera — is open, and with Ctrl/Alt/Meta held): `F1` focus search, `F2` new sale (same Clear guard),
-`F5` park bill, `F6` focus Cash Received (switches to Cash if needed), `F9` Charge (same enabled
-conditions as the button). Hint bar under the cart. There is no `Esc` binding.
+either camera scanner, Find Invoice, Keys, or a sale detail view — is open, and with Ctrl/Alt/Meta
+held): `F1` focus search, `F2` new sale (same Clear guard), `F3` cycle Customer → Phone → Doctor,
+`F5` Hold bill, `F6` focus Cash Received (switches to Cash if needed), `F9` Go & Print Bill (same
+enabled conditions as the button). There is no `Esc` binding. Separately, each cart row's Qty and
+Dis% inputs carry their own **local** `keydown` handler (`handleCartRowKeyDown()`) — `Enter`
+Qty→Dis%→search, `Ctrl+Delete` removes the line — which is not gated by the modal-open check above
+since it only fires while that specific input has focus, and a modal open elsewhere already means
+the row isn't focused. **F4/"Patient"** and a free-text **Rate override**, both shown in the
+`nexcodpos.in/billing` reference's shortcuts panel, were deliberately not implemented — see
+§ Checkout panel above and § Cart table's Rate note.
 
 **Payment received popup** — a blocking modal (`role="dialog" aria-modal="true"`) that opens
 immediately when `createSale` succeeds, before the cart is even visible again. Shows the invoice
@@ -122,11 +234,12 @@ pressed one reads "Preparing…") while either request is in flight.
   the scan box and from `CameraScannerModal`'s `onScan` callback, so there is exactly one code path
   that calls `searchByBarcode` and `tryAddProduct` — no separate camera-only lookup logic to drift
   out of sync.
-- **`barcode=` resolves against both code tables.** `searchProducts()`
-  ([catalog.repository.ts:262](../../apps/local-server/src/infrastructure/database/repositories/catalog.repository.ts:262))
-  checks `product_barcodes` OR `product_qrcodes` for the given value, shop-scoped — added so a
-  camera scan of a product's printed QR label (`product_qrcodes`, previously only used for
-  purchase-invoice matching) resolves the same way a printed barcode does.
+- **`barcode=` resolves a shelf sticker before the product codes.** `searchProducts()`
+  ([catalog.repository.ts](../../apps/local-server/src/infrastructure/database/repositories/catalog.repository.ts))
+  checks `product_batches.label_barcode` for this shop first. A hit sets `pinnedBatchId` and
+  the cart keeps that batch as its own line; Charge sends `batchId`, and the sale allocates
+  only that batch. A product barcode or QR (`product_barcodes` / `product_qrcodes`) does not
+  set `pinnedBatchId`, so earliest-expiry is unchanged. See [barcode-labels.md](barcode-labels.md).
 - **Name search (`q=`) is two-pass: prefix first, substring only as a fallback.**
   `CatalogService.searchProducts()`
   ([catalog.service.ts](../../packages/domain-core/src/catalog/catalog.service.ts)) asks the
@@ -191,24 +304,38 @@ pressed one reads "Preparing…") while either request is in flight.
   - Switching method clears the entered cash (a tendered amount belongs to one transaction). A
     *failed* checkout keeps both the method and the amount so the cashier can retry without
     re-typing.
+- **Discounts, two layers.** A per-line Dis%/Dis ₹ (`CartLine.discountPercent`) applies to that
+  line alone; a single Bill Discount ₹ field applies once across the whole cart, distributed to
+  lines proportional to each line's already-line-discounted total (`distributeBillDiscount()` in
+  [cart.ts](../../apps/web/src/lib/cart.ts)), floor-rounded with the last line absorbing the
+  remainder — the same allocation the server's `applyLineDiscount()` uses for a single lump
+  discount on a multi-batch pharmacy line, so the two never disagree when combined. GST shown on
+  screen (`cartNetGstTotals()`) is split off each line's amount **after** both discounts, since
+  prices are GST-inclusive. Bill Discount ₹ is clamped to the cart's post-line-discount total —
+  it can reduce the bill to ₹0 but never negative. Both discount amounts reset with the rest of
+  the bill on Charge success, Clear, and New Bill, and are carried through Park/Resume
+  (`ParkedBill.billDiscountPaise`/`remark` in
+  [parked-bills.ts](../../apps/web/src/lib/parked-bills.ts)).
 - **Tendered cash and change are cashier-facing only.** The sale request is unchanged —
   `payments: [{ method, amountPaise: totalPaise }]`. Nothing about the tender is persisted; the
   backend has no column for it and none was added.
-- **Park / Resume Bill.** **Park Bill** (enabled when the cart has lines and no charge is running)
+- **Park / Resume Bill.** **Hold** (enabled when the cart has lines; the button itself has no
+  charge-in-progress guard, but the `F5` shortcut path is blocked while a modal is open)
   snapshots cart lines, payment method, doctor and customer name/phone into `parkedBills`, then
   resets the active bill and returns focus to the scan box. **Parking calls no API: no sale is
   created, no invoice number is taken, and stock is untouched — inventory still moves only on a
   successful Charge.** There is deliberately no stock reservation.
-  - **Parked Bills (n)** opens a modal listing each bill as `Parked #101 · 3 items · ₹640 · 10:42 PM
-    · CASH`, plus customer name/phone when present, with **Resume** and **Delete** (delete confirms
-    first, and removes only that bill).
+  - **Hold with an empty cart** opens the parked-bills modal listing each bill as `Parked #101 ·
+    3 items · ₹640 · 10:42 PM · CASH`, plus customer name/phone when present, with **Resume** and
+    **Delete** (delete confirms first, and removes only that bill).
   - `number` is a **display identifier only** — a per-user counter starting at 101, not globally
     unique and reusable after a delete. Identity is the UUID `id`.
   - Resume restores lines, method, doctor and customer fields, clears any entered cash, and removes
     the bill from the list. Multiple bills can be parked; resuming one leaves the others alone.
   - **An active cart is never silently overwritten.** Resuming while the cart has items prompts
-    `Park & Resume`/`Cancel`; **Clear** with items prompts `Park Bill`/`Discard`/`Cancel`. Pressing
-    **Park Bill** directly asks nothing — the cashier already said what they want.
+    `Park & Resume`/`Cancel`; **Clear** with items prompts `Park Bill`/`Discard`/`Cancel` (dialog
+    button label unchanged even though the toolbar button is now **Hold**). Pressing **Hold**
+    directly asks nothing — the cashier already said what they want.
   - Park & Resume parks the active bill and restores the chosen one from **one** computed list and
     saves once, so neither write can be lost to a stale React closure.
 - **Parked bills live in `sessionStorage`** under `pos.parkedBills.<userId>`
@@ -231,20 +358,30 @@ pressed one reads "Preparing…") while either request is in flight.
   screen by a long bill.
 - **Double-submit guard.** `checkoutInFlight` (ref) ignores a second Charge while one is running.
   `pendingSale` keeps the `clientTransactionId` for an identical bill (same items, method, total,
-  doctor), so a retry after a failure or timeout is replayed by the server's idempotency guard
+  doctor, customer id/name/phone), so a retry after a failure or timeout is replayed by the server's idempotency guard
   instead of creating a second sale. Any change to the bill yields a new id.
 - On success the cart, doctor field, and customer name/phone fields are cleared, the invoice number
   is remembered, and focus returns to the scan box — ready for the next customer.
 - **Customer quick-add is name + phone only**, and only fires when *both* are filled — filling just
   one blocks checkout with "Enter both customer name and phone, or leave both blank"
-  ([PosPage.tsx](../../apps/web/src/pages/PosPage.tsx)). It searches `GET /v1/customers?q=<phone>`
-  first so repeat customers are recognized by an exact phone match rather than re-created; a `409
-  CONFLICT` from `POST /v1/customers` (a concurrent create for the same phone) is treated as success,
-  not an error. Gender and every other field are left `NULL` and can only be filled in later from
-  the Customers screen ([customers.md](./customers.md)).
-- **The new customer is not linked to the sale.** `sales.customer_id` and
-  `createSaleSchema.customerId` exist but this screen never sends `customerId`, and `SalesService`
-  still ignores it — see Known gaps.
+  ([PosPage.tsx](../../apps/web/src/pages/PosPage.tsx)). `ensureCustomerRecord()` strips the phone
+  to digits and `+` (the same rule as the server's `normalizePhone()`), searches
+  `GET /v1/customers?q=<that>` and takes an exact phone match's id, so repeat customers are
+  recognized even when typed with spaces (`98765 43210`). Otherwise it creates one; a `409
+  CONFLICT` (concurrent create for the same phone) re-runs the lookup and uses the winner's id. It
+  previously compared the raw typed phone, so a spaced number never matched and fell through to a
+  create that 409'd — harmless while nothing needed the id, but it would have left the sale unlinked. Gender and every other field are left `NULL` and can only be filled
+  in later from the Customers screen ([customers.md](./customers.md)).
+- **The sale is linked to the customer.** `POST /v1/sales` carries `customerId` plus
+  `patientName`/`patientPhone` (what the operator typed), so the bill is stamped with the customer,
+  the Sales screen's patient-name search finds it, and the printed invoice shows the patient block.
+  The server re-checks that `customerId` is an active customer of the caller's shop inside the sale
+  transaction (`404 Customer not found` otherwise). If the phone matched an existing customer under
+  a different name, the directory row keeps its name and only the bill carries the typed one.
+- **A phone on the bill now enqueues the WhatsApp "invoice generated" notification**, because
+  `patientPhone` is the notification recipient (`createSaleAtomic()`). Before this change POS never
+  sent a phone, so that notification never fired from the till. It is still only *sent* if the
+  shop has WhatsApp configured.
 
 ## Edge cases
 
@@ -302,10 +439,20 @@ pressed one reads "Preparing…") while either request is in flight.
 
 ## Known gaps
 
-- No payment method selection, split tender, tendered-amount/change calculation, or discount entry.
-- No customer *selection* (search-and-pick an existing customer) or patient fields, despite the
-  schema supporting patient fields; only `doctorName` and the name+phone quick-add are captured, and
-  the quick-added customer is never attached to the sale (`customerId` is not sent).
+- No split tender (one payment row per sale, chosen method for the full total).
+- Discount is Dis%/Dis ₹ per line plus one Bill Discount ₹ field — no discount reason/reason code,
+  no per-line discount cap or manager-approval gate, and it is not reflected anywhere in
+  `docs/BUSINESS_RULES.md`'s GST-summary report (`getGstSummary()` groups by tax slab off
+  `sale_items`, which already carries the post-discount `line_total_paise` — the report itself is
+  unaffected, but no discount total/percentage is broken out there for reconciliation).
+- **Find Invoice is read-only.** It cannot reopen a past sale into the active cart for editing, add
+  a return from here, or reprint from the result list directly (it opens `SaleDetailModal`, which
+  has no print button of its own).
+- No customer *selection* (search-and-pick an existing customer) or patient age/address fields,
+  despite the schema supporting them; only `doctorName` and the name+phone quick-add are captured.
+- The quick-add lookup happens before the sale and is not in the sale's transaction: if the
+  customer is created and the sale then fails, the customer row stays (harmless — the retry finds
+  it by phone).
 - No batch picker — the cart cannot sell two batches of one product in a single line.
 - Stock is gated at scan time from `availableQuantity` only. The server re-checks at Charge, so a
   quantity sold on another terminal between the scan and the Charge is still only caught by the API

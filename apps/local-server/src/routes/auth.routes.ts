@@ -1,6 +1,6 @@
 import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { AuthService } from '@retail-pos/domain-core';
 import { loginSchema, signupTenantSchema, updateShopSettingsSchema } from '@retail-pos/shared-validation';
 import { z } from 'zod';
@@ -31,11 +31,16 @@ const refreshSchema = z.object({
 
 const DEFAULT_TENANT_CODE = 'DEFAULT';
 
+// Raster formats only. SVG is deliberately absent: it is a script-bearing document, and
+// this file is served back from the API's own origin — the moment anything renders a logo
+// anywhere but an <img> (a new tab, an object/embed, a future admin preview), a stored
+// SVG becomes stored XSS against a session holding POS tokens. The existing `.svg` entry
+// in LOGO_EXT_TO_MIME is kept so a logo uploaded before this change still renders rather
+// than 404ing; it just cannot be set any more.
 const LOGO_MIME_TO_EXT: Record<string, string> = {
   'image/png': '.png',
   'image/jpeg': '.jpg',
   'image/webp': '.webp',
-  'image/svg+xml': '.svg',
 };
 
 const LOGO_EXT_TO_MIME: Record<string, string> = {
@@ -59,7 +64,11 @@ function unlinkQuietly(filePath: string): void {
   }
 }
 
-export function createAuthService(db: DatabaseConnection, jwtSecret: string): AuthService {
+export function createAuthService(
+  db: DatabaseConnection,
+  jwtSecret: string,
+  licenseEnforcementDisabled = false,
+): AuthService {
   const userRepo = new SqliteUserRepository(db.db);
   const sessionRepo = new SqliteSessionRepository(db.db);
   const tenantRepo = new SqlTenantRepository(db.db);
@@ -73,6 +82,7 @@ export function createAuthService(db: DatabaseConnection, jwtSecret: string): Au
     terminalRepo,
     tokenSigner,
     hashRefreshToken,
+    licenseEnforcementDisabled,
   });
 }
 
@@ -81,8 +91,9 @@ export async function registerAuthRoutes(
   db: DatabaseConnection,
   jwtSecret: string,
   shopLogoDir: string,
+  licenseEnforcementDisabled = false,
 ): Promise<void> {
-  const authService = createAuthService(db, jwtSecret);
+  const authService = createAuthService(db, jwtSecret, licenseEnforcementDisabled);
   const tokenSigner = createTokenSigner(jwtSecret);
   const authenticate = createAuthenticateMiddleware(
     (token) => tokenSigner.verifyAccessToken(token),
@@ -157,12 +168,14 @@ export async function registerAuthRoutes(
         rateLimit: {
           max: 5,
           timeWindow: '15 minutes',
-          hook: 'preHandler',
-          keyGenerator: (request) => {
-            const body = request.body as { tenantCode?: unknown } | undefined;
-            const tenantCode = typeof body?.tenantCode === 'string' ? body.tenantCode : '';
-            return `${request.ip}:${tenantCode}`;
-          },
+          // Keyed on the client IP ALONE, so no preHandler hook is needed (nothing from
+          // the body is read). The key used to include the submitted tenantCode, which
+          // the caller chooses freely: rotating it handed one script an unlimited supply
+          // of buckets, and therefore unlimited tenant creation. Nothing
+          // attacker-controlled may appear in a signup key. Login differs on purpose —
+          // there the username identifies a real account worth limiting individually,
+          // and the IP is still part of that key.
+          keyGenerator: (request) => request.ip,
           errorResponseBuilder: (request) => ({
             success: false,
             error: {
@@ -202,28 +215,61 @@ export async function registerAuthRoutes(
     },
   );
 
-  app.post('/v1/auth/refresh', async (request, reply) => {
-    const body = refreshSchema.parse(request.body);
-    const result = await authService.refresh(body.refreshToken);
-
-    reply.status(200).send({
-      success: true,
-      data: result,
+  // Both token routes are unauthenticated and accept a bearer-equivalent secret in the
+  // body, so they are guessable in exactly the way /login is. Keyed by IP, with a ceiling
+  // far above real use: a POS client refreshes about every 15 minutes and several
+  // terminals can share one NAT'd address.
+  const tokenRouteRateLimit = {
+    max: 60,
+    timeWindow: '15 minutes',
+    keyGenerator: (request: FastifyRequest) => request.ip,
+    errorResponseBuilder: (request: FastifyRequest) => ({
+      success: false,
+      error: {
+        code: 'TOO_MANY_ATTEMPTS',
+        message: 'Too many requests. Please wait before trying again.',
+      },
       requestId: request.id,
-    });
-  });
+    }),
+  };
 
-  app.post('/v1/auth/logout', async (request, reply) => {
-    const body = refreshSchema.parse(request.body);
-    await authService.logout(body.refreshToken);
+  app.post(
+    '/v1/auth/refresh',
+    { config: { rateLimit: tokenRouteRateLimit } },
+    async (request, reply) => {
+      const body = refreshSchema.parse(request.body);
+      const result = await authService.refresh(body.refreshToken);
 
-    reply.status(200).send({
-      success: true,
-      data: { loggedOut: true },
-      requestId: request.id,
-    });
-  });
+      reply.status(200).send({
+        success: true,
+        data: result,
+        requestId: request.id,
+      });
+    },
+  );
 
+  app.post(
+    '/v1/auth/logout',
+    { config: { rateLimit: tokenRouteRateLimit } },
+    async (request, reply) => {
+      const body = refreshSchema.parse(request.body);
+      await authService.logout(body.refreshToken);
+
+      reply.status(200).send({
+        success: true,
+        data: { loggedOut: true },
+        requestId: request.id,
+      });
+    },
+  );
+
+  // The /v1/settings routes run authenticate() WITHOUT the license guard, unlike the POS
+  // routes registered via createProtectedPreHandlers(). Deliberate: a pharmacy whose
+  // licence lapsed can still read and correct its own shop details and print header — the
+  // point of the licence block is to stop it *trading* (sales, returns, inventory,
+  // reports), not to lock it out of its own name and address while it sorts out a renewal.
+  // Login/refresh already report the lapse, so nothing here hides it. Revisit only if a
+  // settings write is ever made to carry commercial value.
   app.get(
     '/v1/settings',
     { preHandler: [authenticate, authorize('settings.view')] },
@@ -274,7 +320,7 @@ export async function registerAuthRoutes(
 
       const ext = LOGO_MIME_TO_EXT[file.mimetype];
       if (!ext) {
-        throw AppError.validation('Logo must be a PNG, JPEG, WEBP, or SVG image');
+        throw AppError.validation('Logo must be a PNG, JPEG or WEBP image');
       }
 
       let buffer: Buffer;
@@ -332,7 +378,15 @@ export async function registerAuthRoutes(
         throw AppError.notFound('Shop logo file not found');
       }
 
-      reply.type(mimeType).send(buffer);
+      // nosniff so a mislabelled byte stream cannot be re-interpreted as HTML, and an
+      // inline disposition with an explicit filename so the browser treats it as an image
+      // asset rather than a document. Matters most for the legacy `.svg` logos that can
+      // no longer be uploaded but may still exist.
+      reply
+        .header('X-Content-Type-Options', 'nosniff')
+        .header('Content-Disposition', `inline; filename="${basename(settings.logoPath)}"`)
+        .type(mimeType)
+        .send(buffer);
     },
   );
 

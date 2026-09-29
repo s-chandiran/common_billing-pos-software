@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { formatPaise } from '@retail-pos/shared-utils';
 import {
   confirmPurchaseInvoice,
+  confirmUploadedPurchase,
   getPurchaseInvoice,
+  searchProducts,
   updatePurchaseInvoiceItems,
+  type ProductSearchResult,
   type PurchaseBaseUnit,
   type PurchaseInvoiceItemView,
   type PurchaseInvoiceView,
@@ -16,21 +19,71 @@ import { ProductQrLabel } from '../../components/ProductQrLabel.js';
 
 const PAGE_SIZE = 10;
 
-// Phase 1 of import: every row is inserted as a new product with these
-// defaults so Confirm can run without manual matching decisions. Purchase
-// unit/base unit/pack size/purchase cost are editable per row (see
-// ReviewRow) — these are just the starting values before a reviewer corrects
-// them against the real invoice/product.
-const DEFAULT_PURCHASE_UNIT: PurchaseUnit = 'UNIT';
-const DEFAULT_BASE_UNIT: PurchaseBaseUnit = 'UNIT';
+/** How the typed Purchase Cost on a row is interpreted — UI-only, never sent to the server.
+ *  'FLAT' stores it as typed; 'NET' treats it as GST-inclusive and divides out the row's
+ *  CGST+SGST before storing, mirroring the existing per-row Sale-Rate-unit toggle pattern. */
+type RateBasis = 'FLAT' | 'NET';
+const DEFAULT_RATE_BASIS: RateBasis = 'FLAT';
+
+/** The new grid columns a reviewer can hide via the "Columns" button, persisted per browser (a
+ *  UI convenience, not shared state — see apps/web/src/lib/theme.ts for the same localStorage
+ *  pattern). Every pre-existing column (Product Name, Batch No., Exp. Date, Quantity, Tablets /
+ *  strip, Purchase Unit, Base Unit, Sale Rate, Tablet Price, Purchase Cost, the three totals,
+ *  Status, Actions) stays as-is and is not part of this toggle — MRP/HSN in particular already
+ *  live in the "Invoice details" drawer, and adding a second top-level edit point for the same
+ *  field would be a correctness risk (two places that could disagree about what's stored). */
+type OptionalColumn = 'free' | 'scheme' | 'schPercent' | 'discPercent' | 'margin' | 'barcode';
+
+const OPTIONAL_COLUMNS: Array<{ key: OptionalColumn; label: string }> = [
+  { key: 'free', label: 'Free' },
+  { key: 'scheme', label: 'Scheme' },
+  { key: 'schPercent', label: 'Sch %' },
+  { key: 'discPercent', label: 'Disc %' },
+  { key: 'margin', label: 'Margin' },
+  { key: 'barcode', label: 'Barcode' },
+];
+
+const COLUMNS_STORAGE_KEY = 'pos.purchaseReview.columns';
+
+function loadVisibleColumns(): Record<OptionalColumn, boolean> {
+  const defaults = Object.fromEntries(OPTIONAL_COLUMNS.map((c) => [c.key, true])) as Record<
+    OptionalColumn,
+    boolean
+  >;
+  try {
+    const raw = localStorage.getItem(COLUMNS_STORAGE_KEY);
+    if (!raw) return defaults;
+    const saved = JSON.parse(raw) as Partial<Record<OptionalColumn, boolean>>;
+    return { ...defaults, ...saved };
+  } catch {
+    return defaults;
+  }
+}
+
+// Starting values for fields the PDF never carries — purchase unit/base
+// unit/pack size — before a reviewer corrects them against the real
+// invoice/product. Matching (matchStatus/productId/matchedProduct) is no
+// longer defaulted here: it comes straight from the backend's name-based
+// catalog match, and is only overridden by an explicit user choice in the
+// review UI (see the match picker in ReviewRow).
+const DEFAULT_PURCHASE_UNIT: PurchaseUnit = 'STRIP';
+const DEFAULT_BASE_UNIT: PurchaseBaseUnit = 'TABLET';
 const DEFAULT_PACK_SIZE = 1;
+// Most strips in this catalog are 10 tablets. Pre-filling it lets a STRIP +
+// TABLET row confirm without a manual edit; the reviewer can still change it
+// (12, 20, ...) before Confirm, and that edit is what gets imported.
+const DEFAULT_STRIP_PACK_SIZE = 10;
 
 const PURCHASE_UNITS: PurchaseUnit[] = ['STRIP', 'BOTTLE', 'BOX', 'TUBE', 'SACHET', 'UNIT'];
 const PURCHASE_BASE_UNITS: PurchaseBaseUnit[] = ['TABLET', 'ML', 'G', 'CAPSULE', 'UNIT'];
 
 interface PurchaseImportReviewPageProps {
-  importId: string;
+  /** Parsed bill held in the browser. Upload did not write it. */
+  pending: { file: File; view: PurchaseInvoiceView } | null;
+  /** An invoice already stored (confirmed, or an older draft). */
+  savedImportId: string | null;
   onBack: () => void;
+  onConfirmed: (importId: string) => void;
 }
 
 function rupees(paise: number | null | undefined): string {
@@ -47,18 +100,157 @@ function isUsableExpiry(expDate: string): boolean {
   return /^\d{4}-\d{2}-\d{2}$/.test(expDate) && expDate !== '1970-01-01' && expDate !== '0000-00-00';
 }
 
+function isStripTabletRow(item: { purchaseUnit: string | null; baseUnit: string | null }): boolean {
+  return item.purchaseUnit === 'STRIP' && item.baseUnit === 'TABLET';
+}
+
+/** Which unit a strip/tablet row's "Sale Rate" was quoted in on the source invoice. The PDF
+ *  parser has no way to know this — it's a per-row reviewer choice (see SALE_RATE_UNITS below). */
+type SaleRateUnit = 'STRIP' | 'TABLET';
+const DEFAULT_SALE_RATE_UNIT: SaleRateUnit = 'STRIP';
+
+/** Derives the per-tablet and whole-strip selling price from a strip/tablet row's Sale Rate,
+ *  given which unit that rate was quoted in. Used both for the initial default (so the very
+ *  first render already shows the right number, not just after an edit) and every subsequent
+ *  edit (packSize change, saleRatePaise change, or flipping the Sale Rate unit toggle) — kept as
+ *  one function so those paths can't drift apart. MRP is a hard ceiling on the derived strip
+ *  price, same rule as editReviewField() already enforces below.
+ */
+function deriveStripPricing(
+  item: Pick<PurchaseInvoiceItemView, 'saleRatePaise' | 'packSize' | 'mrpPaise'>,
+  rateUnit: SaleRateUnit,
+): { unitSellingPricePaise: number; sellingPricePaise: number } {
+  const tabletPaise =
+    rateUnit === 'STRIP' && item.packSize ? Math.round(item.saleRatePaise / item.packSize) : item.saleRatePaise;
+  const stripPaise = item.packSize ? tabletPaise * item.packSize : tabletPaise;
+  const cappedStripPaise = item.mrpPaise != null ? Math.min(stripPaise, item.mrpPaise) : stripPaise;
+  return { unitSellingPricePaise: tabletPaise, sellingPricePaise: cappedStripPaise };
+}
+
 function withImportDefaults(item: PurchaseInvoiceItemView): PurchaseInvoiceItemView {
-  const packSize = item.packSize ?? DEFAULT_PACK_SIZE;
+  // Unit fields must be resolved to their defaults *before* checking whether
+  // this is a strip/tablet row — a freshly-parsed line always arrives with
+  // purchaseUnit/baseUnit null (the PDF parser never infers them), so
+  // checking isStripTabletRow() against the raw item always read `false`
+  // and the pack-size default below never fired for any fresh import.
+  const purchaseUnit = item.purchaseUnit ?? DEFAULT_PURCHASE_UNIT;
+  const baseUnit = item.baseUnit ?? DEFAULT_BASE_UNIT;
+  const strip = isStripTabletRow({ purchaseUnit, baseUnit });
+  // A strip row must not inherit pack size 1 — that default means "not
+  // entered" (packSize is never a PDF-parsed value, only ever a UI/system
+  // default or a reviewer edit — see the file-level comment above). It
+  // defaults to 10 (the common strip size) instead, so the row is
+  // import-ready without a manual edit; the reviewer can still change it.
+  // A row saved earlier under the old `1` placeholder is treated the same
+  // way — `1` was never something a reviewer typed on purpose here, it was
+  // the previous default leaking onto strip rows.
+  const packSize = strip
+    ? (item.packSize == null || item.packSize === DEFAULT_PACK_SIZE ? DEFAULT_STRIP_PACK_SIZE : item.packSize)
+    : (item.packSize ?? DEFAULT_PACK_SIZE);
+  // The backend already resolved matching against the catalog: MATCHED (one
+  // unique existing product), UNMATCHED + candidates (an ambiguous name the
+  // reviewer must resolve below), or UNMATCHED + no candidates (genuinely no
+  // existing product — safe to default straight to NEW so Confirm doesn't
+  // wait on a decision that has only one possible answer). Never override an
+  // ambiguous UNMATCHED row here — that's exactly the bug this replaces:
+  // silently treating "which of several existing products is this?" as "none
+  // of them" mints a duplicate product on every re-import.
+  const noCandidates = item.matchStatus === 'UNMATCHED' && item.matchCandidates.length === 0;
+  // A fresh strip/tablet row (never edited/saved — unitSellingPricePaise is still null) gets its
+  // Tablet Price derived from Sale Rate up front, so the first render already shows the correct
+  // per-tablet figure instead of the raw Sale Rate. A row reloaded from a saved draft that already
+  // has a value here keeps it untouched — we can't know retroactively which unit it was derived
+  // from, and it was presumably already correct or already reviewed.
+  const derived =
+    strip && item.unitSellingPricePaise == null ? deriveStripPricing({ ...item, packSize }, DEFAULT_SALE_RATE_UNIT) : null;
   return {
     ...item,
-    matchStatus: 'NEW',
-    productId: null,
-    matchedProduct: null,
-    purchaseUnit: item.purchaseUnit ?? DEFAULT_PURCHASE_UNIT,
-    baseUnit: item.baseUnit ?? DEFAULT_BASE_UNIT,
+    matchStatus: noCandidates ? 'NEW' : item.matchStatus,
+    productId: noCandidates ? null : item.productId,
+    purchaseUnit,
+    baseUnit,
     packSize,
-    sellingPricePaise: item.sellingPricePaise ?? item.mrpPaise,
-    baseQuantity: item.quantity * packSize,
+    unitSellingPricePaise: derived ? derived.unitSellingPricePaise : item.unitSellingPricePaise,
+    sellingPricePaise: derived ? derived.sellingPricePaise : (item.sellingPricePaise ?? item.mrpPaise),
+    baseQuantity: packSize != null ? item.quantity * packSize : null,
+  };
+}
+
+/** What this line would sell for at the sale rate on the row. Strip rows use the per-tablet rate times every tablet. Other rows use the sale rate times quantity. */
+function lineSalesPaise(item: PurchaseInvoiceItemView): number | null {
+  if (isStripTabletRow(item)) {
+    if (item.packSize == null || item.packSize <= 0) return null;
+    const tabletPaise = item.unitSellingPricePaise ?? item.saleRatePaise;
+    return tabletPaise * item.quantity * item.packSize;
+  }
+  return item.saleRatePaise * item.quantity;
+}
+
+/** Sale proceeds minus the invoice line total (the purchase total, tax included). */
+function lineProfitPaise(item: PurchaseInvoiceItemView): number | null {
+  const sales = lineSalesPaise(item);
+  if (sales == null) return null;
+  return sales - item.totalPaise;
+}
+
+/** Margin % on the line, computed and displayed only — never sent to the server (same rule as
+ *  the existing Profit column). null when there's nothing to divide by yet. */
+function marginPercent(item: PurchaseInvoiceItemView): number | null {
+  if (item.sellingPricePaise == null || item.sellingPricePaise <= 0 || item.purchaseCostPaise == null) return null;
+  return ((item.sellingPricePaise - item.purchaseCostPaise) / item.sellingPricePaise) * 100;
+}
+
+/** A blank row for the reviewer to fill in by hand — see the "+ New medicine" button. Starts in
+ *  NEW-match state (free-typed product name) until the medicine typeahead resolves it to an
+ *  existing product. sNo continues the existing sequence; the server re-assigns it on save for
+ *  the saved-draft path, but a unique local value avoids key collisions until then. */
+function blankManualItem(nextSno: number): PurchaseInvoiceItemView {
+  return {
+    id: crypto.randomUUID(),
+    sNo: nextSno,
+    hsnCode: null,
+    productName: '',
+    batchNo: '',
+    expDate: '',
+    mrpPaise: 0,
+    saleRatePaise: 0,
+    purchaseCostPaise: null,
+    sellingPricePaise: null,
+    unitSellingPricePaise: null,
+    quantity: 1,
+    purchaseUnit: DEFAULT_PURCHASE_UNIT,
+    packSize: DEFAULT_PACK_SIZE,
+    baseUnit: DEFAULT_BASE_UNIT,
+    baseQuantity: DEFAULT_PACK_SIZE,
+    amountPaise: 0,
+    taxablePaise: 0,
+    cgstPercent: 0,
+    cgstPaise: 0,
+    sgstPercent: 0,
+    sgstPaise: 0,
+    totalPaise: 0,
+    productId: null,
+    matchStatus: 'NEW',
+    parseStatus: 'OK',
+    freeQty: null,
+    scheme: null,
+    schemePercent: null,
+    discountPercent: null,
+    barcodeValue: null,
+    isManual: true,
+    matchedProduct: null,
+    matchCandidates: [],
+    productSku: null,
+    productCategoryId: null,
+    productSellingPricePaise: null,
+    productIsActive: null,
+    productIsPharmacy: null,
+    productGstRatePercent: null,
+    productHsnCode: null,
+    productPackLabel: null,
+    productCatalogName: null,
+    barcodeId: null,
+    qrcodeId: null,
   };
 }
 
@@ -75,33 +267,116 @@ function rowReady(item: PurchaseInvoiceItemView): boolean {
   );
 }
 
-export function PurchaseImportReviewPage({ importId, onBack }: PurchaseImportReviewPageProps) {
+export function PurchaseImportReviewPage({
+  pending,
+  savedImportId,
+  onBack,
+  onConfirmed,
+}: PurchaseImportReviewPageProps) {
   const token = getAccessToken();
-  const [view, setView] = useState<PurchaseInvoiceView | null>(null);
-  const [items, setItems] = useState<PurchaseInvoiceItemView[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [view, setView] = useState<PurchaseInvoiceView | null>(pending?.view ?? null);
+  const [items, setItems] = useState<PurchaseInvoiceItemView[]>(() =>
+    pending ? pending.view.items.map(withImportDefaults) : [],
+  );
+  const [loading, setLoading] = useState(pending == null);
+  const seenPendingId = useRef(pending?.view.invoice.id ?? null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [page, setPage] = useState(0);
   const [editingIds, setEditingIds] = useState<Set<string>>(new Set());
+  const [editingPriceIds, setEditingPriceIds] = useState<Set<string>>(new Set());
+  // Which unit each strip/tablet row's Sale Rate was quoted in on the source invoice — a
+  // per-row reviewer choice, since the PDF never states this. Missing entry means the default
+  // (DEFAULT_SALE_RATE_UNIT, 'STRIP'), matching what withImportDefaults() already assumed.
+  const [saleRateUnits, setSaleRateUnits] = useState<Record<string, SaleRateUnit>>({});
   const [showLabels, setShowLabels] = useState(false);
+  // How each row's typed Purchase Cost is interpreted (flat vs GST-inclusive) — UI-only.
+  const [rateBasisById, setRateBasisById] = useState<Record<string, RateBasis>>({});
+  const [visibleColumns, setVisibleColumns] = useState<Record<OptionalColumn, boolean>>(loadVisibleColumns);
+  const [columnsMenuOpen, setColumnsMenuOpen] = useState(false);
+  // Whole-invoice discount and the editable "Total printed on the bill" override.
+  const [billDiscountPaise, setBillDiscountPaise] = useState(0);
+  const [netAmountPaise, setNetAmountPaise] = useState(0);
+  const [netAmountTouched, setNetAmountTouched] = useState(false);
 
   useEffect(() => {
-    if (!token) return;
-    getPurchaseInvoice(token, importId)
+    if (pending) {
+      if (seenPendingId.current === pending.view.invoice.id) return;
+      seenPendingId.current = pending.view.invoice.id;
+      setView(pending.view);
+      setItems(pending.view.items.map(withImportDefaults));
+      setPage(0);
+      setShowLabels(false);
+      setLoading(false);
+      return;
+    }
+    if (!token || !savedImportId) {
+      setLoading(false);
+      return;
+    }
+    let cancelled = false;
+    getPurchaseInvoice(token, savedImportId)
       .then((invoice) => {
+        if (cancelled) return;
         setView(invoice);
         setItems(invoice.items.map(withImportDefaults));
         setPage(0);
         setShowLabels(false);
       })
-      .catch((err) => setError(err instanceof ApiError ? err.message : 'Failed to load invoice'))
-      .finally(() => setLoading(false));
-  }, [token, importId]);
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof ApiError ? err.message : 'Failed to load invoice');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [token, savedImportId, pending]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(COLUMNS_STORAGE_KEY, JSON.stringify(visibleColumns));
+    } catch {
+      // Best-effort only — a blocked/full localStorage just means the preference doesn't persist.
+    }
+  }, [visibleColumns]);
+
+  // Sync the footer's Bill Discount / Net amount from whatever invoice is currently loaded,
+  // whenever it changes (initial load, a fresh upload, or after Save/Confirm refetches it).
+  useEffect(() => {
+    if (!view) return;
+    setBillDiscountPaise(view.invoice.billDiscountPaise ?? 0);
+    setNetAmountPaise(view.invoice.netAmountPaise ?? Math.max(0, view.invoice.grandTotalPaise - (view.invoice.billDiscountPaise ?? 0)));
+    setNetAmountTouched(false);
+  }, [view]);
 
   function acceptParse(id: string) {
     setItems((current) => current.map((item) => (item.id === id ? { ...item, parseStatus: 'OK' } : item)));
+    setStatus(null);
+  }
+
+  // Resolves an ambiguous (UNMATCHED + candidates) row: either the reviewer
+  // picked one of the existing products this name could mean, or explicitly
+  // chose "Add as new product". Picking a candidate stops the import from
+  // minting a duplicate product for a name the catalog already has.
+  function setItemMatch(id: string, productId: string | null) {
+    setItems((current) =>
+      current.map((item) => {
+        if (item.id !== id) return item;
+        if (productId == null) {
+          return { ...item, matchStatus: 'NEW', productId: null, matchedProduct: null };
+        }
+        const candidate = item.matchCandidates.find((c) => c.id === productId) ?? null;
+        return {
+          ...item,
+          matchStatus: 'MATCHED',
+          productId,
+          matchedProduct: candidate ? { id: candidate.id, name: candidate.name, sku: null, barcode: null } : item.matchedProduct,
+        };
+      }),
+    );
     setStatus(null);
   }
 
@@ -116,28 +391,120 @@ export function PurchaseImportReviewPage({ importId, onBack }: PurchaseImportRev
     | 'expDate'
     | 'mrpPaise'
     | 'saleRatePaise'
+    | 'unitSellingPricePaise'
     | 'quantity'
     | 'cgstPercent'
     | 'sgstPercent'
     | 'purchaseUnit'
     | 'baseUnit'
     | 'packSize'
-    | 'purchaseCostPaise';
+    | 'purchaseCostPaise'
+    | 'freeQty'
+    | 'scheme'
+    | 'schemePercent'
+    | 'discountPercent'
+    | 'barcodeValue'
+    | 'productId'
+    | 'matchStatus'
+    | 'matchedProduct';
 
   function editReviewField(id: string, patch: Partial<Pick<PurchaseInvoiceItemView, EditableField>>) {
     setItems((current) =>
       current.map((item) => {
         if (item.id !== id) return item;
         const next = { ...item, ...patch };
-        // quantity/packSize both drive baseQuantity — keep it in sync with
-        // whichever one just changed, same as withImportDefaults on load.
-        if ('quantity' in patch || 'packSize' in patch) {
-          next.baseQuantity = next.quantity * (next.packSize ?? 0);
+        const becameStrip = isStripTabletRow(next) && !isStripTabletRow(item);
+        // Switching onto STRIP → TABLET resets the load-time pack size of 1 to
+        // the strip default (10) rather than leaving the reviewer's non-strip
+        // value in place. An explicit value typed into that field arrives as a
+        // packSize patch and is kept.
+        if (
+          becameStrip &&
+          !('packSize' in patch) &&
+          (next.packSize == null || next.packSize === DEFAULT_PACK_SIZE)
+        ) {
+          next.packSize = DEFAULT_STRIP_PACK_SIZE;
+        }
+        if (!isStripTabletRow(next) && next.packSize == null) {
+          next.packSize = DEFAULT_PACK_SIZE;
+        }
+        if (
+          'quantity' in patch ||
+          'packSize' in patch ||
+          'purchaseUnit' in patch ||
+          'baseUnit' in patch
+        ) {
+          next.baseQuantity = next.packSize != null ? next.quantity * next.packSize : null;
+        }
+        // On a strip row, Sale Rate is quoted per-strip or per-tablet depending on the reviewer's
+        // "Sale Rate is per" toggle (saleRateUnits, defaults to STRIP — see setSaleRateUnit()).
+        // A direct Tablet Price edit takes precedence over that derivation and is never
+        // overwritten by it. Any other change that could affect the derived price (the rate
+        // itself, the pack size, or the row just becoming a strip/tablet row) re-derives both
+        // Tablet Price and the clamped whole-strip price together, so they can never disagree.
+        if (isStripTabletRow(next) && 'unitSellingPricePaise' in patch) {
+          const stripPaise = next.packSize ? next.unitSellingPricePaise! * next.packSize : next.unitSellingPricePaise!;
+          next.sellingPricePaise = next.mrpPaise != null ? Math.min(stripPaise, next.mrpPaise) : stripPaise;
+        } else if (
+          isStripTabletRow(next) &&
+          (becameStrip || 'saleRatePaise' in patch || 'packSize' in patch || 'purchaseUnit' in patch || 'baseUnit' in patch)
+        ) {
+          const derived = deriveStripPricing(next, saleRateUnits[id] ?? DEFAULT_SALE_RATE_UNIT);
+          next.unitSellingPricePaise = derived.unitSellingPricePaise;
+          next.sellingPricePaise = derived.sellingPricePaise;
+        } else if (isStripTabletRow(next) && next.packSize != null) {
+          const tabletPaise = next.unitSellingPricePaise ?? next.saleRatePaise;
+          const stripPaise = tabletPaise * next.packSize;
+          next.sellingPricePaise = next.mrpPaise != null ? Math.min(stripPaise, next.mrpPaise) : stripPaise;
         }
         return next;
       }),
     );
     setStatus(null);
+  }
+
+  /** Flips a strip/tablet row's "Sale Rate is per" choice and immediately re-derives Tablet
+   *  Price / the whole-strip price from it, via the same deriveStripPricing() editReviewField()
+   *  uses, so the numbers update the instant the reviewer picks Strip vs. Tablet. */
+  function setSaleRateUnit(id: string, unit: SaleRateUnit) {
+    setSaleRateUnits((current) => ({ ...current, [id]: unit }));
+    setItems((current) =>
+      current.map((item) => {
+        if (item.id !== id || !isStripTabletRow(item)) return item;
+        const derived = deriveStripPricing(item, unit);
+        return { ...item, unitSellingPricePaise: derived.unitSellingPricePaise, sellingPricePaise: derived.sellingPricePaise };
+      }),
+    );
+    setStatus(null);
+  }
+
+  /** Appends a blank row the reviewer fills in by hand, and opens it for editing immediately —
+   *  reuses the existing edit-mode machinery rather than a separate mode system. */
+  function addManualRow() {
+    if (!view) return;
+    const nextSno = items.reduce((max, item) => Math.max(max, item.sNo), 0) + 1;
+    const row = blankManualItem(nextSno);
+    setItems((current) => [...current, row]);
+    setEditingIds((current) => new Set(current).add(row.id));
+    setEditingPriceIds((current) => new Set(current).add(row.id));
+    setStatus(null);
+  }
+
+  /** Sets a row's Flat/Net rate-basis toggle and re-interprets its already-typed Purchase Cost
+   *  under the new basis, so switching the toggle doesn't silently change what gets charged. */
+  function setRateBasis(id: string, basis: RateBasis) {
+    setItems((current) =>
+      current.map((item) => {
+        if (item.id !== id || item.purchaseCostPaise == null) return item;
+        const from = rateBasisById[id] ?? DEFAULT_RATE_BASIS;
+        if (from === basis) return item;
+        const gstFactor = 1 + (item.cgstPercent + item.sgstPercent) / 100;
+        const flatPaise = from === 'NET' ? Math.round(item.purchaseCostPaise * gstFactor) : item.purchaseCostPaise;
+        const nextPaise = basis === 'NET' ? Math.round(flatPaise / gstFactor) : flatPaise;
+        return { ...item, purchaseCostPaise: nextPaise };
+      }),
+    );
+    setRateBasisById((current) => ({ ...current, [id]: basis }));
   }
 
   function toggleRowEdit(id: string) {
@@ -149,10 +516,20 @@ export function PurchaseImportReviewPage({ importId, onBack }: PurchaseImportRev
     });
   }
 
+  function togglePriceEdit(id: string) {
+    setEditingPriceIds((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
   const blockers = useMemo(() => {
     const review = items.filter((item) => item.parseStatus === 'REVIEW_REQUIRED').length;
     const missing = items.filter((item) => !rowReady(item)).length;
-    return { review, missing };
+    const unresolvedMatch = items.filter((item) => item.matchStatus === 'UNMATCHED').length;
+    return { review, missing, unresolvedMatch };
   }, [items]);
 
   const totals = useMemo(
@@ -165,22 +542,52 @@ export function PurchaseImportReviewPage({ importId, onBack }: PurchaseImportRev
       cgstPaise: items.reduce((sum, item) => sum + item.cgstPaise, 0),
       sgstPaise: items.reduce((sum, item) => sum + item.sgstPaise, 0),
       totalPaise: items.reduce((sum, item) => sum + item.totalPaise, 0),
+      salesPaise: items.reduce((sum, item) => sum + (lineSalesPaise(item) ?? 0), 0),
+      profitPaise: items.reduce((sum, item) => sum + (lineProfitPaise(item) ?? 0), 0),
     }),
     [items],
   );
 
-  // Review-required rows first (so they surface on page 1 instead of being
-  // buried among 100+ clean rows), S.No order preserved within each group.
+  // Anything that still blocks Confirm — a parse needing review, an
+  // ambiguous match still needing the reviewer's pick, or a row missing a
+  // usable batch/expiry/price — surfaces on page 1 instead of being buried
+  // among 100+ clean rows. S.No order preserved within each group.
+  const needsAttention = (item: PurchaseInvoiceItemView) =>
+    item.parseStatus === 'REVIEW_REQUIRED' || item.matchStatus === 'UNMATCHED' || !rowReady(item);
+
   const sortedItems = useMemo(
     () =>
       items.slice().sort((a, b) => {
-        if (a.parseStatus !== b.parseStatus) return a.parseStatus === 'REVIEW_REQUIRED' ? -1 : 1;
+        const aAttn = needsAttention(a);
+        const bAttn = needsAttention(b);
+        if (aAttn !== bAttn) return aAttn ? -1 : 1;
         return a.sNo - b.sNo;
       }),
     [items],
   );
 
-  const canConfirm = view?.invoice.status === 'REVIEW' && blockers.review === 0 && items.every(rowReady);
+  const canConfirm =
+    view?.invoice.status === 'REVIEW' &&
+    blockers.review === 0 &&
+    blockers.unresolvedMatch === 0 &&
+    items.every(rowReady);
+
+  // The 4 catalog-snapshot columns (SKU/Pack/GST %/Pharmacy) are only ever
+  // filled once matching to an existing product ships; until then every row
+  // is always blank ('—') here, so hide the whole group rather than show 4
+  // dead columns. Checked against the full item list, not just the current
+  // page, so the columns don't appear/disappear while paging.
+  const showCatalogSnapshot = useMemo(
+    () =>
+      items.some(
+        (item) =>
+          item.productSku != null ||
+          item.productPackLabel != null ||
+          item.productGstRatePercent != null ||
+          item.productIsPharmacy != null,
+      ),
+    [items],
+  );
 
   // Read from the freshly fetched view, not the locally-defaulted `items`
   // state (withImportDefaults blanks productId/matchedProduct on every
@@ -219,9 +626,16 @@ export function PurchaseImportReviewPage({ importId, onBack }: PurchaseImportRev
       packSize: item.packSize,
       baseUnit: item.baseUnit ? (item.baseUnit as PurchaseBaseUnit) : null,
       sellingPricePaise: item.sellingPricePaise,
+      unitSellingPricePaise: item.unitSellingPricePaise,
       parseStatus: item.parseStatus,
+      freeQty: item.freeQty,
+      scheme: item.scheme,
+      schemePercent: item.schemePercent,
+      discountPercent: item.discountPercent,
+      barcodeValue: item.barcodeValue,
     }));
-    return updatePurchaseInvoiceItems(token, importId, payload);
+    if (!savedImportId) return null;
+    return updatePurchaseInvoiceItems(token, savedImportId, payload, { billDiscountPaise, netAmountPaise });
   }
 
   async function handleSave() {
@@ -243,14 +657,76 @@ export function PurchaseImportReviewPage({ importId, onBack }: PurchaseImportRev
   }
 
   async function handleConfirm() {
-    if (!token || !canConfirm) return;
+    if (!token || !canConfirm || !view) return;
     setError(null);
     setSaving(true);
     try {
-      await persist();
-      const summary = await confirmPurchaseInvoice(token, importId);
+      let importId = savedImportId;
+      let productsCreated = 0;
+      let batchesCreated = 0;
+      let batchesUpdated = 0;
+      if (pending) {
+        const summary = await confirmUploadedPurchase(token, pending.file, {
+          invoice: {
+            billNo: view.invoice.billNo,
+            billDate: view.invoice.billDate,
+            supplierName: view.invoice.supplierName,
+            supplierGst: view.invoice.supplierGst ?? null,
+            buyerGst: view.invoice.buyerGst ?? null,
+            grandTotalPaise: view.invoice.grandTotalPaise,
+            billDiscountPaise,
+            netAmountPaise,
+            validationWarnings: view.invoice.validationWarnings,
+          },
+          items: items.map((item) => ({
+            id: item.id,
+            productId: item.productId,
+            matchStatus: item.matchStatus,
+            productName: item.productName,
+            hsnCode: item.hsnCode,
+            batchNo: item.batchNo,
+            expDate: item.expDate,
+            mrpPaise: item.mrpPaise,
+            saleRatePaise: item.saleRatePaise,
+            cgstPercent: item.cgstPercent,
+            sgstPercent: item.sgstPercent,
+            purchaseCostPaise: item.purchaseCostPaise,
+            quantity: item.quantity,
+            purchaseUnit: item.purchaseUnit ? (item.purchaseUnit as PurchaseUnit) : null,
+            packSize: item.packSize,
+            baseUnit: item.baseUnit ? (item.baseUnit as PurchaseBaseUnit) : null,
+            sellingPricePaise: item.sellingPricePaise,
+            unitSellingPricePaise: item.unitSellingPricePaise,
+            parseStatus: item.parseStatus,
+            freeQty: item.freeQty,
+            scheme: item.scheme,
+            schemePercent: item.schemePercent,
+            discountPercent: item.discountPercent,
+            barcodeValue: item.barcodeValue,
+            sNo: item.sNo,
+            amountPaise: item.amountPaise,
+            taxablePaise: item.taxablePaise,
+            cgstPaise: item.cgstPaise,
+            sgstPaise: item.sgstPaise,
+            totalPaise: item.totalPaise,
+          })),
+        });
+        importId = summary.importId;
+        productsCreated = summary.productsCreated;
+        batchesCreated = summary.batchesCreated;
+        batchesUpdated = summary.batchesUpdated;
+        onConfirmed(summary.importId);
+      } else if (importId) {
+        await persist();
+        const summary = await confirmPurchaseInvoice(token, importId);
+        productsCreated = summary.productsCreated;
+        batchesCreated = summary.batchesCreated;
+        batchesUpdated = summary.batchesUpdated;
+      } else {
+        return;
+      }
       setStatus(
-        `Confirmed: ${summary.productsCreated} new products, ${summary.batchesCreated} new batches, ${summary.batchesUpdated} updated batches. Stock was not added — record stock separately.`,
+        `Confirmed: ${productsCreated} new products, ${batchesCreated} new batches, ${batchesUpdated} updated batches. Stock is the tablet count (strips × tablets per strip).`,
       );
       const refreshed = await getPurchaseInvoice(token, importId);
       setView(refreshed);
@@ -288,15 +764,15 @@ export function PurchaseImportReviewPage({ importId, onBack }: PurchaseImportRev
           <button type="button" className="ghost" onClick={onBack} disabled={saving}>
             Back
           </button>
+          {!confirmed && !pending ? (
+            <button type="button" className="ghost" onClick={() => void handleSave()} disabled={saving}>
+              Save draft
+            </button>
+          ) : null}
           {!confirmed ? (
-            <>
-              <button type="button" className="ghost" onClick={() => void handleSave()} disabled={saving}>
-                Save draft
-              </button>
-              <button type="button" onClick={() => void handleConfirm()} disabled={!canConfirm || saving}>
-                {saving ? 'Working…' : 'Confirm import'}
-              </button>
-            </>
+            <button type="button" onClick={() => void handleConfirm()} disabled={!canConfirm || saving}>
+              {saving ? 'Working…' : 'Confirm import'}
+            </button>
           ) : null}
           {confirmed && printLabelItems.length > 0 ? (
             <button type="button" className="ghost" onClick={() => setShowLabels((current) => !current)}>
@@ -316,14 +792,19 @@ export function PurchaseImportReviewPage({ importId, onBack }: PurchaseImportRev
 
       <p className="muted">
         Values below are exactly as read from the PDF. Click Edit on a row to correct any of its imported values
-        before saving or confirming — editing locks again once you Save draft or Confirm import. Every row will be
-        inserted as a new product on confirm; matching to existing products comes in a later update. Review{' '}
-        {blockers.review}.
+        {pending
+          ? ' before confirming. Nothing is stored until you click Confirm import. Leaving this screen discards the bill.'
+          : ' before saving or confirming — editing locks again once you Save draft or Confirm import.'}{' '}
+        A row that matches an existing product's name adds stock to it; a row with no match becomes a new product. A
+        name that matches more than one existing product needs the Match column resolved below before Confirm.
+        Review {blockers.review}.
       </p>
 
       {!canConfirm && !confirmed ? (
         <p className="muted">
-          Confirm stays disabled until every review row below has a usable batch and expiry, then is accepted.
+          Confirm stays disabled until every review row below has a usable batch and expiry (then accepted), and
+          every ambiguous product match is resolved
+          {blockers.unresolvedMatch > 0 ? ` (${blockers.unresolvedMatch} unresolved)` : ''}.
         </p>
       ) : null}
 
@@ -343,33 +824,70 @@ export function PurchaseImportReviewPage({ importId, onBack }: PurchaseImportRev
       ) : null}
 
       <section className="panel">
+        <div className="panel-header-row">
+          <h3>
+            {items.length} line{items.length === 1 ? '' : 's'}, {totals.quantity} unit
+            {totals.quantity === 1 ? '' : 's'}
+          </h3>
+          <div className="header-actions">
+            {!confirmed ? (
+              <button type="button" className="ghost" disabled={saving} onClick={addManualRow}>
+                + New medicine
+              </button>
+            ) : null}
+            <div className="columns-menu">
+              <button
+                type="button"
+                className="ghost"
+                aria-expanded={columnsMenuOpen}
+                onClick={() => setColumnsMenuOpen((open) => !open)}
+              >
+                Columns
+              </button>
+              {columnsMenuOpen ? (
+                <div className="columns-menu-panel" role="menu">
+                  <p className="muted">Columns on this screen</p>
+                  {OPTIONAL_COLUMNS.map((col) => (
+                    <label key={col.key} className="columns-menu-item">
+                      <input
+                        type="checkbox"
+                        checked={visibleColumns[col.key]}
+                        onChange={(e) =>
+                          setVisibleColumns((current) => ({ ...current, [col.key]: e.target.checked }))
+                        }
+                      />
+                      {col.label}
+                    </label>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </div>
         <div className="table-wrap">
-          <table className="review-table">
+          <table className="review-table table-card-mobile label-stack">
             <thead>
               <tr>
-                <th>S No</th>
-                <th>HSN Code</th>
                 <th>Product Name</th>
-                <th>SKU</th>
-                <th>Pack</th>
-                <th>GST %</th>
-                <th>Pharmacy</th>
+                <th>Match</th>
+                {visibleColumns.barcode ? <th>Barcode</th> : null}
                 <th>Batch No.</th>
                 <th>Exp. Date</th>
-                <th>MRP (Pack)</th>
-                <th>Sale Rate</th>
                 <th>Quantity</th>
+                {visibleColumns.free ? <th>Free</th> : null}
+                <th>Tablets / strip</th>
                 <th>Purchase Unit</th>
                 <th>Base Unit</th>
-                <th>Pack Size</th>
+                <th>Sale Rate</th>
+                <th>Tablet Price</th>
                 <th>Purchase Cost</th>
-                <th>Amount</th>
-                <th>Taxable Amount</th>
-                <th>CGST %</th>
-                <th>CGST Amount</th>
-                <th>SGST %</th>
-                <th>SGST Amount</th>
-                <th>Total</th>
+                {visibleColumns.scheme ? <th>Scheme</th> : null}
+                {visibleColumns.schPercent ? <th>Sch %</th> : null}
+                {visibleColumns.discPercent ? <th>Disc %</th> : null}
+                <th>Purchase total</th>
+                <th>Sales total</th>
+                <th>Profit</th>
+                {visibleColumns.margin ? <th>Margin</th> : null}
                 <th>Status</th>
                 <th>Actions</th>
               </tr>
@@ -380,29 +898,44 @@ export function PurchaseImportReviewPage({ importId, onBack }: PurchaseImportRev
                   key={item.id}
                   item={item}
                   disabled={saving || confirmed}
-                  editing={editingIds.has(item.id)}
+                  editingGeneral={editingIds.has(item.id)}
+                  editingPrice={editingPriceIds.has(item.id)}
+                  saleRateUnit={saleRateUnits[item.id] ?? DEFAULT_SALE_RATE_UNIT}
                   onToggleEdit={() => toggleRowEdit(item.id)}
+                  onTogglePriceEdit={() => togglePriceEdit(item.id)}
                   onAcceptParse={() => acceptParse(item.id)}
                   onEditField={(patch) => editReviewField(item.id, patch)}
+                  onSetMatch={(productId) => setItemMatch(item.id, productId)}
+                  onSetSaleRateUnit={(unit) => setSaleRateUnit(item.id, unit)}
+                  showCatalogSnapshot={showCatalogSnapshot}
+                  rateBasis={rateBasisById[item.id] ?? DEFAULT_RATE_BASIS}
+                  onSetRateBasis={(basis) => setRateBasis(item.id, basis)}
+                  visibleColumns={visibleColumns}
                 />
               ))}
             </tbody>
             <tfoot>
               <tr className="totals-row">
-                {/* Spans S No .. Sale Rate, including the 4 catalog-snapshot columns. */}
-                <td colSpan={11}>Total — all {items.length} rows ({totals.ok} OK, {totals.review} review)</td>
+                <td colSpan={visibleColumns.barcode ? 5 : 4}>
+                  Total — all {items.length} rows ({totals.ok} OK, {totals.review} review
+                  {blockers.unresolvedMatch > 0 ? `, ${blockers.unresolvedMatch} unresolved match` : ''})
+                </td>
                 <td>{totals.quantity}</td>
+                {visibleColumns.free ? <td /> : null}
                 <td />
                 <td />
                 <td />
                 <td />
-                <td>{rupees(totals.amountPaise)}</td>
-                <td>{rupees(totals.taxablePaise)}</td>
                 <td />
-                <td>{rupees(totals.cgstPaise)}</td>
                 <td />
-                <td>{rupees(totals.sgstPaise)}</td>
+                {visibleColumns.scheme ? <td /> : null}
+                {visibleColumns.schPercent ? <td /> : null}
+                {visibleColumns.discPercent ? <td /> : null}
                 <td>{rupees(totals.totalPaise)}</td>
+                <td>{rupees(totals.salesPaise)}</td>
+                <td>{rupees(totals.profitPaise)}</td>
+                {visibleColumns.margin ? <td /> : null}
+                <td />
                 <td />
               </tr>
             </tfoot>
@@ -437,6 +970,55 @@ export function PurchaseImportReviewPage({ importId, onBack }: PurchaseImportRev
           </div>
         </div>
       </section>
+
+      {!confirmed ? (
+        <section className="panel purchase-bill-footer">
+          <div className="purchase-bill-footer-item">
+            <span className="invoice-detail-label">Goods</span>
+            {rupees(totals.amountPaise)}
+          </div>
+          <div className="purchase-bill-footer-item">
+            <span className="invoice-detail-label">Bill Discount</span>
+            <MoneyInput
+              paise={billDiscountPaise}
+              disabled={saving}
+              ariaLabel="Bill discount"
+              minZero
+              onPaise={(paise) => {
+                setBillDiscountPaise(paise);
+                if (!netAmountTouched) {
+                  setNetAmountPaise(Math.max(0, Math.round((view.invoice.grandTotalPaise - paise) / 100) * 100));
+                }
+              }}
+            />
+          </div>
+          <div className="purchase-bill-footer-item">
+            <span className="invoice-detail-label">Taxable</span>
+            {rupees(totals.taxablePaise)}
+          </div>
+          <div className="purchase-bill-footer-item">
+            <span className="invoice-detail-label">GST</span>
+            {rupees(totals.cgstPaise + totals.sgstPaise)}
+          </div>
+          <div className="purchase-bill-footer-item">
+            <span className="invoice-detail-label">Round off</span>
+            {rupees(netAmountPaise - (view.invoice.grandTotalPaise - billDiscountPaise))}
+          </div>
+          <div className="purchase-bill-footer-item purchase-bill-footer-net">
+            <span className="invoice-detail-label">Total printed on the bill</span>
+            <MoneyInput
+              paise={netAmountPaise}
+              disabled={saving}
+              ariaLabel="Total printed on the bill"
+              minZero
+              onPaise={(paise) => {
+                setNetAmountPaise(paise);
+                setNetAmountTouched(true);
+              }}
+            />
+          </div>
+        </section>
+      ) : null}
     </div>
   );
 }
@@ -446,19 +1028,188 @@ function rupeesToPaise(value: string): number {
   return Number.isFinite(parsed) ? Math.round(parsed * 100) : 0;
 }
 
+/** Rupee box. A focused 0.00 clears so the next keystroke replaces it. An empty blur stores 0. */
+function MoneyInput({
+  paise,
+  disabled,
+  ariaLabel,
+  minZero,
+  onPaise,
+}: {
+  paise: number;
+  disabled: boolean;
+  ariaLabel: string;
+  minZero?: boolean;
+  onPaise: (paise: number) => void;
+}) {
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState('');
+
+  function commit(raw: string) {
+    const trimmed = raw.trim();
+    const next = trimmed === '' || trimmed === '.' || trimmed === '-' ? 0 : rupeesToPaise(trimmed);
+    onPaise(minZero ? Math.max(0, next) : next);
+  }
+
+  return (
+    <input
+      type="number"
+      step="0.01"
+      min={minZero ? 0 : undefined}
+      value={focused ? draft : rupees(paise)}
+      disabled={disabled}
+      aria-label={ariaLabel}
+      onFocus={() => {
+        setFocused(true);
+        setDraft(paise === 0 ? '' : rupees(paise));
+      }}
+      onChange={(event) => {
+        setDraft(event.target.value);
+        commit(event.target.value);
+      }}
+      onBlur={() => {
+        commit(draft);
+        setFocused(false);
+      }}
+    />
+  );
+}
+
+const MEDICINE_SEARCH_DEBOUNCE_MS = 250;
+
+/** "Type the medicine" typeahead for a manually-added row — reuses the same debounced
+ *  searchProducts()/keyboard-nav pattern PosPage.tsx already uses for barcode/product search,
+ *  rather than a second search implementation. Selecting a suggestion resolves the row to an
+ *  existing product (MATCHED); leaving free-typed text with no selection keeps it NEW, same as
+ *  an unmatched PDF row. */
+function MedicineAutocomplete({
+  value,
+  disabled,
+  onTyped,
+  onSelect,
+}: {
+  value: string;
+  disabled: boolean;
+  onTyped: (name: string) => void;
+  onSelect: (product: ProductSearchResult) => void;
+}) {
+  const token = getAccessToken();
+  const [suggestions, setSuggestions] = useState<ProductSearchResult[]>([]);
+  const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(-1);
+  const requestId = useRef(0);
+  const blurTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (!token || value.trim().length < 2) {
+      setSuggestions([]);
+      return;
+    }
+    const id = ++requestId.current;
+    const timer = setTimeout(() => {
+      searchProducts(token, { q: value.trim(), limit: 10 })
+        .then(({ products }) => {
+          if (requestId.current !== id) return;
+          setSuggestions(products);
+          setActiveIndex(-1);
+        })
+        .catch(() => {
+          if (requestId.current === id) setSuggestions([]);
+        });
+    }, MEDICINE_SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [token, value]);
+
+  function choose(product: ProductSearchResult) {
+    onSelect(product);
+    setSuggestions([]);
+    setOpen(false);
+  }
+
+  return (
+    <div className="medicine-autocomplete">
+      <input
+        value={value}
+        disabled={disabled}
+        aria-label="Type the medicine"
+        placeholder="Type the medicine"
+        autoComplete="off"
+        onChange={(e) => {
+          onTyped(e.target.value);
+          setOpen(true);
+        }}
+        onFocus={() => setOpen(true)}
+        onBlur={() => {
+          blurTimer.current = setTimeout(() => setOpen(false), 150);
+        }}
+        onKeyDown={(e) => {
+          if (!open || suggestions.length === 0) return;
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            setActiveIndex((i) => Math.min(i + 1, suggestions.length - 1));
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            setActiveIndex((i) => Math.max(i - 1, 0));
+          } else if (e.key === 'Enter' && activeIndex >= 0) {
+            e.preventDefault();
+            const picked = suggestions[activeIndex];
+            if (picked) choose(picked);
+          } else if (e.key === 'Escape') {
+            setOpen(false);
+          }
+        }}
+      />
+      {open && suggestions.length > 0 ? (
+        <ul className="medicine-autocomplete-list" role="listbox">
+          {suggestions.map((product, index) => (
+            <li key={product.id}>
+              <button
+                type="button"
+                className={index === activeIndex ? 'active' : undefined}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  if (blurTimer.current) clearTimeout(blurTimer.current);
+                  choose(product);
+                }}
+              >
+                {product.name}
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
 function ReviewRow({
   item,
   disabled,
-  editing,
+  editingGeneral,
+  editingPrice,
+  saleRateUnit,
   onToggleEdit,
+  onTogglePriceEdit,
   onAcceptParse,
   onEditField,
+  onSetMatch,
+  onSetSaleRateUnit,
+  showCatalogSnapshot,
+  rateBasis,
+  onSetRateBasis,
+  visibleColumns,
 }: {
   item: PurchaseInvoiceItemView;
   disabled: boolean;
-  editing: boolean;
+  editingGeneral: boolean;
+  editingPrice: boolean;
+  saleRateUnit: SaleRateUnit;
   onToggleEdit: () => void;
+  onTogglePriceEdit: () => void;
   onAcceptParse: () => void;
+  onSetMatch: (productId: string | null) => void;
+  onSetSaleRateUnit: (unit: SaleRateUnit) => void;
+  showCatalogSnapshot: boolean;
   onEditField: (
     patch: Partial<
       Pick<
@@ -469,6 +1220,7 @@ function ReviewRow({
         | 'expDate'
         | 'mrpPaise'
         | 'saleRatePaise'
+        | 'unitSellingPricePaise'
         | 'quantity'
         | 'cgstPercent'
         | 'sgstPercent'
@@ -476,29 +1228,55 @@ function ReviewRow({
         | 'baseUnit'
         | 'packSize'
         | 'purchaseCostPaise'
+        | 'freeQty'
+        | 'scheme'
+        | 'schemePercent'
+        | 'discountPercent'
+        | 'barcodeValue'
+        | 'productId'
+        | 'matchStatus'
+        | 'matchedProduct'
       >
     >,
   ) => void;
+  rateBasis: RateBasis;
+  onSetRateBasis: (basis: RateBasis) => void;
+  visibleColumns: Record<OptionalColumn, boolean>;
 }) {
   const reviewRequired = item.parseStatus === 'REVIEW_REQUIRED';
-  const editBatchExp = editing || reviewRequired;
+  const editBatchExp = editingGeneral || reviewRequired;
+  const stripRow = isStripTabletRow(item);
+  const tabletQty = stripRow && item.packSize != null && item.packSize > 0 ? item.quantity * item.packSize : null;
+  const perTabletCostPaise = tabletQty != null && tabletQty > 0 ? Math.round(item.amountPaise / tabletQty) : null;
+  const salesPaise = lineSalesPaise(item);
+  const profitPaise = lineProfitPaise(item);
+  const marginPct = marginPercent(item);
+  const columnCount = 16 + Object.values(visibleColumns).filter(Boolean).length;
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const rowClass = reviewRequired ? 'row-amber' : undefined;
   return (
-    <tr className={reviewRequired ? 'row-amber' : undefined}>
-      <td>{item.sNo}</td>
-      <td>
-        {editing ? (
-          <input
-            value={item.hsnCode ?? ''}
+    <>
+    <tr className={rowClass}>
+      <td className="review-name" data-label="Product Name">
+        {editingGeneral && item.isManual ? (
+          <MedicineAutocomplete
+            value={item.productName}
             disabled={disabled}
-            aria-label="HSN code"
-            onChange={(e) => onEditField({ hsnCode: e.target.value })}
+            onTyped={(name) => onEditField({ productName: name, productId: null, matchStatus: 'NEW', matchedProduct: null })}
+            onSelect={(product) =>
+              onEditField({
+                productName: product.name,
+                productId: product.id,
+                matchStatus: 'MATCHED',
+                matchedProduct: { id: product.id, name: product.name, sku: null, barcode: product.barcodes[0] ?? null },
+                mrpPaise: product.mrpPaise ?? item.mrpPaise,
+                cgstPercent: item.cgstPercent === 0 ? product.gstRatePercent / 2 : item.cgstPercent,
+                sgstPercent: item.sgstPercent === 0 ? product.gstRatePercent / 2 : item.sgstPercent,
+                packSize: product.unitsPerPack ?? item.packSize,
+              })
+            }
           />
-        ) : (
-          item.hsnCode ?? ''
-        )}
-      </td>
-      <td className="review-name">
-        {editing ? (
+        ) : editingGeneral ? (
           <input
             value={item.productName}
             disabled={disabled}
@@ -509,17 +1287,47 @@ function ReviewRow({
           item.productName
         )}
       </td>
-      {/* Catalog snapshot — read-only, filled server-side when the row is linked to a
-          product. Blank until Confirm creates/links one. */}
-      <td className="muted">{item.productSku ?? '—'}</td>
-      <td className="muted">{item.productPackLabel ?? '—'}</td>
-      <td className="muted">
-        {item.productGstRatePercent == null ? '—' : item.productGstRatePercent}
+      <td data-label="Match">
+        {item.matchStatus === 'UNMATCHED' ? (
+          <select
+            value=""
+            disabled={disabled}
+            aria-label="Resolve product match"
+            className="match-picker match-picker-unresolved"
+            onChange={(e) => onSetMatch(e.target.value === '__new__' ? null : e.target.value)}
+          >
+            <option value="" disabled>
+              {item.matchCandidates.length} existing products — choose one
+            </option>
+            {item.matchCandidates.map((candidate) => (
+              <option key={candidate.id} value={candidate.id}>
+                {candidate.name}
+              </option>
+            ))}
+            <option value="__new__">Add as new product</option>
+          </select>
+        ) : item.matchStatus === 'MATCHED' ? (
+          <span className="muted">Matched: {item.matchedProduct?.name ?? 'existing product'}</span>
+        ) : (
+          <span className="muted">New product</span>
+        )}
       </td>
-      <td className="muted">
-        {item.productIsPharmacy == null ? '—' : item.productIsPharmacy ? 'Yes' : 'No'}
-      </td>
-      <td>
+      {visibleColumns.barcode ? (
+        <td data-label="Barcode">
+          {item.matchStatus === 'NEW' && editingGeneral ? (
+            <input
+              value={item.barcodeValue ?? ''}
+              disabled={disabled}
+              aria-label="Barcode override"
+              placeholder="Auto-generated"
+              onChange={(e) => onEditField({ barcodeValue: e.target.value.trim() || null })}
+            />
+          ) : (
+            item.barcodeValue ?? (item.matchStatus === 'NEW' ? <span className="muted">Auto</span> : '—')
+          )}
+        </td>
+      ) : null}
+      <td data-label="Batch No.">
         {editBatchExp ? (
           <input
             value={item.batchNo}
@@ -531,7 +1339,7 @@ function ReviewRow({
           item.batchNo
         )}
       </td>
-      <td>
+      <td data-label="Exp. Date">
         {editBatchExp ? (
           <input
             type="date"
@@ -544,36 +1352,8 @@ function ReviewRow({
           item.expDate
         )}
       </td>
-      <td>
-        {editing ? (
-          <input
-            type="number"
-            step="0.01"
-            value={rupees(item.mrpPaise)}
-            disabled={disabled}
-            aria-label="MRP"
-            onChange={(e) => onEditField({ mrpPaise: rupeesToPaise(e.target.value) })}
-          />
-        ) : (
-          rupees(item.mrpPaise)
-        )}
-      </td>
-      <td>
-        {editing ? (
-          <input
-            type="number"
-            step="0.01"
-            value={rupees(item.saleRatePaise)}
-            disabled={disabled}
-            aria-label="Sale rate"
-            onChange={(e) => onEditField({ saleRatePaise: rupeesToPaise(e.target.value) })}
-          />
-        ) : (
-          rupees(item.saleRatePaise)
-        )}
-      </td>
-      <td>
-        {editing ? (
+      <td data-label="Quantity">
+        {editingGeneral ? (
           <input
             type="number"
             step="1"
@@ -587,8 +1367,55 @@ function ReviewRow({
           item.quantity
         )}
       </td>
-      <td>
-        {editing ? (
+      {visibleColumns.free ? (
+        <td data-label="Free">
+          {editingGeneral ? (
+            <input
+              type="number"
+              step="1"
+              min="0"
+              value={item.freeQty ?? ''}
+              disabled={disabled}
+              aria-label="Free quantity"
+              onChange={(e) => {
+                const parsed = Math.round(Number(e.target.value));
+                onEditField({ freeQty: Number.isFinite(parsed) && parsed >= 0 ? parsed : null });
+              }}
+            />
+          ) : (
+            (item.freeQty ?? '—')
+          )}
+        </td>
+      ) : null}
+      <td data-label="Tablets / strip">
+        {stripRow ? (
+          <>
+            <input
+              type="number"
+              step="1"
+              min="1"
+              value={item.packSize ?? ''}
+              disabled={disabled}
+              aria-label="Tablets per strip"
+              onChange={(e) => {
+                const parsed = Math.round(Number(e.target.value));
+                onEditField({ packSize: Number.isFinite(parsed) && parsed > 0 ? parsed : null });
+              }}
+            />
+            {tabletQty != null ? (
+              <div className="muted">
+                {item.quantity} × {item.packSize} = {tabletQty} tablets
+              </div>
+            ) : (
+              <div className="muted">tablets in 1 strip</div>
+            )}
+          </>
+        ) : (
+          '—'
+        )}
+      </td>
+      <td data-label="Purchase Unit">
+        {editingGeneral || editingPrice ? (
           <select
             value={item.purchaseUnit ?? ''}
             disabled={disabled}
@@ -605,8 +1432,8 @@ function ReviewRow({
           (item.purchaseUnit ?? '—')
         )}
       </td>
-      <td>
-        {editing ? (
+      <td data-label="Base Unit">
+        {editingGeneral || editingPrice ? (
           <select
             value={item.baseUnit ?? ''}
             disabled={disabled}
@@ -623,70 +1450,157 @@ function ReviewRow({
           (item.baseUnit ?? '—')
         )}
       </td>
-      <td>
-        {editing ? (
-          <input
-            type="number"
-            step="1"
-            min="1"
-            value={item.packSize ?? ''}
+      <td data-label="Sale Rate">
+        {editingPrice ? (
+          <MoneyInput
+            paise={item.saleRatePaise}
             disabled={disabled}
-            aria-label="Pack size"
-            onChange={(e) => onEditField({ packSize: Math.max(1, Math.round(Number(e.target.value) || 1)) })}
+            ariaLabel={stripRow ? `Sale rate per ${saleRateUnit.toLowerCase()}` : 'Sale rate'}
+            onPaise={(paise) => onEditField({ saleRatePaise: paise })}
           />
         ) : (
-          (item.packSize ?? '—')
+          rupees(item.saleRatePaise)
+        )}
+        {stripRow ? (
+          <div className="unit-toggle" role="group" aria-label="Sale rate is per">
+            <button
+              type="button"
+              className={saleRateUnit === 'STRIP' ? 'active' : undefined}
+              disabled={disabled}
+              onClick={() => onSetSaleRateUnit('STRIP')}
+            >
+              per strip
+            </button>
+            <button
+              type="button"
+              className={saleRateUnit === 'TABLET' ? 'active' : undefined}
+              disabled={disabled}
+              onClick={() => onSetSaleRateUnit('TABLET')}
+            >
+              per tablet
+            </button>
+          </div>
+        ) : null}
+      </td>
+      <td data-label="Tablet Price" className={stripRow ? undefined : item.unitSellingPricePaise == null ? 'muted' : undefined}>
+        {editingPrice ? (
+          <MoneyInput
+            paise={
+              item.unitSellingPricePaise != null
+                ? item.unitSellingPricePaise
+                : item.packSize
+                  ? Math.round(item.saleRatePaise / item.packSize)
+                  : item.saleRatePaise
+            }
+            disabled={disabled}
+            ariaLabel="Tablet price"
+            onPaise={(paise) => onEditField({ unitSellingPricePaise: paise })}
+          />
+        ) : item.unitSellingPricePaise != null ? (
+          rupees(item.unitSellingPricePaise)
+        ) : item.packSize ? (
+          rupees(Math.round(item.saleRatePaise / item.packSize))
+        ) : (
+          '—'
         )}
       </td>
-      <td>
-        {editing ? (
-          <input
-            type="number"
-            step="0.01"
-            min="0"
-            value={rupees(item.purchaseCostPaise)}
+      <td data-label="Purchase Cost">
+        {editingPrice ? (
+          <MoneyInput
+            paise={item.purchaseCostPaise ?? 0}
             disabled={disabled}
-            aria-label="Purchase cost"
-            onChange={(e) => onEditField({ purchaseCostPaise: Math.max(0, rupeesToPaise(e.target.value)) })}
+            ariaLabel="Purchase cost"
+            minZero
+            onPaise={(paise) => onEditField({ purchaseCostPaise: paise })}
           />
         ) : (
           rupees(item.purchaseCostPaise)
         )}
+        {perTabletCostPaise != null ? <div className="muted">{rupees(perTabletCostPaise)} / tablet</div> : null}
+        {editingPrice ? (
+          <div className="unit-toggle" role="group" aria-label="Rate on bill">
+            <button
+              type="button"
+              className={rateBasis === 'FLAT' ? 'active' : undefined}
+              disabled={disabled}
+              onClick={() => onSetRateBasis('FLAT')}
+            >
+              Flat rate + GST
+            </button>
+            <button
+              type="button"
+              className={rateBasis === 'NET' ? 'active' : undefined}
+              disabled={disabled}
+              onClick={() => onSetRateBasis('NET')}
+            >
+              Net rate (incl. GST)
+            </button>
+          </div>
+        ) : null}
       </td>
-      <td>{rupees(item.amountPaise)}</td>
-      <td>{rupees(item.taxablePaise)}</td>
-      <td>
-        {editing ? (
-          <input
-            type="number"
-            step="0.01"
-            value={item.cgstPercent}
-            disabled={disabled}
-            aria-label="CGST %"
-            onChange={(e) => onEditField({ cgstPercent: Number(e.target.value) || 0 })}
-          />
-        ) : (
-          item.cgstPercent
-        )}
-      </td>
-      <td>{rupees(item.cgstPaise)}</td>
-      <td>
-        {editing ? (
-          <input
-            type="number"
-            step="0.01"
-            value={item.sgstPercent}
-            disabled={disabled}
-            aria-label="SGST %"
-            onChange={(e) => onEditField({ sgstPercent: Number(e.target.value) || 0 })}
-          />
-        ) : (
-          item.sgstPercent
-        )}
-      </td>
-      <td>{rupees(item.sgstPaise)}</td>
-      <td>{rupees(item.totalPaise)}</td>
-      <td>
+      {visibleColumns.scheme ? (
+        <td data-label="Scheme">
+          {editingGeneral ? (
+            <input
+              value={item.scheme ?? ''}
+              disabled={disabled}
+              aria-label="Scheme"
+              onChange={(e) => onEditField({ scheme: e.target.value.trim() || null })}
+            />
+          ) : (
+            (item.scheme ?? '—')
+          )}
+        </td>
+      ) : null}
+      {visibleColumns.schPercent ? (
+        <td data-label="Sch %">
+          {editingGeneral ? (
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              max="100"
+              value={item.schemePercent ?? ''}
+              disabled={disabled}
+              aria-label="Scheme %"
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                onEditField({ schemePercent: e.target.value === '' ? null : Number.isFinite(v) ? v : null });
+              }}
+            />
+          ) : (
+            (item.schemePercent ?? '—')
+          )}
+        </td>
+      ) : null}
+      {visibleColumns.discPercent ? (
+        <td data-label="Disc %">
+          {editingGeneral ? (
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              max="100"
+              value={item.discountPercent ?? ''}
+              disabled={disabled}
+              aria-label="Discount %"
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                onEditField({ discountPercent: e.target.value === '' ? null : Number.isFinite(v) ? v : null });
+              }}
+            />
+          ) : (
+            (item.discountPercent ?? '—')
+          )}
+        </td>
+      ) : null}
+      <td data-label="Purchase total">{rupees(item.totalPaise)}</td>
+      <td data-label="Sales total">{salesPaise == null ? '—' : rupees(salesPaise)}</td>
+      <td data-label="Profit">{profitPaise == null ? '—' : rupees(profitPaise)}</td>
+      {visibleColumns.margin ? (
+        <td data-label="Margin">{marginPct == null ? '—' : `${marginPct.toFixed(1)}%`}</td>
+      ) : null}
+      <td data-label="Status">
         {item.parseStatus === 'REVIEW_REQUIRED' ? (
           <label className="accept-parse">
             <input
@@ -701,11 +1615,145 @@ function ReviewRow({
           item.parseStatus
         )}
       </td>
-      <td>
+      <td className="review-actions" data-label="Actions">
+        <button
+          type="button"
+          className="ghost"
+          aria-expanded={detailsOpen}
+          onClick={() => setDetailsOpen((open) => !open)}
+        >
+          {detailsOpen ? 'Hide invoice details' : 'Invoice details'}
+        </button>
+        <button type="button" className="ghost" disabled={disabled} onClick={onTogglePriceEdit}>
+          {editingPrice ? 'Done' : 'Edit price'}
+        </button>
         <button type="button" className="ghost" disabled={disabled} onClick={onToggleEdit}>
-          {editing ? 'Done' : 'Edit'}
+          {editingGeneral ? 'Done' : 'Edit'}
         </button>
       </td>
     </tr>
+    {detailsOpen ? (
+      <tr className={`invoice-details-row${rowClass ? ` ${rowClass}` : ''}`}>
+        <td colSpan={columnCount}>
+          <div className="invoice-details">
+            <div>
+              <span className="invoice-detail-label">S No</span>
+              {item.sNo}
+            </div>
+            <div>
+              <span className="invoice-detail-label">HSN</span>
+              {editingGeneral ? (
+                <input
+                  value={item.hsnCode ?? ''}
+                  disabled={disabled}
+                  aria-label="HSN code"
+                  onChange={(e) => onEditField({ hsnCode: e.target.value })}
+                />
+              ) : (
+                (item.hsnCode ?? '—')
+              )}
+            </div>
+            <div>
+              <span className="invoice-detail-label">MRP</span>
+              {editingPrice ? (
+                <MoneyInput
+                  paise={item.mrpPaise}
+                  disabled={disabled}
+                  ariaLabel="MRP"
+                  onPaise={(paise) => onEditField({ mrpPaise: paise })}
+                />
+              ) : (
+                rupees(item.mrpPaise)
+              )}
+            </div>
+            <div>
+              <span className="invoice-detail-label">Pack size</span>
+              {stripRow ? (
+                (item.packSize ?? '—')
+              ) : editingGeneral ? (
+                <input
+                  type="number"
+                  step="1"
+                  min="1"
+                  value={item.packSize ?? ''}
+                  disabled={disabled}
+                  aria-label="Pack size"
+                  onChange={(e) => onEditField({ packSize: Math.max(1, Math.round(Number(e.target.value) || 1)) })}
+                />
+              ) : (
+                (item.packSize ?? '—')
+              )}
+            </div>
+            <div>
+              <span className="invoice-detail-label">Amount</span>
+              {rupees(item.amountPaise)}
+            </div>
+            <div>
+              <span className="invoice-detail-label">Taxable amount</span>
+              {rupees(item.taxablePaise)}
+            </div>
+            <div>
+              <span className="invoice-detail-label">CGST %</span>
+              {editingGeneral ? (
+                <input
+                  type="number"
+                  step="0.01"
+                  value={item.cgstPercent}
+                  disabled={disabled}
+                  aria-label="CGST %"
+                  onChange={(e) => onEditField({ cgstPercent: Number(e.target.value) || 0 })}
+                />
+              ) : (
+                item.cgstPercent
+              )}
+            </div>
+            <div>
+              <span className="invoice-detail-label">CGST amount</span>
+              {rupees(item.cgstPaise)}
+            </div>
+            <div>
+              <span className="invoice-detail-label">SGST %</span>
+              {editingGeneral ? (
+                <input
+                  type="number"
+                  step="0.01"
+                  value={item.sgstPercent}
+                  disabled={disabled}
+                  aria-label="SGST %"
+                  onChange={(e) => onEditField({ sgstPercent: Number(e.target.value) || 0 })}
+                />
+              ) : (
+                item.sgstPercent
+              )}
+            </div>
+            <div>
+              <span className="invoice-detail-label">SGST amount</span>
+              {rupees(item.sgstPaise)}
+            </div>
+            {showCatalogSnapshot ? (
+              <>
+                <div>
+                  <span className="invoice-detail-label">SKU</span>
+                  {item.productSku ?? '—'}
+                </div>
+                <div>
+                  <span className="invoice-detail-label">Pack</span>
+                  {item.productPackLabel ?? '—'}
+                </div>
+                <div>
+                  <span className="invoice-detail-label">GST %</span>
+                  {item.productGstRatePercent == null ? '—' : item.productGstRatePercent}
+                </div>
+                <div>
+                  <span className="invoice-detail-label">Pharmacy</span>
+                  {item.productIsPharmacy == null ? '—' : item.productIsPharmacy ? 'Yes' : 'No'}
+                </div>
+              </>
+            ) : null}
+          </div>
+        </td>
+      </tr>
+    ) : null}
+    </>
   );
 }

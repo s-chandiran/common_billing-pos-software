@@ -6,15 +6,20 @@ services:
     environment:
       MYSQL_DATABASE: pos_hospital
       MYSQL_USER: pos_app
-      MYSQL_PASSWORD: ${DB_PASSWORD:-change-me}
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-change-me-root}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set in the root .env — there is no default}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD must be set in the root .env — there is no default}
     command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    # Published on loopback only. Bound to 0.0.0.0 this exposed every pharmacy's data to
+    # the whole LAN, bypassing the API's shop scoping entirely. Use an SSH tunnel for
+    # remote DB access rather than widening this.
     ports:
-      - "3311:3306"
+      - "127.0.0.1:3311:3306"
     volumes:
       - retail_pos_mysql_data:/var/lib/mysql
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-upos_app", "-pchange-me"]
+      # Reads the password from the container's own env instead of repeating a literal —
+      # a hardcoded one silently breaks every boot the moment DB_PASSWORD changes.
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u\"$$MYSQL_USER\" -p\"$$MYSQL_PASSWORD\" --silent"]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -35,13 +40,31 @@ services:
       DB_HOST: mysql
       DB_PORT: 3306
       DB_USER: pos_app
-      DB_PASSWORD: ${DB_PASSWORD:-change-me}
+      DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set in the root .env — there is no default}
       DB_NAME: pos_hospital
-      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-in-production-min-16-chars}
-      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-admin123}
+      JWT_SECRET: "${JWT_SECRET:?JWT_SECRET must be set in the root .env — generate one with: node -e \"console.log(require('crypto').randomBytes(32).toString('hex'))\"}"
+      # NODE_ENV=production above, so the API refuses to start if either of these is
+      # missing or still equals the shipped development default (see config/index.ts
+      # resolveSeedPassword). They only govern accounts the seed CREATES: an admin or
+      # vendor-admin row that already exists keeps its old password until an operator
+      # resets it — see docs/ARCHITECTURE.md § Deployment.
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:?SEED_ADMIN_PASSWORD must be set in the root .env — there is no default}
+      SEED_VENDOR_ADMIN_PASSWORD: ${SEED_VENDOR_ADMIN_PASSWORD:?SEED_VENDOR_ADMIN_PASSWORD must be set in the root .env — this account administers every tenant}
       BACKUP_DIR: /app/apps/local-server/data/backups
+      PURCHASE_INVOICE_DIR: /app/apps/local-server/data/purchase-invoices
+      SHOP_LOGO_DIR: /app/apps/local-server/data/shop-logos
       LOG_LEVEL: info
       FRONTEND_ORIGIN: http://localhost:3080
+      # The web service's nginx is the only thing in front of the API here, and it sets
+      # X-Forwarded-For. Without this every request looks like it came from the nginx
+      # container, which turns the login limiter into a global per-account lockout.
+      # Only ever enable this where a proxy really does front the API — a directly
+      # exposed API must leave it unset, or clients can forge their own source address.
+      TRUST_PROXY: ${TRUST_PROXY:-true}
+      # External origin for product QR links. Left unset here because the fallback (the
+      # requesting host) is right for the usual LAN setup; set it when the API sits behind
+      # a domain or a port the phone cannot infer.
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
       # Notifications. NOTIFY_MODE defaults to sandbox, so a deployment sends nothing
       # until this is explicitly set to `live`. SETTINGS_ENCRYPTION_KEY is unset by
       # default: absent means the WhatsApp channel reports "not configured", while a
@@ -51,10 +74,18 @@ services:
       # integration credential unrecoverable, so back it up with the database.
       NOTIFY_MODE: ${NOTIFY_MODE:-sandbox}
       SETTINGS_ENCRYPTION_KEY: ${SETTINGS_ENCRYPTION_KEY:-}
+      # Self-hosted/dev escape hatch — 'true' disables license checks for every tenant on
+      # this deployment. Leave unset/false unless this stack is a single-operator,
+      # non-SaaS install. See config/index.ts and the CLAUDE.md licensing gotcha.
+      LICENSE_ENFORCEMENT_DISABLED: ${LICENSE_ENFORCEMENT_DISABLED:-false}
     ports:
       - "3005:3000"
     volumes:
+      # Uploads live on the container filesystem by default, so a rebuild used to drop
+      # every shop logo and every stored purchase-invoice PDF while their DB rows survived.
       - retail_pos_backups:/app/apps/local-server/data/backups
+      - retail_pos_purchase_invoices:/app/apps/local-server/data/purchase-invoices
+      - retail_pos_shop_logos:/app/apps/local-server/data/shop-logos
 
   web:
     build:
@@ -69,7 +100,19 @@ services:
         condition: service_healthy
     ports:
       - "3080:80"
+      # Dev-only HTTPS so a phone's camera (getUserMedia) works over the LAN — browsers
+      # refuse camera access on a plain-http origin. Mounts a self-signed cert generated
+      # locally (never committed — see .gitignore); see nginx.conf's comment on the 443
+      # server block and the CLAUDE.md gotcha for the openssl command and PUBLIC_BASE_URL
+      # wiring. Not meant for a real deployment — use a CA-issued cert there instead.
+      - "3443:443"
+    volumes:
+      - ./certs/dev:/etc/nginx/certs:ro
 
+  # Database UI for this machine only. It starts with the rest of the stack
+  # (`docker compose up`) and is bound to loopback, so other machines on the LAN
+  # cannot open it. Host port is 8088: 8081 is often already taken or reserved
+  # by Windows (Hyper-V / excluded port ranges), which leaves the container stopped.
   adminer:
     image: adminer:latest
     container_name: retail-pos-adminer
@@ -80,8 +123,10 @@ services:
     environment:
       ADMINER_DEFAULT_SERVER: mysql
     ports:
-      - "8081:8080"
+      - "127.0.0.1:8088:8080"
 
 volumes:
   retail_pos_mysql_data:
   retail_pos_backups:
+  retail_pos_purchase_invoices:
+  retail_pos_shop_logos:

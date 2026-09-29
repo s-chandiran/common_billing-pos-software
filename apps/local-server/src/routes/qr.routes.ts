@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import QRCode from 'qrcode';
 import { CatalogService, DomainError } from '@retail-pos/domain-core';
 import type { ServerConfig } from '../config/index.js';
@@ -61,6 +61,23 @@ function renderStockPage(product: {
 </html>`;
 }
 
+/** Origin for a QR that a phone camera will open, which is a different question from
+ *  where the server binds. `config.host` is a BIND address — the default `0.0.0.0` is not
+ *  routable, so every label printed before this encoded `http://0.0.0.0:3000/...` and
+ *  scanned to nothing; it also ignored the port the API is actually published on (3005
+ *  behind compose) and any reverse proxy in front.
+ *
+ *  PUBLIC_BASE_URL wins when set. Otherwise fall back to the request's own scheme+host,
+ *  which is correct whenever the phone reaches the API the same way the browser printing
+ *  the label did. `request.protocol`/`request.hostname` honour X-Forwarded-* only when
+ *  trustProxy is on (see config TRUST_PROXY), which is exactly when they should. */
+function qrBaseUrl(config: ServerConfig, request: FastifyRequest): string {
+  if (config.publicBaseUrl) return config.publicBaseUrl;
+  // Fastify 5: `host` carries host:port, `hostname` drops the port — a QR pointing at the
+  // wrong port is as dead as one pointing at 0.0.0.0, so use `host`.
+  return `${request.protocol}://${request.host}`;
+}
+
 export async function registerQrRoutes(
   app: FastifyInstance,
   db: DatabaseConnection,
@@ -76,6 +93,7 @@ export async function registerQrRoutes(
     (token) => tokenSigner.verifyAccessToken(token),
     (sessionId) => isSessionRevoked(db.db, sessionId),
     new SqlTenantRepository(db.db),
+    config.licenseEnforcementDisabled,
   );
 
   const shopId = requireShopId;
@@ -89,7 +107,7 @@ export async function registerQrRoutes(
         await catalogService.getProduct(shopId(request), id);
 
         const token = signQrViewToken(jwtSecret, { productId: id, shopId: shopId(request) });
-        const viewUrl = `http://${config.host}:${config.port}/v1/products/qr-view/${id}?token=${token}`;
+        const viewUrl = `${qrBaseUrl(config, request)}/v1/products/qr-view/${id}?token=${encodeURIComponent(token)}`;
         const qrDataUrl = await QRCode.toDataURL(viewUrl);
 
         reply.send({ success: true, data: { viewUrl, qrDataUrl }, requestId: request.id });

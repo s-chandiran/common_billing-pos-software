@@ -68,6 +68,10 @@ export interface TenantRepository {
 export interface CurrentLicenseRecord {
   expiresAt: string;
   status: 'ACTIVE' | 'REVOKED';
+  /** Null for a license issued outside the plan catalogue (the manual
+   *  raw-date `issueLicense()` override path) — see migration 026. */
+  planCode: string | null;
+  planName: string | null;
 }
 
 export interface SessionRepository {
@@ -150,6 +154,16 @@ export interface LicenseWarning {
   message: string;
 }
 
+/** Plan info shown in the app chrome (plan badge) — deliberately separate from
+ *  LicenseWarning, which only exists in the GRACE state. This is present for
+ *  VALID and GRACE alike; omitted only for a system tenant or when
+ *  LICENSE_ENFORCEMENT_DISABLED skips the license lookup entirely. */
+export interface LicenseSummary {
+  planCode: string | null;
+  planName: string | null;
+  expiresAt: string;
+}
+
 export interface LoginResult {
   accessToken: string;
   refreshToken: string;
@@ -171,6 +185,7 @@ export interface LoginResult {
   };
   terminal: TerminalRecord | null;
   licenseWarning?: LicenseWarning;
+  license?: LicenseSummary;
 }
 
 export interface RefreshResult {

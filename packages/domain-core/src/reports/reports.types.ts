@@ -13,6 +13,31 @@ export interface DailySalesReport {
   payments: PaymentBreakdown[];
 }
 
+/** One GST rate slab (cgst% + sgst%). Sale line totals are tax-inclusive, so
+ *  taxableValuePaise = grossPaise - cgstPaise - sgstPaise. */
+export interface GstSlabRow {
+  ratePercent: number;
+  billCount: number;
+  grossPaise: Paise;
+  taxableValuePaise: Paise;
+  cgstPaise: Paise;
+  sgstPaise: Paise;
+  totalTaxPaise: Paise;
+}
+
+export interface GstSummaryReport {
+  from: string;
+  to: string;
+  slabs: GstSlabRow[];
+  /** `billCount` is distinct bills across all slabs, not the sum of the per-slab counts. */
+  totals: Omit<GstSlabRow, 'ratePercent'>;
+}
+
+export interface DashboardRange {
+  from: string;
+  to: string;
+}
+
 export interface SalesSummaryReport {
   from: string;
   to: string;
@@ -121,6 +146,13 @@ export interface DashboardAnalytics {
 export interface ReportsRepository {
   getDailySales(shopId: string, date: string): Promise<DailySalesReport>;
   getSalesSummary(shopId: string, from: string, to: string): Promise<SalesSummaryReport>;
+  getGstSummary(shopId: string, from: string, to: string): Promise<GstSummaryReport>;
   getInventoryReport(shopId: string): Promise<InventoryReport>;
-  getDashboardAnalytics(shopId: string, days: number, lowStockThreshold: number): Promise<DashboardAnalytics>;
+  /** `range`, when given, replaces the "`days` ending today" window with explicit shop-local days. */
+  getDashboardAnalytics(
+    shopId: string,
+    days: number,
+    lowStockThreshold: number,
+    range?: DashboardRange,
+  ): Promise<DashboardAnalytics>;
 }

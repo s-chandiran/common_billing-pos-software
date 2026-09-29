@@ -7,22 +7,39 @@ import { SignupPage } from './pages/SignupPage.js';
 import { PosPage } from './pages/PosPage.js';
 import { DashboardPage } from './pages/DashboardPage.js';
 import { ProductsPage } from './pages/ProductsPage.js';
+import { BarcodeLabelsPage } from './pages/BarcodeLabelsPage.js';
 import { CustomersPage } from './pages/CustomersPage.js';
 import { SalesPage } from './pages/SalesPage.js';
+import { GstSummaryPage } from './pages/GstSummaryPage.js';
 import { ShopSettingsPage } from './pages/ShopSettingsPage.js';
 import { PurchaseImportPage } from './pages/purchases/PurchaseImportPage.js';
 import { PurchaseImportReviewPage } from './pages/purchases/PurchaseImportReviewPage.js';
 import { AppShell, type AppView } from './components/AppShell.js';
+import { PhoneScanPage } from './pages/PhoneScanPage.js';
+import type { PurchaseInvoiceView } from './api/pos-api.js';
 
 function defaultView(): AppView {
   return userHasPermission('reports.view') ? 'dashboard' : 'pos';
 }
 
+/** The Phone Scanner QR encodes /scan/:id?t=... — reached by a phone that has never
+ *  logged in, so it must be served outside the normal login gate entirely (same idea as
+ *  the API's public qr-view page). There's no router in this app; this is the one place
+ *  a raw path/query is read from window.location. */
+function matchPhoneScanRoute(): { sessionId: string; scanToken: string } | null {
+  const match = window.location.pathname.match(/^\/scan\/([^/]+)\/?$/);
+  const token = new URLSearchParams(window.location.search).get('t');
+  if (!match || !token) return null;
+  return { sessionId: match[1]!, scanToken: token };
+}
+
 export function App() {
+  const phoneScanRoute = matchPhoneScanRoute();
   const [authed, setAuthed] = useState(() => Boolean(getAccessToken()));
   const [showSignup, setShowSignup] = useState(false);
   const [view, setView] = useState<AppView>(() => defaultView());
-  const [importId, setImportId] = useState<string | null>(null);
+  const [pendingImport, setPendingImport] = useState<{ file: File; view: PurchaseInvoiceView } | null>(null);
+  const [savedImportId, setSavedImportId] = useState<string | null>(null);
   const [shopName, setShopName] = useState<string | null>(null);
   const [licenseWarning, setLicenseWarning] = useState<{ daysRemaining: number; message: string } | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
@@ -34,6 +51,8 @@ export function App() {
   useEffect(() => {
     function handleSessionExpired() {
       setAuthed(false);
+      setPendingImport(null);
+      setSavedImportId(null);
       setLicenseWarning(null);
       setSessionExpired(true);
     }
@@ -52,6 +71,10 @@ export function App() {
       .then((data) => setShopName(data.name))
       .catch(() => setShopName(null));
   }, [authed]);
+
+  if (phoneScanRoute) {
+    return <PhoneScanPage sessionId={phoneScanRoute.sessionId} scanToken={phoneScanRoute.scanToken} />;
+  }
 
   if (!authed) {
     if (showSignup) {
@@ -82,12 +105,22 @@ export function App() {
     );
   }
 
+  function openScreen(next: AppView) {
+    if (view === 'purchase-review' && next !== 'purchase-review') {
+      setPendingImport(null);
+      setSavedImportId(null);
+    }
+    setView(next);
+  }
+
   return (
     <AppShell
       view={view}
-      onNavigate={setView}
+      onNavigate={openScreen}
       onLogout={() => {
         setAuthed(false);
+        setPendingImport(null);
+        setSavedImportId(null);
         setLicenseWarning(null);
       }}
       shopName={shopName}
@@ -106,24 +139,40 @@ export function App() {
           {licenseWarning.message}
         </div>
       ) : null}
-      {view === 'dashboard' ? <DashboardPage onNavigate={setView} /> : null}
+      {view === 'dashboard' ? <DashboardPage onNavigate={openScreen} /> : null}
       {view === 'pos' ? <PosPage /> : null}
       {view === 'inventory' ? <ProductsPage /> : null}
+      {view === 'barcode-labels' ? <BarcodeLabelsPage /> : null}
       {view === 'purchases' ? (
         <PurchaseImportPage
-          onImported={(id) => {
-            setImportId(id);
+          onReviewPending={(file, invoice) => {
+            setSavedImportId(null);
+            setPendingImport({ file, view: invoice });
+            setView('purchase-review');
+          }}
+          onOpenSaved={(id) => {
+            setPendingImport(null);
+            setSavedImportId(id);
             setView('purchase-review');
           }}
         />
       ) : null}
-      {view === 'purchase-review' && importId ? (
-        <PurchaseImportReviewPage importId={importId} onBack={() => setView('purchases')} />
+      {view === 'purchase-review' && (pendingImport || savedImportId) ? (
+        <PurchaseImportReviewPage
+          pending={pendingImport}
+          savedImportId={savedImportId}
+          onBack={() => openScreen('purchases')}
+          onConfirmed={(id) => {
+            setPendingImport(null);
+            setSavedImportId(id);
+          }}
+        />
       ) : null}
       {view === 'customers' ? <CustomersPage /> : null}
       {view === 'sales' ? <SalesPage /> : null}
+      {view === 'gst-summary' ? <GstSummaryPage /> : null}
       {view === 'settings' ? (
-        <ShopSettingsPage onBack={() => setView('dashboard')} onSaved={setShopName} />
+        <ShopSettingsPage onBack={() => openScreen('dashboard')} onSaved={setShopName} />
       ) : null}
     </AppShell>
   );

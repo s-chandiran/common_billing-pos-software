@@ -6,7 +6,9 @@ import {
   createCategorySchema,
   createProductSchema,
   pharmacyImportSchema,
+  prepareLabelBatchesSchema,
   productSearchSchema,
+  updateBatchSchema,
   updateProductSchema,
 } from '@retail-pos/shared-validation';
 import { toPaise } from '@retail-pos/shared-utils';
@@ -36,6 +38,7 @@ export async function registerCatalogRoutes(
   app: FastifyInstance,
   db: DatabaseConnection,
   jwtSecret: string,
+  licenseEnforcementDisabled = false,
 ): Promise<void> {
   const catalogRepo = new SqliteCatalogRepository(db.db, db.pool);
   const catalogService = new CatalogService({
@@ -48,6 +51,7 @@ export async function registerCatalogRoutes(
     (token) => tokenSigner.verifyAccessToken(token),
     (sessionId) => isSessionRevoked(db.db, sessionId),
     new SqlTenantRepository(db.db),
+    licenseEnforcementDisabled,
   );
 
   const shopId = requireShopId;
@@ -87,6 +91,21 @@ export async function registerCatalogRoutes(
     async (request, reply) => {
       const products = await catalogService.listProducts(shopId(request));
       reply.send({ success: true, data: products, requestId: request.id });
+    },
+  );
+
+  app.post(
+    '/v1/products/label-batches',
+    { preHandler: [...protectedPreHandlers, authorize('products.view')] },
+    async (request, reply) => {
+      const body = prepareLabelBatchesSchema.parse(request.body ?? {});
+      const q = body.q?.trim();
+      try {
+        const batches = await catalogRepo.prepareLabelBatches(shopId(request), q || undefined);
+        reply.send({ success: true, data: batches, requestId: request.id });
+      } catch (err) {
+        mapDomainError(err);
+      }
     },
   );
 
@@ -294,6 +313,66 @@ export async function registerCatalogRoutes(
           quantity: body.quantity,
         });
         reply.status(201).send({ success: true, data: batch, requestId: request.id });
+      } catch (err) {
+        mapDomainError(err);
+      }
+    },
+  );
+
+  app.patch(
+    '/v1/products/:productId/batches/:batchId',
+    { preHandler: [...protectedPreHandlers, authorize('products.update')] },
+    async (request, reply) => {
+      const { productId, batchId } = request.params as { productId: string; batchId: string };
+      const body = updateBatchSchema.parse(request.body);
+
+      await catalogService.getProduct(shopId(request), productId);
+
+      try {
+        const existing = await catalogRepo.findBatch(batchId);
+        if (!existing || existing.productId !== productId) {
+          throw new DomainError('NOT_FOUND', 'Batch not found');
+        }
+        // The per-tablet price is always the current strip price ÷ tablets per strip. A client
+        // that still sends the old ÷10 figure after the pack was changed to 12 must not win,
+        // and changing the pack size must not rewrite sellingPricePaise.
+        const resolvedUnitsPerPack =
+          body.unitsPerPack !== undefined ? body.unitsPerPack : existing.unitsPerPack;
+
+        const resolvedSellingPrice = body.sellingPricePaise ?? existing.sellingPricePaise;
+        const resolvedMrp = body.mrpPaise ?? existing.mrpPaise;
+        // mrp_paise is stored per base unit (per tablet); sellingPricePaise is whole strip/pack —
+        // scale the MRP up by units-per-pack before comparing, same reasoning as updateBatchSchema.
+        if (resolvedSellingPrice > resolvedMrp * (resolvedUnitsPerPack ?? 1)) {
+          throw new DomainError('VALIDATION_ERROR', 'sellingPricePaise cannot exceed mrpPaise');
+        }
+
+        const resolvedUnitSellingPrice =
+          resolvedUnitsPerPack == null || resolvedUnitsPerPack < 1
+            ? null
+            : Math.round(resolvedSellingPrice / resolvedUnitsPerPack);
+
+        const batch = await catalogRepo.updateBatch(
+          shopId(request),
+          productId,
+          batchId,
+          {
+            ...(body.batchNumber !== undefined ? { batchNumber: body.batchNumber } : {}),
+            ...(body.expiryDate !== undefined ? { expiryDate: body.expiryDate } : {}),
+            ...(body.purchasePricePaise !== undefined
+              ? { purchasePricePaise: body.purchasePricePaise }
+              : {}),
+            ...(body.sellingPricePaise !== undefined
+              ? { sellingPricePaise: body.sellingPricePaise }
+              : {}),
+            ...(body.mrpPaise !== undefined ? { mrpPaise: body.mrpPaise } : {}),
+            unitsPerPack: resolvedUnitsPerPack,
+            unitSellingPricePaise: resolvedUnitSellingPrice,
+          },
+          new Date().toISOString(),
+        );
+        if (!batch) throw new DomainError('NOT_FOUND', 'Batch not found');
+        reply.send({ success: true, data: batch, requestId: request.id });
       } catch (err) {
         mapDomainError(err);
       }

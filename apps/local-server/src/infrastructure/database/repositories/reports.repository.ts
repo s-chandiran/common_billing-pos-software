@@ -2,8 +2,11 @@ import type {
   DailySalesReport,
   DashboardAnalytics,
   DashboardExpiry,
+  DashboardRange,
   DashboardLowStockItem,
   DashboardRecentSale,
+  GstSlabRow,
+  GstSummaryReport,
   InventoryReport,
   PaymentBreakdown,
   ReportsRepository,
@@ -28,9 +31,29 @@ function sqlInt(value: unknown): number {
  */
 const SHOP_TIME_ZONE = 'Asia/Kolkata';
 
-/** `YYYY-MM-DD` in shop time. `en-CA` formats as ISO, which is why it is used here. */
+/** Shop-local calendar date and hour. `en-CA` dates are `YYYY-MM-DD`. Hour `24` (midnight
+ *  on some engines) is folded back to `0`. This is the clock the daily MD email uses,
+ *  so a report cannot be scheduled off the server process's own zone. */
+export function shopLocalClock(now = new Date()): { date: string; hour: number } {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: SHOP_TIME_ZONE,
+    hour12: false,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+  }).formatToParts(now);
+  const at = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((part) => part.type === type)?.value ?? '';
+  return {
+    date: `${at('year')}-${at('month')}-${at('day')}`,
+    hour: Number(at('hour')) % 24,
+  };
+}
+
+/** `YYYY-MM-DD` in shop time. */
 function shopToday(now = new Date()): string {
-  return now.toLocaleDateString('en-CA', { timeZone: SHOP_TIME_ZONE });
+  return shopLocalClock(now).date;
 }
 
 /** `YYYY-MM-DD` `days` after `date`, both read as plain calendar dates. */
@@ -154,6 +177,79 @@ export class SqliteReportsRepository implements ReportsRepository {
       totalPaise: summary.totalPaise,
       averageSalePaise,
       payments,
+    };
+  }
+
+  /**
+   * GST by rate slab over a shop-local day window. Only COMPLETED bills count, so a fully
+   * returned/void bill drops out; a *partial* return leaves its bill COMPLETED and is not
+   * netted (documented gap). Line totals are tax-inclusive: taxable = line total - cgst - sgst.
+   * sale_items is reached through `sales`, which carries the `shop_id` ownership check.
+   */
+  async getGstSummary(shopId: string, from: string, to: string): Promise<GstSummaryReport> {
+    const window = dayWindow(from, to);
+    const rows = await this.db.all<{
+      rate_percent: number;
+      bill_count: number;
+      gross_paise: number;
+      cgst_paise: number;
+      sgst_paise: number;
+    }>(
+      `SELECT ROUND(si.cgst_rate_percent + si.sgst_rate_percent, 2) AS rate_percent,
+              COUNT(DISTINCT s.id) AS bill_count,
+              COALESCE(SUM(si.line_total_paise), 0) AS gross_paise,
+              COALESCE(SUM(si.cgst_paise), 0) AS cgst_paise,
+              COALESCE(SUM(si.sgst_paise), 0) AS sgst_paise
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       WHERE s.shop_id = ? AND s.status = 'COMPLETED'
+         AND s.created_at >= ? AND s.created_at < ?
+       GROUP BY ROUND(si.cgst_rate_percent + si.sgst_rate_percent, 2)
+       ORDER BY rate_percent`,
+      shopId,
+      window.startUtc,
+      window.endUtcExclusive,
+    );
+
+    const slabs: GstSlabRow[] = rows.map((row) => {
+      const grossPaise = sqlInt(row.gross_paise);
+      const cgstPaise = sqlInt(row.cgst_paise);
+      const sgstPaise = sqlInt(row.sgst_paise);
+      return {
+        ratePercent: Number(row.rate_percent),
+        billCount: sqlInt(row.bill_count),
+        grossPaise,
+        taxableValuePaise: grossPaise - cgstPaise - sgstPaise,
+        cgstPaise,
+        sgstPaise,
+        totalTaxPaise: cgstPaise + sgstPaise,
+      };
+    });
+
+    const billRow = await this.db.get<{ bill_count: number }>(
+      `SELECT COUNT(DISTINCT s.id) AS bill_count
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       WHERE s.shop_id = ? AND s.status = 'COMPLETED'
+         AND s.created_at >= ? AND s.created_at < ?`,
+      shopId,
+      window.startUtc,
+      window.endUtcExclusive,
+    );
+
+    const sum = (pick: (row: GstSlabRow) => number) => slabs.reduce((acc, row) => acc + pick(row), 0);
+    return {
+      from,
+      to,
+      slabs,
+      totals: {
+        billCount: sqlInt(billRow?.bill_count),
+        grossPaise: sum((r) => r.grossPaise),
+        taxableValuePaise: sum((r) => r.taxableValuePaise),
+        cgstPaise: sum((r) => r.cgstPaise),
+        sgstPaise: sum((r) => r.sgstPaise),
+        totalTaxPaise: sum((r) => r.totalTaxPaise),
+      },
     };
   }
 
@@ -293,12 +389,16 @@ export class SqliteReportsRepository implements ReportsRepository {
     shopId: string,
     days: number,
     lowStockThreshold: number,
+    range?: DashboardRange,
   ): Promise<DashboardAnalytics> {
     // The window is `days` shop-local calendar days ending today: `days = 1` is
-    // today alone, `days = 7` is today plus the previous six.
+    // today alone, `days = 7` is today plus the previous six. An explicit `range`
+    // replaces it (and may end in the past); `days` is then derived from it.
     const todayStr = shopToday();
-    const fromStr = addDays(todayStr, -(days - 1));
-    const window = dayWindow(fromStr, todayStr);
+    const fromStr = range ? range.from : addDays(todayStr, -(days - 1));
+    const toStr = range ? range.to : todayStr;
+    const windowDays = range ? daysBetween(range.from, range.to) + 1 : days;
+    const window = dayWindow(fromStr, toStr);
 
     const todaySummary = await this.getDailySales(shopId, todayStr);
     const inventory = await this.getInventoryReport(shopId);
@@ -344,7 +444,7 @@ export class SqliteReportsRepository implements ReportsRepository {
 
     const trendMap = new Map(trendRows.map((row) => [row.sale_date, row]));
     const itemMap = new Map(itemRows.map((row) => [row.sale_date, row.item_count]));
-    const trend = Array.from({ length: days }, (_, index) => {
+    const trend = Array.from({ length: windowDays }, (_, index) => {
       const dateStr = addDays(fromStr, index);
       const row = trendMap.get(dateStr);
       return {

@@ -19,6 +19,12 @@ function createRepo(overrides: Partial<ReportsRepository> = {}): ReportsReposito
       averageSalePaise: 2500,
       payments: [],
     }),
+    getGstSummary: vi.fn().mockResolvedValue({
+      from: '2026-08-01',
+      to: '2026-08-30',
+      slabs: [],
+      totals: { billCount: 0, grossPaise: 0, taxableValuePaise: 0, cgstPaise: 0, sgstPaise: 0, totalTaxPaise: 0 },
+    }),
     getInventoryReport: vi.fn().mockResolvedValue({
       itemCount: 1,
       totalValuePaise: 10000,
@@ -55,5 +61,12 @@ describe('ReportsService', () => {
   it('rejects inverted date range', () => {
     const service = new ReportsService(createRepo());
     expect(() => service.getSalesSummary('default', '2026-08-30', '2026-08-01')).toThrow(DomainError);
+  });
+
+  it('rejects an inverted GST summary range and never reaches the repository', () => {
+    const repo = createRepo();
+    const service = new ReportsService(repo);
+    expect(() => service.getGstSummary('default', '2026-08-30', '2026-08-01')).toThrow(DomainError);
+    expect(repo.getGstSummary).not.toHaveBeenCalled();
   });
 });

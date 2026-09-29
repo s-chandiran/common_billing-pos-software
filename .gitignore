@@ -3,6 +3,9 @@ dist/
 *.db
 *.db-shm
 *.db-wal
+
+# Bare `.env` too, not just `.env.*` — the root .env compose reads holds JWT_SECRET,
+# DB_PASSWORD and the seed passwords, and was one `git add .` away from being committed.
 .env
 .env.*
 !.env.example
@@ -14,3 +17,7 @@ apps/local-server/data/purchase-invoices/*.pdf
 
 # Local-only, never pushed.
 .claude/settings.local.json
+
+# Dev-only self-signed TLS cert/key for nginx (see certs/dev/README.md) — regenerate
+# per machine, never commit a private key.
+certs/dev/*.pem

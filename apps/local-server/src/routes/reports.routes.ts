@@ -1,6 +1,11 @@
 import type { FastifyInstance } from 'fastify';
 import { ReportsService } from '@retail-pos/domain-core';
-import { dailySalesReportSchema, dashboardAnalyticsSchema, salesSummaryReportSchema } from '@retail-pos/shared-validation';
+import {
+  dailySalesReportSchema,
+  dashboardAnalyticsSchema,
+  gstSummaryReportSchema,
+  salesSummaryReportSchema,
+} from '@retail-pos/shared-validation';
 import type { DatabaseConnection } from '../infrastructure/database/connection.js';
 import { isSessionRevoked } from '../infrastructure/database/repositories/auth.repository.js';
 import { SqliteReportsRepository } from '../infrastructure/database/repositories/reports.repository.js';
@@ -16,6 +21,7 @@ export async function registerReportsRoutes(
   app: FastifyInstance,
   db: DatabaseConnection,
   jwtSecret: string,
+  licenseEnforcementDisabled = false,
 ): Promise<void> {
   const reportsRepo = new SqliteReportsRepository(db.db);
   const reportsService = new ReportsService(reportsRepo);
@@ -25,6 +31,7 @@ export async function registerReportsRoutes(
     (token) => tokenSigner.verifyAccessToken(token),
     (sessionId) => isSessionRevoked(db.db, sessionId),
     new SqlTenantRepository(db.db),
+    licenseEnforcementDisabled,
   );
 
   const shopId = requireShopId;
@@ -50,6 +57,16 @@ export async function registerReportsRoutes(
   );
 
   app.get(
+    '/v1/reports/gst-summary',
+    { preHandler: [...protectedPreHandlers, authorize('reports.view')] },
+    async (request, reply) => {
+      const query = gstSummaryReportSchema.parse(request.query);
+      const report = await reportsService.getGstSummary(shopId(request), query.from, query.to);
+      reply.send({ success: true, data: report, requestId: request.id });
+    },
+  );
+
+  app.get(
     '/v1/reports/inventory',
     { preHandler: [...protectedPreHandlers, authorize('reports.view')] },
     async (request, reply) => {
@@ -67,6 +84,7 @@ export async function registerReportsRoutes(
         shopId(request),
         query.days ?? 14,
         query.lowStockThreshold ?? 5,
+        query.from !== undefined && query.to !== undefined ? { from: query.from, to: query.to } : undefined,
       );
       reply.send({ success: true, data: report, requestId: request.id });
     },

@@ -76,11 +76,23 @@ preHandler: [authenticate, authorize('sales.create')]
 | `settings.view` | GET `/v1/settings` |
 | `settings.update` | PUT `/v1/settings` |
 | `settings.integrations` | Integration config (WhatsApp) — also requires `roleName = 'SUPER_ADMIN'` via `requireRole()` |
-| `backups.create` | Backup create/list/verify |
-| `backups.restore` | (reserved — restore not implemented) |
+| `backups.create` | **Vendor-only.** Backup create/list/verify, via `authorizeExact()` — the dump is platform-wide |
+| `backups.restore` | **Vendor-only.** (reserved — restore not implemented) |
 | `sales.return` | POST `/v1/sales/:id/return` |
 | `sales.void` | POST `/v1/sales/:id/void` |
 | `tenant.manage` | **Vendor-only.** `/v1/admin/*`, via `authorizeExact()` |
+
+**Vendor-only means three things together**, and all three are required for the rule to hold:
+the permission is excluded from `SUPER_ADMIN_PERMISSIONS` (what `'*'` expands to in `seed.ts`),
+it is granted to `role-vendor-admin`, and the routes gate with `authorizeExact()` rather than
+`authorize()`. Miss the third and SUPER_ADMIN's `'*'` wildcard re-opens the route regardless of
+what the grant tables say; miss the first and every pharmacy administrator holds it, because
+`provisionTenant()` assigns `role-super-admin` to every tenant admin and public signup mints
+those freely. `backups.create` / `backups.restore` joined `tenant.manage` in this category in
+migration `034`: `BackupService.createBackup()` shells out to `mysqldump <database>`, and one
+database holds every pharmacy — the `shop_id` in the filename and in the `backups` row never
+scoped the dump. Treat "is this vendor-only?" as a conscious decision every time a permission
+is added.
 
 ### Seeded roles
 
@@ -148,10 +160,73 @@ Product {
 - `productSearchSchema` requires `q` or `barcode`
 - Products use `is_active` for soft delete — no hard delete in MVP
 - When `isPharmacy: true`, a `medicine_details` row is created; batch management with expiry becomes required for stock, and sales use FEFO allocation (see Pharmacy Module below)
-- Barcode search (`GET /v1/products/search?barcode=...`) requires `sales.create`, not `products.view` — it's a POS-time lookup, gated by the cashier permission
+- Barcode search (`GET /v1/products/search?barcode=...`) requires `sales.create`, not `products.view` — it's a POS-time lookup, gated by the cashier permission. A `label_barcode` hit pins that batch (see FEFO below); a product barcode or QR does not
 - Name search is prefix-first: `name LIKE 'q%'`, and only when that returns **nothing** does it retry as `name LIKE '%q%'`, reported back as `meta.matchMode`. A prefix hit is never diluted or reordered by the fallback, and never triggers the second query. A barcode lookup is an identity lookup and takes neither pass. Typed LIKE wildcards (`%`, `_`, `\`) are escaped and matched literally
 
 `CatalogService` in `domain-core` holds business rules only; `SqliteCatalogRepository` handles SQL.
+
+## Purchase Invoice Import — product matching
+
+When a purchase invoice line is parsed or reviewed, the imported product name is matched against
+the shop's own catalog (`normalizeProductName()` in `purchases-matching.ts`: trim, collapse
+whitespace, lowercase — no punctuation stripping).
+
+- **Exactly one** existing product with that normalized name → `MATCHED`, and Confirm adds stock to
+  that product (new batch, or an existing batch's quantity increases if the batch number also
+  matches). No new product is created.
+- **Zero** existing products with that name → `UNMATCHED` with no candidates, which the review
+  screen defaults to `NEW` — Confirm creates a product.
+- **Two or more** existing products share that name (an ambiguous/already-duplicated name) →
+  `UNMATCHED` with candidates. **Automatic matching never applies here** — the reviewer must
+  explicitly resolve the row in the Purchase Import Review screen's Match column, either picking
+  one of the existing products or explicitly choosing "Add as new product". A raw `UNMATCHED`
+  submission is rejected by the API (`buildConfirmItems`), so an ambiguous row can never be
+  silently treated as either a match or a new product.
+- The server never trusts a client-submitted `productId` for a `MATCHED` row without checking it —
+  `updateItems()` and `confirm()`/`confirmUpload()` in `purchases.service.ts` all verify the id is
+  actually one of the requesting shop's own products before writing it.
+- **Historical limitation of any later cleanup:** if duplicate products are consolidated after the
+  fact (see `scripts/merge-duplicate-products.ts`), sales and purchases made *before* the merge keep
+  referencing the pre-merge (now-inactive) product id — only current stock and everything from the
+  merge onward is unified under the surviving product. Purchase-item catalog snapshot columns
+  (`purchase_invoice_items.product_*`) are never rewritten by a later merge, consistent with them
+  being a point-in-time copy elsewhere in this document.
+
+### Manual line entry (migration `039`)
+
+A reviewer can add a line by hand on the Review import screen ("+ New medicine") instead of only
+editing PDF-parsed rows — the row starts `matchStatus: 'NEW'` and goes through the exact same
+matching/confirm rules above once the reviewer types a product name (or picks one from the
+typeahead, which resolves it to `MATCHED`).
+
+- **Scheme, Scheme %, Discount %, and Free Qty are recorded, never computed.** They save to
+  `purchase_invoice_items.scheme`/`scheme_percent`/`discount_percent`/`free_qty` but do **not**
+  adjust `purchase_cost_paise` or `selling_price_paise` — the reviewer still sets Purchase Cost
+  directly. This is a deliberate scope boundary: a real scheme/discount pricing engine
+  (redistributing cost across quantity, "Free qty extra" vs "Less on amount") is a separate, larger
+  feature and is not implemented.
+- **Barcode override, `NEW`-match rows only.** A manually-added row creating a new product may
+  specify its own barcode (`purchase_invoice_items.barcode_value`) instead of the usual
+  server-generated EAN13. `confirmWithin()` (`purchases.repository.ts`) rejects it with a named
+  validation error if it collides with any barcode already in the shop
+  (`product_barcodes` joined to `products` by `shop_id`). Ignored for a `MATCHED` row, which always
+  keeps its existing product's barcode.
+- **The pending-upload sNo check is "every parsed line present," not "only parsed lines."**
+  `confirmUpload()` used to reject unless the submitted `sNo` set exactly equalled the PDF-parsed
+  set. It now only requires every parsed `sNo` to still be present — extra `sNo` values (a manually
+  added line on an upload still in browser memory, not yet saved) are permitted.
+- **A saved `REVIEW` draft accepts new items on `PUT .../items`.** Previously any submitted `id` not
+  already on the invoice was rejected as `Unknown item <id>`. `updateItems()` now inserts it instead
+  (server-assigns the next `sNo`), in the same transaction as the existing patches
+  (`addAndUpdateItems()`).
+
+### Whole-invoice bill discount (migration `040`)
+
+`purchase_invoices.bill_discount_paise` and `net_amount_paise` back the Review import screen's
+totals footer. `net_amount_paise` ("Total printed on the bill") defaults to
+`grand_total_paise − bill_discount_paise` rounded to the nearest rupee, but the reviewer can type a
+different value directly — round-off is always `net_amount_paise − (grand_total_paise −
+bill_discount_paise)`, computed for display and never stored as its own column.
 
 ## Inventory Ledger
 
@@ -185,6 +260,13 @@ All in `SqliteReportsRepository` (`reports.repository.ts`). Reporting-only: noth
 - **Period totals are sums over `trend`.** Revenue, bill count, items sold and the average bill are
   derived by the caller; the API returns no parallel aggregate, because two aggregates over one
   window eventually disagree.
+- **GST summary** (`getGstSummary`, `GET /v1/reports/gst-summary`) groups `sale_items` by
+  `cgst_rate_percent + sgst_rate_percent` — the rate *stamped on the line at sale time*, so a later
+  change to a product's `gst_rate_percent` never rewrites history. Sale prices are tax-inclusive
+  (`splitGst()`), so taxable value is `line_total − cgst − sgst`. Only `COMPLETED` bills count; a
+  *partial* return leaves its bill `COMPLETED` and is **not netted** (known gap — `sale_returns`
+  carries its own cgst/sgst). The total row's bill count is distinct bills, not the sum of the
+  per-slab counts. Intra-state only: no IGST exists in the schema.
 - **Payment share is a share of tender value** — `method amount / total tender amount` over the same
   `COMPLETED` population (returns and voids excluded) — never a share of bill count.
 
@@ -238,6 +320,17 @@ search/scan payload's `availableQuantity` is therefore `min(unexpired batch sum,
 (`findProduct()` in `catalog.repository.ts`), which makes "available" mean *sellable* and moves the
 error to scan time where it is cheap. Reporting either term alone reopens the bug.
 
+**A shelf sticker pins one batch.** `product_batches.label_barcode` (migration `041`) is a
+code for that batch, separate from `product_barcodes`. `POST /v1/products/label-batches`
+assigns `NXB` + 6 digits to any in-stock batch that does not have one. Scanning that code
+(`GET /v1/products/search?barcode=`) returns the product with `pinnedBatchId` set, and
+`POST /v1/sales` must send that id on the line. `buildSaleCommit` then allocates **only**
+that batch: a short or expired batch fails even when another batch of the same product has
+stock, and the line's MRP is that batch's. The charged price still follows `resolveUnitPrice`
+(the batch's permitted selling price, not the MRP). Pinned lines reserve their quantity
+before FEFO runs, so a normal line on the same bill cannot take those units. A line with
+no `batchId` — including a scan of the product's own barcode — still uses FEFO.
+
 ### Expiry validation
 
 ```typescript
@@ -258,6 +351,140 @@ Called at batch **creation** time — rejects past expiry dates (`400 VALIDATION
 ### Prescription flag
 
 `medicine_details.prescriptionRequired` is stored but **not enforced** in the MVP billing flow. Future: block sale or require a pharmacist override. `drugSchedule` (`NONE`/`H`/`H1`/`X`, migration `011`) is likewise stored but not enforced at sale time — **TBD — needs confirmation** on intended enforcement rules for scheduled drugs.
+
+### Strip/tablet pricing (migration `035`)
+
+A medicine bought as a strip of N tablets can be sold either as a whole strip or as loose
+tablets. The till charges the same per-tablet price either way: `round(strip price ÷ tablets per
+strip)`. Changing tablets per strip does not change the strip price. Strip size varies by
+medicine, so it is set per product/batch, not globally.
+
+**Fields.** `selling_price_paise` keeps its existing meaning — the whole-strip/pack price — on
+both `products` and `product_batches`. `units_per_pack` (numeric tablets-per-strip, distinct
+from the display-only `products.pack_size` label like `"10 TAB"`) and `unit_selling_price_paise`
+(the per-tablet price) are new, nullable columns on both tables. A product/batch that never sets
+strip pricing behaves exactly as before everywhere: no toggle shown, single price used.
+
+**Strip purchase lines.** On Review Import, a row with Purchase Unit `STRIP` and Base Unit
+`TABLET` has a **Tablets / strip** field the reviewer types (10, 12, 20, or any whole number of
+1 or more), defaulting to 10. Purchase quantity 10 with 12 typed there receives `10 × 12 = 120`
+tablets of stock. The imported purchase amount is not changed. Per-tablet purchase cost is that
+line amount divided by 120, stored only as `cost_per_base_unit_paise`. Confirm rejects the row
+until tablets per strip is entered; the load-time pack size of 1 does not count. Switching the row
+to STRIP / TABLET resets pack size to the default.
+
+**"Sale Rate is per: Strip / Tablet"** — a per-row reviewer choice, since a vendor PDF never
+states which convention it used and this app has seen both. Defaults to **Strip** (matches every
+real invoice seen so far). Picking **Strip** means the Sale Rate the reviewer sees on the invoice
+(e.g. ₹5.90) is for the *whole strip*; Tablet Price (`unit_selling_price_paise`) is derived as
+`Sale Rate ÷ Tablets per strip` (₹0.59 for a 10-tablet strip), and the whole-strip price stored is
+the Sale Rate itself (clamped to MRP). Picking **Tablet** means the Sale Rate is already the price
+of one tablet and is not divided — the whole-strip price stored is `Sale Rate × Tablets per strip`.
+Either way, Tablet Price stays directly editable and a manual edit always wins over the derivation.
+A bill line total is always tablet count × Tablet Price, regardless of which unit Sale Rate was
+quoted in.
+
+**Default, then independent.** On rows that are not STRIP / TABLET, the Tablet Price field still
+defaults to `Sale Rate ÷ Pack Size` as a live-computed display value only — nothing is written
+until the reviewer actually edits it. A purchase row's `unit_selling_price_paise` may still differ
+from `selling_price_paise / units_per_pack` when the reviewer typed a tablet price. The till and
+Edit Batch do not sell or save that difference: both use `round(strip price ÷ tablets per strip)`,
+and changing tablets per strip does not change the strip price.
+
+**Coherent-set resolution — never mix fields across levels.** A batch's strip/tablet pricing is
+only used when the batch itself carries the **complete set** — `units_per_pack` +
+`selling_price_paise` + `unit_selling_price_paise` all present together. If any one is missing,
+callers fall back to the **product-level** complete set instead of combining a batch's price with
+the product's pack size (or vice versa):
+
+```
+batch.unitsPerPack + batch.sellingPricePaise + batch.unitSellingPricePaise   (if all present)
+        ↓ else
+product.unitsPerPack + product.sellingPricePaise + product.unitSellingPricePaise
+```
+
+**A batch's strip/tablet fields are correctable after import, without a re-import.** Products →
+Inventory's per-batch ✎ **Edit batch** action (`PATCH /v1/products/:productId/batches/:batchId`,
+`docs/screens/inventory-products.md`) can update `unitsPerPack`/`unitSellingPricePaise` (plus
+`batchNumber`/`expiryDate`/`purchasePricePaise`/`sellingPricePaise`/`mrpPaise`) directly on an
+existing batch. This is the only way to fix a batch that was imported with the wrong
+tablets-per-strip count — editing the product's own **Pack** field (`products.pack_size`, a
+free-text display label like `"10 TAB"`) does **not** touch `units_per_pack` and has no effect on
+strip math; the two are unrelated columns. The route deliberately never accepts `quantity` —
+correcting a batch's stock count goes through `POST /v1/inventory/adjustments` instead
+(`inventory.adjust`), so every quantity change is a `recordStockMovement` entry in
+`stock_movements`/`audit_logs`, never a silent overwrite.
+
+The route (and the Edit batch modal that calls it) never lets `unitsPerPack`/`unitSellingPricePaise`
+be written as a **half-set** — setting one without the other used to save successfully but then
+vanish from every read, per the coherent-set rule above. Whenever `unitsPerPack` is set, both the
+modal and the route store `unitSellingPricePaise` as `Math.round(sellingPricePaise / unitsPerPack)`,
+including when the client still sends an older per-tablet price (a ÷10 figure after the pack was
+changed to 12). That write does not change `sellingPricePaise`. Clearing `unitsPerPack` clears
+`unitSellingPricePaise` too. A product imported through the plain
+bulk importer (`POST /v1/products/import`, Products → "Add product in JSON"/PDF drop) never sets
+strip pricing at all — unlike Purchase Import Review, it has no Tablets/strip field — so a batch
+from that path starts with both columns `NULL` until corrected here.
+
+**Quantity stays base units, always.** POS Checkout's Strip/Tablet toggle (`apps/web/src/lib/cart.ts`)
+only changes how a cart line is *displayed and stepped* — `CartLine.quantity` is always the base
+tablet count, matching every downstream consumer (FEFO, stock decrement, `sale_items`). Both
+modes charge `round(strip price ÷ unitsPerPack)` per tablet (`setUnitMode()`), so switching
+Tablet/Strip does not change the amount for the same tablets. A stored `unitSellingPricePaise`
+left over from an older pack size is not the price the till uses. Switching to Strip when the
+quantity is not already a whole number of strips rounds **up** to the next full strip (never
+down).
+
+**The API carries no strip/tablet flag.** `POST /v1/sales` line items send only `quantity` (base
+tablets) and an optional `unitPricePaise` (the chosen per-tablet price) — a 2-strip sale at
+₹150/strip, 10 tablets/strip, is submitted identically in shape to a genuine 20-tablet sale at
+₹15/tablet (`quantity: 20, unitPricePaise: 1500`). The server does not need to know which UI mode
+produced the number.
+
+**Server-side price validation is authoritative, not client-trusted.** `resolveUnitPrice()` /
+`resolvePermittedUnitPrices()` in `build-sale-commit.ts` never validate against whatever price the
+browser last displayed — they re-resolve pricing from the FEFO-allocated batch (or product) at
+commit time, following the coherent-set rule above, and compute the two prices a client is
+permitted to submit: the strip-equivalent per-tablet price (`Math.round(sellingPricePaise /
+unitsPerPack)`) and the explicit `unitSellingPricePaise`. The till always submits the first of
+those — both the Tablet and Strip buttons — so a stale stored per-tablet price is not charged.
+A submitted `unitPricePaise` that
+matches neither is rejected with `VALIDATION_ERROR`. When the request omits `unitPricePaise`
+and `unitsPerPack` is set, the charged price is the per-tablet price (`unitSellingPricePaise`,
+otherwise `round(sellingPricePaise / unitsPerPack)`), so a line total stays tablet count times
+that price and is never the whole-strip price times the tablet count. When `unitsPerPack` is
+unset for that product/batch, the only permitted value is `sellingPricePaise` itself — unchanged
+from pre-existing behaviour. This closes the arbitrary-discount vector a client-trusted override would
+otherwise open (browser manipulation, stale POS data, manually modified requests).
+
+**Known, accepted limitation — FEFO can split a line across batches with different pricing.**
+A single validated `unitPricePaise` is applied to every allocation chunk of a line, even when FEFO
+spreads it across two batches whose strip/tablet pricing differs. This is a pre-existing
+characteristic of the `unitPricePaise` override mechanism, not something strip/tablet pricing
+introduces — it is documented here deliberately rather than implied away, and is not solved in
+this slice.
+
+**Strip is the default wherever the coherent set exists.** A product/batch with the complete
+`units_per_pack` + `selling_price_paise` + `unit_selling_price_paise` set defaults to Strip
+everywhere, instead of requiring the operator to switch modes manually:
+
+- **POS Checkout** — adding such a product to the cart starts the line in `unitMode: 'STRIP'` at
+  `quantity: unitsPerPack` (one full strip), not one loose tablet. Re-scanning an already-added
+  line, and the cart row's +/- stepper, both move by the line's current step (a full strip in
+  Strip mode, one tablet in Tablet mode) via the shared `unitStep()` helper, and the available-stock
+  check is sized to that same step so a strip can't be added or stepped past what's actually in
+  stock. A product with no strip pricing (`unitsPerPack` null) is unaffected — still Tablet mode,
+  quantity 1.
+- **Purchase Import Review** — every parsed row now defaults its Purchase Unit/Base Unit to
+  `STRIP`/`TABLET` (previously `UNIT`/`UNIT`), so the reviewer's main input per row is
+  **Tablets / strip**; a row can still be switched to a different unit pair manually.
+
+**The derived strip price is capped at MRP.** The whole-strip price a strip/tablet row derives
+(`tablet price × tablets per strip`) is clamped down to `mrpPaise` in the review UI if it would
+exceed it — only the strip amount is capped, never the tablet price the reviewer typed. The same
+ceiling is enforced server-side: `updatePurchaseInvoiceItemSchema` (used by both the update-items
+and Confirm routes) rejects any submitted `sellingPricePaise > mrpPaise`, mirroring the ceiling
+`createBatchSchema` already enforced for the direct batch-create API.
 
 ## POS Billing (Web UI)
 
@@ -286,7 +513,7 @@ The browser talks to `apps/local-server` over HTTP. Locally that is Vite on `:51
 | Line discounts | API supports it; UI not exposed |
 | Receipt print | See `ARCHITECTURE.md` § Printing & Hardware |
 | Offline queue | Requires local-server always running |
-| Customer lookup / linking | `customers` table + fields exist; no UI, and `customerId` is ignored by `SalesService` even when supplied |
+| Customer search-and-pick at POS | Customers are linked by name + phone quick-add only; there is no picker for an existing customer |
 
 ### Electron security
 
@@ -322,7 +549,7 @@ Future: cash-drawer pulse on CASH completion (hardware integration, see `ARCHITE
 
 ## Sales & Invoice
 
-`customerId` in the sale schema is accepted but **ignored** in the MVP `SalesService` (no customer-linking logic wired despite the `customers` table existing).
+**Customer linking.** A sale may carry `customerId`; it is stored in `sales.customer_id` and forms that customer's purchase history. Rules: (1) the id must be an **active** customer of the **same shop** — checked inside the sale transaction, `404 Customer not found` otherwise, so a client-supplied id never links to another pharmacy's record; (2) the customer is optional — walk-in bills keep `customer_id = NULL`; (3) the bill's `patient_name`/`patient_phone` are what the operator typed at the till and are a per-bill snapshot, not a live join — editing the customer later does not rewrite past bills; (4) a phone on the bill enqueues the WhatsApp invoice notification (see notification outbox). Bills created before linking existed carry no customer and cannot be backfilled.
 
 ### Error codes specific to sales
 
@@ -462,9 +689,12 @@ Zod errors include `details: error.flatten()` in 400 responses for form debuggin
 - **Self-service signup grants the same one-time TRIAL as vendor-created tenants, and nothing more.** `POST /v1/auth/signup` (public, no auth) validates with `signupTenantSchema` and calls the same `createTenant()` the vendor-admin "New tenant" screen uses — a self-signed-up pharmacy is indistinguishable in the `tenants` table from a vendor-created one, gets the identical 14-day `TRIAL` license computed server-side, and is equally subject to the one-time-TRIAL and `TRIAL_NOT_RENEWABLE` rules above. It is rate-limited 5 attempts/15min keyed by `ip:tenantCode` (mirroring the login rate limit) and returns `409 CONFLICT` if the chosen Pharmacy Code is already in use.
 - **Signup is intentionally unverified.** There is no email or SMS transport in this codebase, so `contactPhone`/`contactEmail` submitted at signup are unconfirmed bookkeeping, stored on the `tenants` row only — they are never written to `users.email`/`users.phone` (globally unique across tenants, migration `027_pharmacy_signup.sql`), which would otherwise let one unverified signup claim an email/phone another person owns. Real verification (email/OTP) is deferred to when a tenant tries to move off the trial, since renewal already requires manually contacting the vendor for UPI/cash payment — see the renewal bullet above. Anti-abuse for signup today is the rate limit alone.
 - **Login** takes an optional `tenantCode` ("Pharmacy Code" in the UI); omitted, it defaults to the pre-existing single-tenant deployment's `DEFAULT` tenant.
-- **Terminal identity is derived from the user's shop, never from a constant.** `AuthService.login()` resolves the shop's oldest active terminal through `TerminalRepository.findDefaultTerminalForShop()`, stores it on the `sessions` row, and carries it in the access token; `requireTerminalId(request)` is the only way a route may read it, and it raises `409 NO_ACTIVE_TERMINAL` rather than falling back. The banned pattern is the shop-id one repeated a level down: a shared `DEFAULT_TERMINAL_ID = 'counter-1'` constant stamped every tenant's `sales`, `idempotency_records` and `sessions` rows with the DEFAULT tenant's terminal, while the per-tenant terminal created by `createTenant()` went unused.
+- **Terminal identity is derived from a verified device key, never from a constant or the request.** The sale's `terminal_id` comes only from `request.terminal`, set by `requireRegisteredTerminal` (`terminal-key.middleware.ts`) after: JWT, `shop_id`, SHA-256(`X-Terminal-Key`), then a terminal that is `ACTIVE` **and** `terminal.shop_id == JWT.shop_id`. A body/header `terminalId` is never consulted. The login-time default terminal (`findDefaultTerminalForShop`, token `terminalId`) no longer feeds sales. The banned pattern is unchanged: a shared `'counter-1'` constant once stamped every tenant's rows with the DEFAULT tenant's terminal.
+- **POS terminal licensing.** `entitlement = license_plans.included_terminals + tenants.extra_terminals`; **invariant `active + unexpired_pending <= entitlement`**, counted across the tenant's shops and enforced server-side under a `FOR UPDATE` lock on the tenant row (`terminal.service.ts`). License = terminals, not roles: sale/return/void need a licensed terminal; dashboard, products, customers, reports, settings and users do not, so an owner on a laptop consumes no slot. New tenants get **no** terminal row; the first device's `POST /v1/terminals/register` creates `POS-01` as `ACTIVE`. Additional devices use "Add POS": a `PENDING` row with a 15-minute single-use pairing code, exchanged for a **new** random device key on claim (`pairing_code` is never the `device_key`, and never authenticates). Only the vendor raises `extra_terminals` (manual UPI/cash, like renewal); lowering it below usage gives `409 TERMINAL_ENTITLEMENT_BELOW_USAGE`, and existing terminals keep working until revoked. Revoking frees the slot immediately. Multiple tabs on one key are allowed (the licence is the device, not the tab). The device key is a browser/device-installation credential in `localStorage`, **not hardware DRM**: someone who copies it can impersonate that terminal; stronger binding would need a native wrapper or device attestation.
+- **Paid user-seat licensing (migration `038_user_seats.sql`), independent of POS terminal licensing above.** `entitlement = license_plans.included_user_seats + tenants.extra_user_seats`; **invariant `active users <= entitlement`**, counted across the tenant's shops and enforced server-side under a `FOR UPDATE` lock on the tenant row (`user-seats.service.ts`, function-for-function mirror of `terminal.service.ts`). The subscription's included seat is consumed by whichever user occupies it first — in practice the SUPER_ADMIN created at signup — with no per-role carve-out: "used" is every active `users` row for the tenant, full stop. A pharmacy's own SUPER_ADMIN can create additional Cashier/Inventory-Manager logins for their own shop via the self-service `POST /v1/users` (`users.manage`, `users.routes.ts`), and the vendor's existing `POST /v1/admin/tenants/:id/users` enforces the identical entitlement — neither path can bypass it. Only the vendor raises `extra_user_seats` (`PATCH /v1/admin/tenants/:id/user-seats`, manual, like `extra_terminals`); lowering it below current active usage gives `409 USER_SEAT_ENTITLEMENT_BELOW_USAGE`. Exceeding the entitlement on create gives `409 USER_SEAT_LIMIT_REACHED`. `LICENSE_ENFORCEMENT_DISABLED` (the self-hosted license kill switch, see `.claude/CLAUDE.md`) does **not** lift this — seat limits keep enforcing even with licensing itself fully disabled.
 - **Vendor-admin tenant-detail queries (users, sales, purchase invoices, activity) must resolve tenant ownership through `shops.tenant_id`, and no admin endpoint other than `GET /v1/admin/tenants` may return cross-tenant rows.** `users`, `sales`, `purchase_invoices`, and `audit_logs` all carry only `shop_id` (no `tenant_id` column of their own — see the tenant-hierarchy bullet above), so every one of `listTenantUsers`/`createTenantUser`/`listTenantSales`/`listTenantPurchaseInvoices`/`listTenantActivity` (`tenant-admin-ops.service.ts`) joins `shops` and filters `shops.tenant_id = ?`. `createTenantUser`'s `shopId` input is re-verified server-side against `shops.tenant_id` before insert — a `shopId` belonging to another tenant is rejected with `404`, never trusted from the request body. These routes reuse `tenant.manage` (no new permission — see the vendor-admin-routes bullet above) and are always paginated (`pageSize` capped at 50 by `tenantListQuerySchema`), since the join has no dedicated `tenant_id` index on the child tables to page against.
-- **A vendor admin creating a pharmacy user can only assign an explicitly allow-listed role**, not any row that exists in `roles`. `ALLOWED_TENANT_USER_ROLE_IDS` (`tenant-admin-ops.service.ts`) currently permits `role-cashier` and `role-inventory-manager` only; `role-super-admin` (each pharmacy's own full-access admin, created exactly once by `provisionTenant()`) and `role-vendor-admin` (the permission this whole router runs under) can never be granted through this endpoint. Trusting an arbitrary valid `roleId` would let a vendor admin mint an unexpectedly privileged pharmacy account the moment the `roles` table gained another entry.
+- **Both the vendor's and the pharmacy's own user-creation paths can only assign an explicitly allow-listed role**, not any row that exists in `roles`. `ASSIGNABLE_SHOP_ROLE_IDS` (`assignable-roles.ts`, imported by both `tenant-admin-ops.service.ts` and `user-seats.service.ts` so the two paths can't drift) currently permits `role-cashier` and `role-inventory-manager` only; `role-super-admin` (each pharmacy's own full-access admin, created exactly once by `provisionTenant()`) and `role-vendor-admin` (the vendor's own cross-tenant role) can never be granted through either endpoint. Trusting an arbitrary valid `roleId` would let either path mint an unexpectedly privileged pharmacy account the moment the `roles` table gained another entry.
+- **Phone Scanner's public routes derive `shopId` from the session row, never from the request, same rule as `requireShopId()` above — just enforced by a token hash instead of a JWT.** `POST /v1/scanner/sessions/:id/scan` and `GET .../phone-info` (`phone-scan.routes.ts`) take no `Authorization` header at all (the `t` query token is the credential, validated against `phone_scan_sessions.token_hash`), so there is no `request.auth` to read a shop from. `loadLiveSession()` (`phone-scan.service.ts`) looks the shop up from the session row itself and every downstream call (`searchProducts(shopId, ...)`) uses that value — a forged/guessed session id can therefore only ever resolve within whichever shop actually created it, and a wrong id or wrong token both return the same generic `404` so the two failure modes are indistinguishable to a caller. Session creation itself (`POST /v1/scanner/sessions`) is the only JWT-gated route in this group, gated `sales.create` like barcode search.
 - **A vendor-admin password reset sets the new password directly and revokes the user's existing sessions.** There is no email/SMS transport in this codebase (see the signup-unverified bullet above), so there is no reset-link flow — `resetTenantUserPassword()` hashes and writes the new password, then sets `sessions.revoked_at` for every unrevoked session belonging to that user, so a reset takes effect immediately rather than leaving an old access/refresh token valid until it naturally expires. The plaintext password is returned to the vendor-admin caller exactly once, in that response, and is never logged or persisted anywhere else.
 
 ## WhatsApp invoice notifications
@@ -557,3 +787,19 @@ absent means secrets cannot be stored (`503`) and nothing sends; malformed means
 to start. **Losing that key makes every stored credential across every tenant unrecoverable** — it
 belongs in the same backup and escrow process as the database, and rotation must add a key id rather
 than replace the key (see `secret-box.ts`).
+
+### Daily sales email to the MD
+
+Shop Settings → **Email report** uses the same SUPER_ADMIN + `settings.integrations` gate.
+The message is that shop's daily sales report (bill count, total, payment split) for one
+shop-local day. It goes out at or after `email.report_hour` (default 21, Asia/Kolkata). Yesterday
+is caught up if that day has no sent row. `UNIQUE (shop_id, report_date)` stops a second copy.
+
+The schedule runs only when the report is enabled, `email.smtp_verified` and `email.md_verified`
+are both true, and `NOTIFY_MODE=live`. **Test connection** logs in and sends one message from the
+saved From address to the saved MD address, then sets both flags. The body never names a different
+recipient. Neither flag is on the save schema. Changing host, port, TLS, username, password, or
+from address clears both; changing the MD address clears `md_verified` only. A timeout or a 4xx/5xx
+greeting retries up to 5 times (`[60, 300, 900, 3600]` seconds). A bad login, an unknown host, or a
+rejected mailbox fails once. A failed run is shown on the Email report tab; it is not reported by
+another email. This mailbox is not used for password reset or signup.

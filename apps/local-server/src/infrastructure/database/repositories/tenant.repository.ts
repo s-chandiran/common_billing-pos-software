@@ -40,14 +40,26 @@ export class SqlTenantRepository implements TenantRepository {
   }
 
   async getCurrentLicense(tenantId: string): Promise<CurrentLicenseRecord | null> {
-    const row = await this.db.get<{ expires_at: string; status: 'ACTIVE' | 'REVOKED' }>(
-      `SELECT expires_at, status FROM licenses
-       WHERE tenant_id = ?
-       ORDER BY issued_at DESC, created_at DESC, id DESC
+    const row = await this.db.get<{
+      expires_at: string;
+      status: 'ACTIVE' | 'REVOKED';
+      plan_code: string | null;
+      plan_display_name: string | null;
+    }>(
+      `SELECT l.expires_at, l.status, l.plan_code, lp.display_name AS plan_display_name
+       FROM licenses l
+       LEFT JOIN license_plans lp ON lp.code = l.plan_code
+       WHERE l.tenant_id = ?
+       ORDER BY l.issued_at DESC, l.created_at DESC, l.id DESC
        LIMIT 1`,
       tenantId,
     );
     if (!row) return null;
-    return { expiresAt: row.expires_at, status: row.status };
+    return {
+      expiresAt: row.expires_at,
+      status: row.status,
+      planCode: row.plan_code,
+      planName: row.plan_display_name,
+    };
   }
 }

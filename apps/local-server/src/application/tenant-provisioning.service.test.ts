@@ -44,22 +44,20 @@ const VALID_INPUT = {
 };
 
 describe('provisionTenant', () => {
-  it('creates the full tenant hierarchy: tenant, shop, terminal, admin user, trial licence', async () => {
+  it('creates the full tenant hierarchy: tenant, shop, admin user, trial licence', async () => {
     const db = createRecordingDb();
 
     const result = await provisionTenant(db, VALID_INPUT);
 
     const inserts = db.statements.filter((s) => s.includes('INSERT INTO'));
-    expect(inserts).toHaveLength(5);
+    expect(inserts).toHaveLength(4);
     expect(inserts[0]).toContain('INSERT INTO tenants');
     expect(inserts[1]).toContain('INSERT INTO shops');
-    expect(inserts[2]).toContain('INSERT INTO terminals');
-    expect(inserts[3]).toContain('INSERT INTO users');
-    expect(inserts[4]).toContain('INSERT INTO licenses');
+    expect(inserts[2]).toContain('INSERT INTO users');
+    expect(inserts[3]).toContain('INSERT INTO licenses');
 
     expect(result.tenantId).toBeTruthy();
     expect(result.shopId).toBeTruthy();
-    expect(result.terminalId).toBeTruthy();
     expect(result.userId).toBeTruthy();
     expect(result.licenseId).toBeTruthy();
   });
@@ -93,7 +91,7 @@ describe('provisionTenant', () => {
       return { id: 'existing-tenant' } as never;
     });
 
-    await expect(provisionTenant(db, VALID_INPUT)).rejects.toThrow(/already in use/);
+    await expect(provisionTenant(db, VALID_INPUT)).rejects.toThrow(/already registered/);
   });
 
   it('fails loudly rather than provisioning a tenant with no licence', async () => {

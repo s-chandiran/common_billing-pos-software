@@ -1,4 +1,6 @@
-import { apiRequest, apiRequestBlob, apiRequestWithMeta, apiUpload } from './client.js';
+import { ApiError, apiRequest, apiRequestBlob, apiRequestWithMeta, apiUpload } from './client.js';
+import { getTerminalKey } from '../lib/terminal-key.js';
+import { API_BASE } from './api-base.js';
 
 export interface LoginResult {
   accessToken: string;
@@ -29,6 +31,13 @@ export interface LoginResult {
     daysRemaining: number;
     message: string;
   };
+  /** Plan badge info — present for VALID and GRACE license states alike.
+   *  Omitted for a system tenant or when license enforcement is disabled. */
+  license?: {
+    planCode: string | null;
+    planName: string | null;
+    expiresAt: string;
+  };
 }
 
 export interface ProductSearchResult {
@@ -42,6 +51,19 @@ export interface ProductSearchResult {
   expiryDate?: string | null;
   mrpPaise?: number | null;
   availableQuantity?: number;
+  /** Product-level strip/tablet pricing (nullable — most products never set this). */
+  unitsPerPack?: number | null;
+  unitSellingPricePaise?: number | null;
+  /**
+   * Earliest-batch strip/tablet pricing, present only when that batch has a COHERENT set.
+   * Never mix these with the product-level fields above — when absent, fall back to the
+   * complete product-level set instead of a partial mix. See docs/BUSINESS_RULES.md.
+   */
+  batchSellingPricePaise?: number | null;
+  batchUnitsPerPack?: number | null;
+  batchUnitSellingPricePaise?: number | null;
+  /** Set when the barcode was a batch shelf sticker. Checkout must send this as batchId. */
+  pinnedBatchId?: string;
 }
 
 export interface SaleResult {
@@ -245,18 +267,112 @@ export async function searchByBarcode(token: string, barcode: string) {
   return products;
 }
 
+// --- Phone Scanner (QR pairing + live relay) ---
+// The desktop-side calls (`token`, Bearer-authenticated) go through apiRequest like
+// everything else. The phone-side calls are unauthenticated by JWT — the session id +
+// `t` token in the URL are the credential — so they use plain fetch against API_BASE,
+// mirroring lib/auth-refresh.ts, never the authenticated client.ts wrapper.
+
+export interface ScannerSession {
+  id: string;
+  expiresAt: string;
+  phoneUrl: string;
+  qrDataUrl: string;
+}
+
+export function createScannerSession(token: string) {
+  return apiRequest<ScannerSession>('/v1/scanner/sessions', { method: 'POST', token });
+}
+
+export interface ScannerEvent {
+  id: number;
+  code: string;
+  matched: boolean;
+  createdAt: string;
+}
+
+export interface ScannerEventsPoll {
+  status: 'PENDING' | 'ACTIVE' | 'CLOSED' | 'EXPIRED';
+  paired: boolean;
+  events: ScannerEvent[];
+}
+
+export function pollScannerEvents(token: string, sessionId: string, afterId: number) {
+  return apiRequest<ScannerEventsPoll>(
+    `/v1/scanner/sessions/${sessionId}/events?afterId=${afterId}`,
+    { token },
+  );
+}
+
+export function closeScannerSession(token: string, sessionId: string) {
+  return apiRequest<{ closed: true }>(`/v1/scanner/sessions/${sessionId}/close`, {
+    method: 'POST',
+    token,
+  });
+}
+
+interface PhoneEnvelope<T> {
+  success: boolean;
+  data?: T;
+  error?: { code: string; message: string };
+}
+
+async function phoneFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+  });
+  const json = (await res.json()) as PhoneEnvelope<T>;
+  if (!json.success) {
+    throw new ApiError(json.error?.message ?? 'Request failed', json.error?.code);
+  }
+  return json.data as T;
+}
+
+export interface PhoneScanInfo {
+  shopId: string;
+  shopName: string;
+  status: 'ACTIVE';
+  expiresAt: string;
+}
+
+export function getPhoneScanInfo(sessionId: string, t: string) {
+  return phoneFetch<PhoneScanInfo>(
+    `/v1/scanner/sessions/${sessionId}/phone-info?t=${encodeURIComponent(t)}`,
+  );
+}
+
+export function submitPhoneScan(sessionId: string, t: string, code: string) {
+  return phoneFetch<{ accepted: true; matched: boolean; productName: string | null }>(
+    `/v1/scanner/sessions/${sessionId}/scan?t=${encodeURIComponent(t)}`,
+    { method: 'POST', body: JSON.stringify({ code }) },
+  );
+}
+
 export function createSale(
   token: string,
   payload: {
     clientTransactionId: string;
-    items: Array<{ productId: string; quantity: number }>;
+    items: Array<{
+      productId: string;
+      quantity: number;
+      unitPricePaise?: number;
+      discountPaise?: number;
+      batchId?: string;
+    }>;
     payments: Array<{ method: 'CASH' | 'CARD' | 'UPI'; amountPaise: number }>;
     doctorName?: string;
+    customerId?: string;
+    patientName?: string;
+    patientPhone?: string;
   },
 ) {
+  // The server derives the sale's terminal from this key; the body never names one.
+  const terminalKey = getTerminalKey();
   return apiRequest<SaleResult>('/v1/sales', {
     method: 'POST',
     token,
+    ...(terminalKey ? { headers: { 'X-Terminal-Key': terminalKey } } : {}),
     body: JSON.stringify(payload),
   });
 }
@@ -290,7 +406,7 @@ export type IntegrationSetting =
   | { key: string; isSecret: true; isSet: boolean; hint: string | null }
   | { key: string; isSecret: false; value: unknown };
 
-export type IntegrationGroup = 'whatsapp' | 'notifications';
+export type IntegrationGroup = 'whatsapp' | 'notifications' | 'email';
 
 export interface WhatsappSettingsPatch {
   enabled?: boolean;
@@ -319,7 +435,7 @@ export function getIntegrationSettings(token: string, group: IntegrationGroup) {
 export function updateIntegrationSettings(
   token: string,
   group: IntegrationGroup,
-  patch: WhatsappSettingsPatch | Record<string, unknown>,
+  patch: WhatsappSettingsPatch | EmailSettingsPatch | Record<string, unknown>,
 ) {
   return apiRequest<IntegrationSetting[]>(`/v1/settings/integrations/${group}`, {
     method: 'PUT',
@@ -335,6 +451,44 @@ export function sendWhatsappTest(token: string, recipient: string) {
     token,
     body: JSON.stringify({ recipient }),
   });
+}
+
+export interface EmailSettingsPatch {
+  report_enabled?: boolean;
+  report_hour?: number;
+  smtp_host?: string | null;
+  smtp_port?: number;
+  smtp_secure?: boolean;
+  smtp_user?: string | null;
+  smtp_password?: string | null;
+  from_address?: string | null;
+  from_name?: string | null;
+  md_recipient?: string | null;
+}
+
+export interface EmailCheckResult {
+  ok: boolean;
+  detail: string;
+}
+
+export interface EmailReportStatus {
+  reportDate: string;
+  status: string;
+  attempts: number;
+  lastError: string | null;
+  sentAt: string | null;
+}
+
+export function testEmailConnection(token: string) {
+  return apiRequest<EmailCheckResult>('/v1/settings/integrations/email/test-connection', {
+    method: 'POST',
+    token,
+    body: JSON.stringify({}),
+  });
+}
+
+export function getEmailReportStatus(token: string) {
+  return apiRequest<EmailReportStatus | null>('/v1/settings/integrations/email/report', { token });
 }
 
 export interface CatalogProduct {
@@ -389,14 +543,71 @@ export interface ProductPdfImportSummary extends ProductImportSummary {
   linesFound: number;
 }
 
-/** `days` is the analytics window: 1 = today, omitted = the server default of 14. */
-export function getDashboardAnalytics(token: string, days?: number) {
-  const query = days ? `?days=${days}` : '';
+/**
+ * The analytics window: a number of days ending today (1 = today, omitted = the server
+ * default of 14), or an explicit inclusive `{ from, to }` range of shop-local days (max 90).
+ */
+export function getDashboardAnalytics(token: string, period?: number | { from: string; to: string }) {
+  const query =
+    typeof period === 'object'
+      ? `?from=${period.from}&to=${period.to}`
+      : period
+        ? `?days=${period}`
+        : '';
   return apiRequest<DashboardAnalytics>(`/v1/reports/dashboard${query}`, { token });
+}
+
+export interface SaleDetail {
+  id: string;
+  invoiceNumber: string;
+  status: SaleStatus;
+  createdAt: string;
+  subtotalPaise: number;
+  discountPaise: number;
+  taxPaise: number;
+  totalPaise: number;
+  patientName: string | null;
+  doctorName: string | null;
+  items: Array<{
+    productName: string;
+    batchNumber: string | null;
+    expiryDate: string | null;
+    quantity: number;
+    unitPricePaise: number;
+    lineTotalPaise: number;
+    cgstRatePercent: number;
+    sgstRatePercent: number;
+  }>;
+  payments: Array<{ method: string; amountPaise: number }>;
+}
+
+export function getSale(token: string, saleId: string) {
+  return apiRequest<SaleDetail>(`/v1/sales/${encodeURIComponent(saleId)}`, { token });
 }
 
 export function listProducts(token: string) {
   return apiRequest<CatalogProduct[]>('/v1/products', { token });
+}
+
+export interface LabelBatch {
+  productId: string;
+  productName: string;
+  batchId: string;
+  batchNumber: string;
+  expiryDate: string;
+  /** Per tablet. The sticker shows this times unitsPerPack (or the value itself when unset). */
+  mrpPaise: number;
+  unitsPerPack: number | null;
+  quantity: number;
+  labelBarcode: string;
+}
+
+export function prepareLabelBatches(token: string, q?: string) {
+  return apiRequest<LabelBatch[]>('/v1/products/label-batches', {
+    method: 'POST',
+    token,
+    body: JSON.stringify(q ? { q } : {}),
+  });
 }
 
 export interface ProductBatch {
@@ -408,8 +619,61 @@ export interface ProductBatch {
   sellingPricePaise: number;
   mrpPaise: number;
   quantity: number;
+  /** Numeric tablets-per-strip for this batch. Null when strip pricing is not set. */
+  unitsPerPack: number | null;
+  /** Per-tablet selling price for this batch. Null when strip pricing is not set. */
+  unitSellingPricePaise: number | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** PATCH /v1/products/:productId/batches/:batchId — descriptive/pricing fields only.
+ *  Deliberately no `quantity` — that only ever moves through `adjustStock()`. */
+export interface UpdateBatchInput {
+  batchNumber?: string;
+  expiryDate?: string;
+  purchasePricePaise?: number;
+  sellingPricePaise?: number;
+  mrpPaise?: number;
+  unitsPerPack?: number | null;
+  unitSellingPricePaise?: number | null;
+}
+
+export function updateBatch(token: string, productId: string, batchId: string, patch: UpdateBatchInput) {
+  return apiRequest<ProductBatch>(`/v1/products/${productId}/batches/${batchId}`, {
+    method: 'PATCH',
+    token,
+    body: JSON.stringify(patch),
+  });
+}
+
+export type AdjustmentDirection = 'IN' | 'OUT';
+
+export interface AdjustStockInput {
+  productId: string;
+  direction: AdjustmentDirection;
+  quantity: number;
+  batchId?: string | null;
+  notes?: string | null;
+}
+
+export interface StockMovementResult {
+  id: string;
+  productId: string;
+  batchId: string | null;
+  movementType: string;
+  quantityBefore: number;
+  quantityChange: number;
+  quantityAfter: number;
+  createdAt: string;
+}
+
+export function adjustStock(token: string, input: AdjustStockInput) {
+  return apiRequest<StockMovementResult>('/v1/inventory/adjustments', {
+    method: 'POST',
+    token,
+    body: JSON.stringify(input),
+  });
 }
 
 export function listProductBatches(token: string, productId: string) {
@@ -494,6 +758,7 @@ export interface SaleListParams {
   from?: string;
   to?: string;
   status?: SaleStatus;
+  customerId?: string;
   page?: number;
   pageSize?: number;
 }
@@ -504,6 +769,7 @@ export function listSales(token: string, params: SaleListParams = {}) {
   if (params.from) usp.set('from', params.from);
   if (params.to) usp.set('to', params.to);
   if (params.status) usp.set('status', params.status);
+  if (params.customerId) usp.set('customerId', params.customerId);
   if (params.page) usp.set('page', String(params.page));
   if (params.pageSize) usp.set('pageSize', String(params.pageSize));
   const query = usp.toString();
@@ -590,6 +856,9 @@ export interface PurchaseInvoiceItemView {
   saleRatePaise: number;
   purchaseCostPaise: number | null;
   sellingPricePaise: number | null;
+  /** Per-tablet ("Tablet Price"). Defaults from sellingPricePaise/packSize on this screen
+   *  until edited; once edited it is stored independently and never silently recalculated. */
+  unitSellingPricePaise: number | null;
   quantity: number;
   purchaseUnit: string | null;
   packSize: number | null;
@@ -605,6 +874,15 @@ export interface PurchaseInvoiceItemView {
   productId: string | null;
   matchStatus: PurchaseMatchStatus;
   parseStatus: PurchaseParseStatus;
+  // Informational only — never fed into purchaseCostPaise/sellingPricePaise arithmetic.
+  freeQty: number | null;
+  scheme: string | null;
+  schemePercent: number | null;
+  discountPercent: number | null;
+  /** Manual-add only: overrides the auto-generated barcode for a NEW-match row. */
+  barcodeValue: string | null;
+  /** True when this row was added by hand rather than parsed from the PDF. */
+  isManual: boolean;
   matchedProduct: { id: string; name: string; sku: string | null; barcode: string | null } | null;
   matchCandidates: Array<{ id: string; name: string }>;
   // Read-only snapshot of the linked catalog row, taken server-side when productId was set.
@@ -632,8 +910,12 @@ export interface PurchaseInvoiceView {
     billNo: string;
     billDate: string;
     supplierName: string;
+    supplierGst?: string | null;
+    buyerGst?: string | null;
     status: string;
     grandTotalPaise: number;
+    billDiscountPaise: number;
+    netAmountPaise: number;
     validationWarnings: string[];
     createdAt: string;
   };
@@ -665,7 +947,13 @@ export interface PurchaseItemPatch {
   packSize?: number | null;
   baseUnit?: PurchaseBaseUnit | null;
   sellingPricePaise?: number | null;
+  unitSellingPricePaise?: number | null;
   parseStatus?: PurchaseParseStatus;
+  freeQty?: number | null;
+  scheme?: string | null;
+  schemePercent?: number | null;
+  discountPercent?: number | null;
+  barcodeValue?: string | null;
 }
 
 export interface PurchaseInvoiceSummary {
@@ -690,7 +978,38 @@ export interface PurchaseInvoiceListResult {
 }
 
 export function uploadPurchaseInvoice(token: string, file: File) {
-  return apiUpload<PurchaseImportUploadResult>('/v1/purchases/import/upload', token, file);
+  return apiUpload<PurchaseInvoiceView>('/v1/purchases/import/upload', token, file);
+}
+
+export interface ConfirmUploadedPurchaseInput {
+  invoice: {
+    billNo: string;
+    billDate: string;
+    supplierName: string;
+    supplierGst: string | null;
+    buyerGst: string | null;
+    grandTotalPaise: number;
+    billDiscountPaise?: number;
+    netAmountPaise?: number;
+    validationWarnings: string[];
+  };
+  items: Array<
+    PurchaseItemPatch & {
+      sNo: number;
+      amountPaise: number;
+      taxablePaise: number;
+      cgstPaise: number;
+      sgstPaise: number;
+      totalPaise: number;
+    }
+  >;
+}
+
+/** Writes the invoice, its lines, products, and stock. The PDF is sent again because upload stored nothing. */
+export function confirmUploadedPurchase(token: string, file: File, payload: ConfirmUploadedPurchaseInput) {
+  return apiUpload<PurchaseConfirmSummary & { importId: string }>('/v1/purchases/import/confirm', token, file, 'file', {
+    payload: JSON.stringify(payload),
+  });
 }
 
 export function listPurchaseInvoices(token: string, page: number, pageSize: number) {
@@ -704,11 +1023,16 @@ export function getPurchaseInvoice(token: string, id: string) {
   return apiRequest<PurchaseInvoiceView>(`/v1/purchases/import/${id}`, { token });
 }
 
-export function updatePurchaseInvoiceItems(token: string, id: string, items: PurchaseItemPatch[]) {
+export function updatePurchaseInvoiceItems(
+  token: string,
+  id: string,
+  items: PurchaseItemPatch[],
+  totals?: { billDiscountPaise?: number; netAmountPaise?: number },
+) {
   return apiRequest<PurchaseInvoiceView>(`/v1/purchases/import/${id}/items`, {
     method: 'PUT',
     token,
-    body: JSON.stringify({ items }),
+    body: JSON.stringify({ items, ...totals }),
   });
 }
 
@@ -716,5 +1040,111 @@ export function confirmPurchaseInvoice(token: string, id: string) {
   return apiRequest<PurchaseConfirmSummary>(`/v1/purchases/import/${id}/confirm`, {
     method: 'POST',
     token,
+  });
+}
+
+export interface GstSlabRow {
+  ratePercent: number;
+  billCount: number;
+  grossPaise: number;
+  taxableValuePaise: number;
+  cgstPaise: number;
+  sgstPaise: number;
+  totalTaxPaise: number;
+}
+
+export interface GstSummaryReport {
+  from: string;
+  to: string;
+  slabs: GstSlabRow[];
+  totals: Omit<GstSlabRow, 'ratePercent'>;
+}
+
+/** `from`/`to` are inclusive shop-local calendar days (YYYY-MM-DD). */
+export function getGstSummary(token: string, from: string, to: string) {
+  return apiRequest<GstSummaryReport>(`/v1/reports/gst-summary?from=${from}&to=${to}`, { token });
+}
+
+export interface TerminalView {
+  id: string;
+  shopId: string;
+  name: string;
+  status: 'PENDING' | 'ACTIVE' | 'REVOKED';
+  keyPrefix: string | null;
+  pairingCode: string | null;
+  pairingExpiresAt: string | null;
+  registeredAt: string | null;
+  lastSeenAt: string | null;
+}
+
+export interface TerminalOverview {
+  entitlement: { included: number; extra: number; total: number };
+  used: number;
+  terminals: TerminalView[];
+}
+
+export function listTerminals(token: string) {
+  return apiRequest<TerminalOverview>('/v1/terminals', { token });
+}
+
+/** `deviceKey` is the plaintext key, returned exactly once. */
+export function registerTerminal(token: string, input: { name?: string; pairingCode?: string }) {
+  return apiRequest<{ terminal: TerminalView; deviceKey: string }>('/v1/terminals/register', {
+    method: 'POST',
+    token,
+    body: JSON.stringify(input),
+  });
+}
+
+export function createTerminalPairing(token: string) {
+  return apiRequest<TerminalView>('/v1/terminals/pairing', { method: 'POST', token });
+}
+
+export function revokeTerminal(token: string, terminalId: string) {
+  return apiRequest<TerminalView>(`/v1/terminals/${terminalId}/revoke`, { method: 'POST', token });
+}
+
+export interface ShopUser {
+  id: string;
+  shopId: string;
+  username: string;
+  displayName: string;
+  roleId: string;
+  roleName: string;
+  isActive: boolean;
+  email: string | null;
+  phone: string | null;
+  createdAt: string;
+}
+
+export interface UserSeatOverview {
+  entitlement: { included: number; extra: number; total: number };
+  used: number;
+  users: ShopUser[];
+}
+
+export function listUsers(token: string) {
+  return apiRequest<UserSeatOverview>('/v1/users', { token });
+}
+
+export function createUser(
+  token: string,
+  input: {
+    username: string;
+    displayName: string;
+    password: string;
+    roleId: string;
+    email?: string | null;
+    phone?: string | null;
+  },
+) {
+  return apiRequest<ShopUser>('/v1/users', { method: 'POST', token, body: JSON.stringify(input) });
+}
+
+export function resetUserPassword(token: string, userId: string, newPassword: string) {
+  return apiRequest<{ newPassword: string }>(`/v1/users/${userId}/reset-password`, {
+    method: 'POST',
+    token,
+    body: JSON.stringify({ newPassword }),
   });
 }

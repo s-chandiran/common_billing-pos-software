@@ -15,6 +15,7 @@ import { hashReturnRequest, hashSaleRequest, hashVoidRequest } from '../infrastr
 import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
 import { loadInvoiceView as loadInvoiceViewFor } from '../application/invoice-view.service.js';
 import { kick as kickNotifications } from '../application/notification-dispatcher.js';
+import { AppError } from '../shared/errors/app-error.js';
 import { buildInvoicePdf } from '../infrastructure/pdf/invoice-pdf.js';
 import { buildInvoiceHtml } from '../infrastructure/receipt/invoice-html.js';
 import { buildReceiptHtml } from '../infrastructure/receipt/receipt-html.js';
@@ -22,14 +23,15 @@ import {
   authorize,
   createProtectedPreHandlers,
   requireShopId,
-  requireTerminalId,
 } from '../shared/middleware/auth.middleware.js';
+import { createRequireRegisteredTerminal } from '../shared/middleware/terminal-key.middleware.js';
 
 export async function registerSalesRoutes(
   app: FastifyInstance,
   db: DatabaseConnection,
   jwtSecret: string,
   shopLogoDir: string,
+  licenseEnforcementDisabled = false,
 ): Promise<void> {
   const salesRepo = new SqliteSalesRepository(db.db, db.pool);
   const salesService = new SalesService({
@@ -49,11 +51,13 @@ export async function registerSalesRoutes(
       ),
   });
 
+  const requireRegisteredTerminal = createRequireRegisteredTerminal(db.db);
   const tokenSigner = createTokenSigner(jwtSecret);
   const protectedPreHandlers = createProtectedPreHandlers(
     (token) => tokenSigner.verifyAccessToken(token),
     (sessionId) => isSessionRevoked(db.db, sessionId),
     new SqlTenantRepository(db.db),
+    licenseEnforcementDisabled,
   );
 
   // Every renderer of a bill — the A4 PDF, its HTML twin, the 80mm slip, and the
@@ -84,6 +88,7 @@ export async function registerSalesRoutes(
         ...(query.from ? { from: query.from } : {}),
         ...(query.to ? { to: query.to } : {}),
         ...(query.status ? { status: query.status } : {}),
+        ...(query.customerId ? { customerId: query.customerId } : {}),
         limit: query.pageSize,
         offset: (query.page - 1) * query.pageSize,
       });
@@ -98,14 +103,15 @@ export async function registerSalesRoutes(
 
   app.post(
     '/v1/sales',
-    { preHandler: [...protectedPreHandlers, authorize('sales.create')] },
+    { preHandler: [...protectedPreHandlers, authorize('sales.create'), requireRegisteredTerminal] },
     async (request, reply) => {
       const body = createSaleSchema.parse(request.body);
       const requestHash = hashSaleRequest(body);
 
       const sale = await salesService.createSale({
         shopId: requireShopId(request),
-        terminalId: requireTerminalId(request),
+        // Derived from the verified X-Terminal-Key — never from the token's login default or the body.
+        terminalId: request.terminal!.id,
         clientTransactionId: body.clientTransactionId,
         requestHash,
         createdBy: request.auth?.sub ?? null,
@@ -114,8 +120,10 @@ export async function registerSalesRoutes(
           quantity: item.quantity,
           ...(item.unitPricePaise !== undefined ? { unitPricePaise: item.unitPricePaise } : {}),
           ...(item.discountPaise !== undefined ? { discountPaise: item.discountPaise } : {}),
+          ...(item.batchId !== undefined ? { batchId: item.batchId } : {}),
         })),
         payments: body.payments,
+        ...(body.customerId !== undefined ? { customerId: body.customerId } : {}),
         ...(body.notes !== undefined ? { notes: body.notes } : {}),
         ...(body.doctorName !== undefined ? { doctorName: body.doctorName } : {}),
         ...(body.patientName !== undefined ? { patientName: body.patientName } : {}),
@@ -136,7 +144,7 @@ export async function registerSalesRoutes(
 
   app.post(
     '/v1/sales/:id/returns',
-    { preHandler: [...protectedPreHandlers, authorize('sales.return')] },
+    { preHandler: [...protectedPreHandlers, authorize('sales.return'), requireRegisteredTerminal] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const body = createReturnSchema.parse(request.body);
@@ -158,7 +166,7 @@ export async function registerSalesRoutes(
 
   app.post(
     '/v1/sales/:id/void',
-    { preHandler: [...protectedPreHandlers, authorize('sales.void')] },
+    { preHandler: [...protectedPreHandlers, authorize('sales.void'), requireRegisteredTerminal] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const body = voidSaleSchema.parse(request.body);
@@ -174,6 +182,17 @@ export async function registerSalesRoutes(
       });
 
       reply.status(201).send({ success: true, data: result, requestId: request.id });
+    },
+  );
+
+  app.get(
+    '/v1/sales/:id',
+    { preHandler: [...protectedPreHandlers, authorize('sales.view')] },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const sale = await salesRepo.findSaleDetail(requireShopId(request), id);
+      if (!sale) throw AppError.notFound('Sale not found');
+      reply.send({ success: true, data: sale, requestId: request.id });
     },
   );
 

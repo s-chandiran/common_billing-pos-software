@@ -3,7 +3,6 @@ import { AppError } from '../shared/errors/app-error.js';
 import type { DbClient } from '../infrastructure/database/connection.js';
 
 const TENANT_ADMIN_ROLE_ID = 'role-super-admin';
-const DEFAULT_TERMINAL_NAME = 'Counter 1';
 
 export interface LicensePlanRow {
   code: string;
@@ -44,7 +43,6 @@ export interface ProvisionTenantInput {
 export interface ProvisionedTenant {
   tenantId: string;
   shopId: string;
-  terminalId: string;
   userId: string;
   licenseId: string;
   tenantCode: string;
@@ -54,8 +52,9 @@ export interface ProvisionedTenant {
   contactEmail: string | null;
 }
 
-/** Creates a tenant and everything it needs to be usable: its first shop, a
- *  default terminal, its first admin user, and a TRIAL licence.
+/** Creates a tenant and everything it needs to be usable: its first shop, its
+ *  first admin user (no terminal row: the first POS device registers itself and
+ *  claims the included slot — see terminal.service.ts), and a TRIAL licence.
  *
  *  Transaction-neutral by design: it takes the caller's transaction-bound
  *  DbClient and issues no BEGIN/COMMIT/ROLLBACK of its own. The caller owns the
@@ -75,7 +74,6 @@ export async function provisionTenant(
 
   const tenantId = randomUUID();
   const shopId = randomUUID();
-  const terminalId = randomUUID();
   const userId = randomUUID();
   const licenseId = randomUUID();
 
@@ -114,15 +112,6 @@ export async function provisionTenant(
     JSON.stringify({ defaultTaxPercent: 0 }),
     'INV',
     now,
-    now,
-  );
-
-  await db.run(
-    `INSERT INTO terminals (id, shop_id, name, is_active, created_at)
-     VALUES (?, ?, ?, 1, ?)`,
-    terminalId,
-    shopId,
-    DEFAULT_TERMINAL_NAME,
     now,
   );
 
@@ -166,7 +155,6 @@ export async function provisionTenant(
   return {
     tenantId,
     shopId,
-    terminalId,
     userId,
     licenseId,
     tenantCode: normalizedCode,

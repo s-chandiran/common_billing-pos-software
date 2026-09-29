@@ -108,7 +108,14 @@ export class BackupService {
         { env: { ...process.env, MYSQL_PWD: input.db.password } },
       );
     } catch (err) {
-      throw new DomainError('INTERNAL_ERROR', `mysqldump failed: ${String(err)}`);
+      // The real error goes to the server log; the client gets a bare message. mysqldump's
+      // stderr echoes the command line it was given — host, port and DB user — and this
+      // response crosses the network to a browser.
+      console.error('mysqldump failed', err);
+      throw new DomainError(
+        'INTERNAL_ERROR',
+        'Backup failed while running mysqldump. Check the server logs.',
+      );
     }
 
     const fileSizeBytes = statSync(filePath).size;

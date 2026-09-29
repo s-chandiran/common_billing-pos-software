@@ -1,5 +1,6 @@
 import { useId, useState } from 'react';
 import { BarcodeCanvas, type BarcodeLabelFormat } from './BarcodeCanvas.js';
+import { TooltipButton } from './TooltipButton.js';
 
 interface BarcodeLabelModalProps {
   name: string;
@@ -40,9 +41,9 @@ export function BarcodeLabelModal({ name, value, onClose }: BarcodeLabelModalPro
       <div className="modal">
         <div className="modal-header-row">
           <h3>Barcode label</h3>
-          <button type="button" className="ghost" onClick={onClose} aria-label="Close">
+          <TooltipButton type="button" className="ghost icon-btn" tooltip="Close" onClick={onClose}>
             ✕
-          </button>
+          </TooltipButton>
         </div>
         <p className="muted">{name}</p>
 

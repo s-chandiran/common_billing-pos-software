@@ -1,5 +1,5 @@
 import { apiRequest, apiRequestPaged, type PageMeta } from '../../api/client.js';
-import type { LoginResult } from '../../api/pos-api.js';
+import type { LoginResult, TerminalOverview, UserSeatOverview } from '../../api/pos-api.js';
 
 export interface TenantSummary {
   id: string;
@@ -112,8 +112,9 @@ export interface TenantUser {
 }
 
 /** Roles a vendor admin may assign when creating a pharmacy user — mirrors the server-side
- *  allow-list in tenant-admin-ops.service.ts (ALLOWED_TENANT_USER_ROLE_IDS). Keep in sync;
- *  the server is the actual enforcement point, this only drives the picker. */
+ *  allow-list in assignable-roles.ts (ASSIGNABLE_SHOP_ROLE_IDS, shared with the pharmacy's
+ *  own self-service path). Keep in sync; the server is the actual enforcement point, this
+ *  only drives the picker. */
 export const ASSIGNABLE_TENANT_USER_ROLES: Array<{ id: string; label: string }> = [
   { id: 'role-cashier', label: 'Cashier' },
   { id: 'role-inventory-manager', label: 'Inventory Manager' },
@@ -208,3 +209,38 @@ export function listTenantActivity(token: string, tenantId: string, page = 1, pa
 }
 
 export type { PageMeta };
+
+export type { TerminalOverview };
+
+export function getTenantTerminals(token: string, tenantId: string) {
+  return apiRequest<TerminalOverview>(`/v1/admin/tenants/${tenantId}/terminals`, { token });
+}
+
+export function setTerminalEntitlement(token: string, tenantId: string, extraTerminals: number) {
+  return apiRequest<TerminalOverview>(`/v1/admin/tenants/${tenantId}/terminal-entitlement`, {
+    method: 'PATCH',
+    token,
+    body: JSON.stringify({ extraTerminals }),
+  });
+}
+
+export function revokeTenantTerminal(token: string, tenantId: string, terminalId: string) {
+  return apiRequest<TerminalOverview>(`/v1/admin/tenants/${tenantId}/terminals/${terminalId}/revoke`, {
+    method: 'POST',
+    token,
+  });
+}
+
+export type { UserSeatOverview };
+
+export function getTenantUserSeats(token: string, tenantId: string) {
+  return apiRequest<UserSeatOverview>(`/v1/admin/tenants/${tenantId}/user-seats`, { token });
+}
+
+export function setTenantUserSeats(token: string, tenantId: string, extraUserSeats: number) {
+  return apiRequest<UserSeatOverview>(`/v1/admin/tenants/${tenantId}/user-seats`, {
+    method: 'PATCH',
+    token,
+    body: JSON.stringify({ extraUserSeats }),
+  });
+}

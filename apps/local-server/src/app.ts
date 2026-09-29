@@ -11,15 +11,19 @@ import { registerCatalogRoutes } from './routes/catalog.routes.js';
 import { registerCustomersRoutes } from './routes/customers.routes.js';
 import { registerInventoryRoutes } from './routes/inventory.routes.js';
 import { registerSalesRoutes } from './routes/sales.routes.js';
+import { registerTerminalRoutes } from './routes/terminals.routes.js';
 import { registerReportsRoutes } from './routes/reports.routes.js';
 import { registerBackupRoutes } from './routes/backup.routes.js';
 import { registerQrRoutes } from './routes/qr.routes.js';
+import { registerPhoneScanRoutes } from './routes/phone-scan.routes.js';
 import { registerHealthRoutes } from './routes/health.routes.js';
 import { registerPurchasesRoutes } from './routes/purchases.routes.js';
 import { registerIntegrationSettingsRoutes } from './routes/integration-settings.routes.js';
+import { registerUsersRoutes } from './routes/users.routes.js';
 import { SqliteSalesRepository } from './infrastructure/database/repositories/sales.repository.js';
 import { loadInvoiceView } from './application/invoice-view.service.js';
 import { startBackgroundDrain } from './application/notification-dispatcher.js';
+import { startDailyReportSchedule } from './application/email-report.service.js';
 import { registerErrorHandler } from './shared/middleware/error-handler.js';
 
 export async function buildApp() {
@@ -46,6 +50,11 @@ export async function buildApp() {
     logger: loggerConfig,
     genReqId: () => crypto.randomUUID(),
     requestIdHeader: 'x-request-id',
+    // Decides what request.ip is, which is what every rate limit is keyed on.
+    // Configured per deployment via TRUST_PROXY (see config/index.ts) — off unless a
+    // reverse proxy actually sits in front, because a forged X-Forwarded-For would
+    // otherwise defeat the limiter entirely.
+    trustProxy: config.trustProxy,
   });
 
   await app.register(cors, {
@@ -61,8 +70,34 @@ export async function buildApp() {
 
   registerErrorHandler(app);
 
+  if (config.licenseEnforcementDisabled) {
+    app.log.warn(
+      'LICENSE_ENFORCEMENT_DISABLED=true — every tenant on this deployment is unlicensed ' +
+        'and unmetered. This is a self-hosted/dev escape hatch and must never be set on a ' +
+        'multi-tenant SaaS deployment.',
+    );
+  }
+
   app.addHook('onRequest', async (request, reply) => {
     reply.header('x-request-id', request.id);
+
+    // Security headers on API responses too, not just on nginx's static bundle: the API
+    // serves HTML of its own (invoice.html, receipt.html, the QR stock page), and those
+    // documents render straight in a browser. Set here rather than via @fastify/helmet —
+    // one hook is cheaper to read than a dependency, and avoids the lock-file
+    // regeneration every new package drags in (see .claude/CLAUDE.md).
+    //
+    // The policy is deliberately tighter than the web bundle's: this origin has no
+    // scripts at all, so script-src stays at 'none'. `style-src 'unsafe-inline'` and
+    // `img-src data:` are the minimum the receipt renderers need (inline <style> block,
+    // logo as a data: URI); dropping either prints a blank bill.
+    reply.header(
+      'Content-Security-Policy',
+      "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    );
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Frame-Options', 'DENY');
+    reply.header('Referrer-Policy', 'same-origin');
   });
 
   app.addHook('onResponse', async (request, reply) => {
@@ -70,7 +105,11 @@ export async function buildApp() {
       {
         requestId: request.id,
         method: request.method,
-        url: request.url,
+        // The route PATTERN, not the resolved URL: request.url carries the query string,
+        // and /v1/products/qr-view/:id?token=… puts a 90-day signed token in it. Logs are
+        // copied, shipped and kept far longer than that token lives. Falls back to the
+        // raw url for a 404, which matches no route and so has no pattern.
+        route: request.routeOptions?.url ?? request.url,
         statusCode: reply.statusCode,
         durationMs: reply.elapsedTime,
       },
@@ -79,17 +118,26 @@ export async function buildApp() {
   });
 
   await registerHealthRoutes(app, { db });
-  await registerAuthRoutes(app, db, config.jwtSecret, config.shopLogoDir);
+  await registerAuthRoutes(app, db, config.jwtSecret, config.shopLogoDir, config.licenseEnforcementDisabled);
   await registerAdminRoutes(app, db, config.jwtSecret);
-  await registerCatalogRoutes(app, db, config.jwtSecret);
-  await registerCustomersRoutes(app, db, config.jwtSecret);
-  await registerPurchasesRoutes(app, db, config.jwtSecret, config.purchaseInvoiceDir);
-  await registerInventoryRoutes(app, db, config.jwtSecret);
-  await registerSalesRoutes(app, db, config.jwtSecret, config.shopLogoDir);
-  await registerReportsRoutes(app, db, config.jwtSecret);
-  await registerIntegrationSettingsRoutes(app, db, config.jwtSecret);
+  await registerCatalogRoutes(app, db, config.jwtSecret, config.licenseEnforcementDisabled);
+  await registerCustomersRoutes(app, db, config.jwtSecret, config.licenseEnforcementDisabled);
+  await registerPurchasesRoutes(
+    app,
+    db,
+    config.jwtSecret,
+    config.purchaseInvoiceDir,
+    config.licenseEnforcementDisabled,
+  );
+  await registerInventoryRoutes(app, db, config.jwtSecret, config.licenseEnforcementDisabled);
+  await registerSalesRoutes(app, db, config.jwtSecret, config.shopLogoDir, config.licenseEnforcementDisabled);
+  await registerTerminalRoutes(app, db, config.jwtSecret, config.licenseEnforcementDisabled);
+  await registerReportsRoutes(app, db, config.jwtSecret, config.licenseEnforcementDisabled);
+  await registerIntegrationSettingsRoutes(app, db, config.jwtSecret, config.licenseEnforcementDisabled);
   await registerBackupRoutes(app, db, config, config.jwtSecret);
   await registerQrRoutes(app, db, config, config.jwtSecret);
+  await registerPhoneScanRoutes(app, db, config, config.jwtSecret);
+  await registerUsersRoutes(app, db, config.jwtSecret, config.licenseEnforcementDisabled);
 
   app.get('/v1', async (request) => ({
     success: true,
@@ -117,6 +165,7 @@ export async function startServer() {
     loadInvoiceView: (shopId, saleId) =>
       loadInvoiceView(db.db, salesRepo, config.shopLogoDir, shopId, saleId),
   });
+  startDailyReportSchedule(db.db, app.log);
 
   const shutdown = async (signal: string) => {
     app.log.info({ signal }, 'graceful_shutdown_started');

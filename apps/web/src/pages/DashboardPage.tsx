@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { formatPaise } from '@retail-pos/shared-utils';
 import {
   getDashboardAnalytics,
@@ -8,6 +8,7 @@ import {
 import { ApiError } from '../api/client.js';
 import { getAccessToken, getStoredUser, userHasPermission } from '../lib/session.js';
 import { SalesCharts } from '../components/SalesCharts.js';
+import { SaleDetailModal } from '../components/SaleDetailModal.js';
 import type { AppView } from '../components/AppShell.js';
 
 function pctDelta(current?: number, previous?: number): number | null {
@@ -31,6 +32,25 @@ const DEFAULT_DAYS = 14;
 /** "Today" / "last 7 days" — for headings and KPI labels. */
 function rangeSuffix(days: number): string {
   return days === 1 ? 'today' : `last ${days} days`;
+}
+
+/** Shop-local (India) calendar day, `offsetDays` from today — matches server bucketing. */
+function shopDay(offsetDays = 0): string {
+  return new Date(Date.now() + offsetDays * 86_400_000).toLocaleDateString('en-CA', {
+    timeZone: 'Asia/Kolkata',
+  });
+}
+
+const MAX_CUSTOM_DAYS = 90;
+/** Re-fetch when the tab is revisited after being away this long. */
+const STALE_AFTER_MS = 60_000;
+
+function customRangeError(from: string, to: string): string | null {
+  if (!from || !to) return 'Pick both dates.';
+  if (from > to) return 'The start date must be on or before the end date.';
+  const span = (Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000 + 1;
+  if (span > MAX_CUSTOM_DAYS) return `Choose at most ${MAX_CUSTOM_DAYS} days.`;
+  return null;
 }
 
 function greeting(hour = new Date().getHours()): string {
@@ -87,6 +107,13 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
   const token = getAccessToken();
   const user = getStoredUser();
   const [days, setDays] = useState<number>(DEFAULT_DAYS);
+  // A custom range replaces `days` while set; null = one of the preset ranges.
+  const [custom, setCustom] = useState<{ from: string; to: string } | null>(null);
+  const [customDraft, setCustomDraft] = useState(() => ({ from: shopDay(-6), to: shopDay() }));
+  const [detailId, setDetailId] = useState<string | null>(null);
+  // Bumped when the tab comes back after a while, to refetch without a range change.
+  const [reloadTick, setReloadTick] = useState(0);
+  const loadedAt = useRef(Date.now());
   const [analytics, setAnalytics] = useState<DashboardAnalytics | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -98,11 +125,14 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
     setError(null);
     // One extra leading day at the "Today" range, purely so the vs-yesterday delta
     // has a yesterday to compare against; it is sliced off before display.
-    getDashboardAnalytics(token, days === 1 ? 2 : days)
+    getDashboardAnalytics(token, custom ?? (days === 1 ? 2 : days))
       .then((data) => {
         // A range change keeps the previous data on screen until the new data
         // lands, so the page dims instead of blanking on every click.
-        if (!cancelled) setAnalytics(data);
+        if (!cancelled) {
+          setAnalytics(data);
+          loadedAt.current = Date.now();
+        }
       })
       .catch((err) => {
         if (!cancelled) {
@@ -115,7 +145,20 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
     return () => {
       cancelled = true;
     };
-  }, [token, days]);
+  }, [token, days, custom, reloadTick]);
+
+  // Another terminal may have sold while this tab sat open. POS and Dashboard are never
+  // mounted together (no router), so there is no in-app event to react to; instead refetch
+  // when the tab is revisited after being away for a while.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && Date.now() - loadedAt.current > STALE_AFTER_MS) {
+        setReloadTick((tick) => tick + 1);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, []);
 
   if (!analytics && refreshing) {
     return <p className="muted dashboard-loading">Loading dashboard…</p>;
@@ -130,7 +173,7 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
   const { expiry } = analytics;
   // The displayed period is the last `days` points; anything before them was fetched
   // only to support the delta below.
-  const trend = analytics.trend.slice(-days);
+  const trend = custom ? analytics.trend : analytics.trend.slice(-days);
 
   // Period totals are sums over `trend` — the API returns no parallel aggregate, so
   // there is exactly one definition of "revenue over this period".
@@ -142,7 +185,8 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
 
   // The vs-yesterday comparison only means anything for a single-day range —
   // comparing a whole week against its last day would be nonsense.
-  const isToday = days === 1;
+  const isToday = !custom && days === 1;
+  const periodLabel = custom ? `${custom.from} to ${custom.to}` : rangeSuffix(days);
   const last = analytics.trend.at(-1);
   const previous = analytics.trend.at(-2);
   const revenueDelta = isToday ? pctDelta(last?.revenuePaise, previous?.revenuePaise) : null;
@@ -233,27 +277,72 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
             <button
               key={range.days}
               type="button"
-              className={range.days === days ? 'range-active' : ''}
-              aria-pressed={range.days === days}
-              onClick={() => setDays(range.days)}
+              className={!custom && range.days === days ? 'range-active' : ''}
+              aria-pressed={!custom && range.days === days}
+              onClick={() => {
+                setCustom(null);
+                setDays(range.days);
+              }}
             >
               {range.label}
             </button>
           ))}
+          <button
+            type="button"
+            className={custom ? 'range-active' : ''}
+            aria-pressed={Boolean(custom)}
+            onClick={() => {
+              if (!customRangeError(customDraft.from, customDraft.to)) setCustom({ ...customDraft });
+            }}
+          >
+            Custom
+          </button>
         </div>
+      </div>
+
+      <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', margin: '4px 0 8px' }}>
+        <label className="muted">
+          From{' '}
+          <input
+            type="date"
+            value={customDraft.from}
+            max={customDraft.to || undefined}
+            onChange={(e) => {
+              const next = { ...customDraft, from: e.target.value };
+              setCustomDraft(next);
+              if (custom && !customRangeError(next.from, next.to)) setCustom(next);
+            }}
+          />
+        </label>
+        <label className="muted">
+          To{' '}
+          <input
+            type="date"
+            value={customDraft.to}
+            min={customDraft.from || undefined}
+            onChange={(e) => {
+              const next = { ...customDraft, to: e.target.value };
+              setCustomDraft(next);
+              if (custom && !customRangeError(next.from, next.to)) setCustom(next);
+            }}
+          />
+        </label>
+        {customRangeError(customDraft.from, customDraft.to) && custom ? (
+          <span className="error">{customRangeError(customDraft.from, customDraft.to)}</span>
+        ) : null}
       </div>
 
       {error ? <p className="error">{error}</p> : null}
 
       <div className="stat-grid" aria-busy={refreshing}>
         <StatCard
-          label={isToday ? "Today's Sales" : `Sales — ${rangeSuffix(days)}`}
+          label={isToday ? "Today's Sales" : `Sales — ${periodLabel}`}
           value={`${periodSaleCount}`}
           delta={salesDelta}
           note={periodItemCount > 0 ? `${periodItemCount} items sold` : null}
         />
         <StatCard
-          label={isToday ? "Today's Revenue" : `Revenue — ${rangeSuffix(days)}`}
+          label={isToday ? "Today's Revenue" : `Revenue — ${periodLabel}`}
           value={formatPaise(periodRevenuePaise)}
           delta={revenueDelta}
           note={periodSaleCount > 0 ? `${formatPaise(averageSalePaise)} average bill` : null}
@@ -327,7 +416,7 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
           periodRevenuePaise={periodRevenuePaise}
           periodSaleCount={periodSaleCount}
           averageSalePaise={averageSalePaise}
-          rangeLabel={rangeSuffix(days)}
+          rangeLabel={periodLabel}
         />
       </div>
 
@@ -373,7 +462,7 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
                           <button
                             type="button"
                             className="link-button"
-                            title="Open Import invoice to record a purchase"
+                            title="Open Purchase to record a purchase"
                             onClick={() => onNavigate('purchases')}
                           >
                             Purchase
@@ -450,7 +539,15 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
               <tbody>
                 {analytics.recentSales.map((sale) => (
                   <tr key={sale.id}>
-                    <td>{sale.invoiceNumber}</td>
+                    <td>
+                      {userHasPermission('sales.view') ? (
+                        <button type="button" className="link-button" onClick={() => setDetailId(sale.id)}>
+                          {sale.invoiceNumber}
+                        </button>
+                      ) : (
+                        sale.invoiceNumber
+                      )}
+                    </td>
                     <td>{new Date(sale.createdAt).toLocaleString()}</td>
                     <td>{sale.paymentMethod ?? '—'}</td>
                     <td>{formatPaise(sale.totalPaise)}</td>
@@ -461,6 +558,7 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
           </div>
         )}
       </section>
+      {detailId ? <SaleDetailModal saleId={detailId} onClose={() => setDetailId(null)} /> : null}
     </div>
   );
 }

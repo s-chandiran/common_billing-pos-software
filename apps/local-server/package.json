@@ -16,7 +16,8 @@
     "db:seed": "tsx src/infrastructure/database/seed.ts",
     "import:invoice": "tsx scripts/import-invoice.ts",
     "reset:invoice": "tsx scripts/reset-purchase-invoice.ts",
-    "fix:stock-ledger": "tsx scripts/backfill-stock-ledger.ts"
+    "fix:stock-ledger": "tsx scripts/backfill-stock-ledger.ts",
+    "fix:duplicate-products": "tsx scripts/merge-duplicate-products.ts"
   },
   "dependencies": {
     "@fastify/cors": "^10.0.2",
@@ -33,6 +34,7 @@
     "fastify": "^5.2.1",
     "jsonwebtoken": "^9.0.2",
     "mysql2": "^3.11.5",
+    "nodemailer": "^7.0.13",
     "pdf-parse": "^1.1.1",
     "pdfmake": "^0.2.15",
     "pino": "^9.6.0",
@@ -43,6 +45,7 @@
   "devDependencies": {
     "@types/jsonwebtoken": "^9.0.9",
     "@types/node": "^22.13.4",
+    "@types/nodemailer": "^8.0.2",
     "@types/pdf-parse": "^1.1.5",
     "@types/qrcode": "^1.5.6",
     "drizzle-kit": "^0.31.4",

@@ -18,6 +18,10 @@ export interface PurchaseInvoiceRecord {
   cgstPaise: number;
   sgstPaise: number;
   grandTotalPaise: number;
+  /** Whole-invoice discount entered by the reviewer. 0 when none. */
+  billDiscountPaise: number;
+  /** "Total printed on the bill" — defaults to grandTotalPaise - billDiscountPaise, overridable. */
+  netAmountPaise: number;
   validationWarnings: string[];
   createdAt: string;
   createdBy: string;
@@ -39,6 +43,10 @@ export interface PurchaseInvoiceItemRecord {
   purchaseCostPaise: number | null;
   costPerBaseUnitPaise: number | null;
   sellingPricePaise: number | null;
+  /** Per-tablet ("Tablet Price") value. Defaults from sellingPricePaise/packSize on the
+   *  review screen until a reviewer edits it, then is stored independently — see
+   *  docs/BUSINESS_RULES.md § strip/tablet pricing. */
+  unitSellingPricePaise: number | null;
   quantity: number;
   purchaseUnit: string | null;
   packSize: number | null;
@@ -54,6 +62,17 @@ export interface PurchaseInvoiceItemRecord {
   productId: string | null;
   matchStatus: PurchaseMatchStatus;
   parseStatus: PurchaseParseStatus;
+  // Informational only (migration 039) — never fed into purchaseCostPaise/sellingPricePaise
+  // arithmetic; the reviewer still sets Purchase Cost directly.
+  freeQty: number | null;
+  scheme: string | null;
+  schemePercent: number | null;
+  discountPercent: number | null;
+  /** Reviewer-typed barcode override for a NEW-match manual row. Consumed once at Confirm to
+   *  seed product_barcodes; ignored for MATCHED rows, which keep their existing product's barcode. */
+  barcodeValue: string | null;
+  /** True when this row was added by hand on the Review screen rather than parsed from the PDF. */
+  isManual: boolean;
   // Snapshot of the linked `products` row, taken when productId was set (migration 022).
   // Read-only and server-derived: never accepted from a client patch, so these fields are
   // deliberately absent from InsertInvoiceItemInput / ItemPatch / ConfirmItemInput.
@@ -100,6 +119,8 @@ export interface InsertInvoiceInput {
   cgstPaise: number;
   sgstPaise: number;
   grandTotalPaise: number;
+  billDiscountPaise: number;
+  netAmountPaise: number;
   validationWarnings: string[];
   createdAt: string;
   createdBy: string;
@@ -128,6 +149,12 @@ export interface InsertInvoiceItemInput {
   productId: string | null;
   matchStatus: PurchaseMatchStatus;
   parseStatus: PurchaseParseStatus;
+  freeQty: number | null;
+  scheme: string | null;
+  schemePercent: number | null;
+  discountPercent: number | null;
+  barcodeValue: string | null;
+  isManual: boolean;
 }
 
 export interface ItemPatch {
@@ -149,7 +176,13 @@ export interface ItemPatch {
   baseUnit: string | null;
   baseQuantity: number | null;
   sellingPricePaise: number | null;
+  unitSellingPricePaise: number | null;
   parseStatus: PurchaseParseStatus;
+  freeQty: number | null;
+  scheme: string | null;
+  schemePercent: number | null;
+  discountPercent: number | null;
+  barcodeValue: string | null;
 }
 
 export interface ConfirmItemInput {
@@ -163,12 +196,19 @@ export interface ConfirmItemInput {
   mrpPaise: number;
   purchaseCostPaise: number;
   sellingPricePaise: number;
+  unitSellingPricePaise: number | null;
   quantity: number;
   purchaseUnit: string;
   packSize: number;
   baseUnit: string;
+  /** Line amount in paise. Strip rows divide this by tablet quantity for unit cost.
+   *  The amount itself is not rewritten. */
+  amountPaise: number;
   cgstPercent: number;
   sgstPercent: number;
+  /** Manual-add only: overrides the auto-generated barcode for a NEW-match product.
+   *  Ignored for MATCHED, which keeps its existing product's barcode. */
+  barcodeValue: string | null;
 }
 
 export interface ConfirmSummary {

@@ -40,8 +40,11 @@ export function invalidateLicenseCache(tenantId: string): void {
  *  itself. VALID, GRACE and BLOCKED are all cached for the same 60s TTL, so
  *  an expired tenant can keep making requests for up to ~60s after expiry —
  *  a deliberate tradeoff, documented in docs/BUSINESS_RULES.md. */
-export function createLicenseGuardMiddleware(tenantRepo: TenantRepository) {
+export function createLicenseGuardMiddleware(tenantRepo: TenantRepository, disabled = false) {
   return async function licenseGuard(request: FastifyRequest, _reply: FastifyReply): Promise<void> {
+    if (disabled) {
+      return;
+    }
     if (!request.auth) {
       throw new AppError('UNAUTHORIZED', 'Authentication required', 401);
     }

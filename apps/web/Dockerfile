@@ -28,6 +28,10 @@ RUN npm run build -w @retail-pos/shared-types \
 FROM nginx:1.27-alpine AS runner
 COPY --from=builder /app/apps/web/dist /usr/share/nginx/html
 COPY apps/web/nginx.conf /etc/nginx/conf.d/default.conf
-EXPOSE 80
+# NOT under conf.d/ — nginx's own nginx.conf globs `conf.d/*.conf`, and this file's bare
+# `location` blocks are only valid nested inside a `server {}`, so a second automatic
+# top-level include of it (on top of the explicit one in default.conf) fails to start.
+COPY apps/web/nginx-common.conf /etc/nginx/nginx-common.conf
+EXPOSE 80 443
 HEALTHCHECK --interval=10s --timeout=5s --retries=5 \
   CMD wget -qO- http://127.0.0.1/ >/dev/null || exit 1

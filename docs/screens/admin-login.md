@@ -30,8 +30,8 @@ is the isolation boundary between vendor and tenant — see
 
 | Field | Default | Notes |
 | --- | --- | --- |
-| Pharmacy Code | `SYSTEM` | The vendor tenant. Blank omits `tenantCode` and resolves `DEFAULT`, which will not have `tenant.manage`. |
-| Username | `vendor-admin` | Seed vendor admin. |
+| Pharmacy Code | `SYSTEM` **in a dev build only**, otherwise empty | The vendor tenant. Blank omits `tenantCode` and resolves `DEFAULT`, which will not have `tenant.manage`. |
+| Username | `vendor-admin` **in a dev build only**, otherwise empty | Seed vendor admin. Not named in a production bundle (SEC-03) — this form is the front door to every tenant. |
 | Password | *(empty)* | Seeded from `SEED_VENDOR_ADMIN_PASSWORD`, default `vendor123`. |
 
 ## Data flow
@@ -65,6 +65,6 @@ unlike the POS session.
 
 ## Known gaps
 
-- Username and tenant code are pre-filled with the seed values in the shipped bundle.
+- ~~Username and tenant code are pre-filled with the seed values in the shipped bundle.~~ Fixed (SEC-03): both are behind `import.meta.env.DEV`.
 - No refresh-token handling at all — the admin session simply expires.
 - No rate-limit or lockout feedback, no MFA.

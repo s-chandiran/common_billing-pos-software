@@ -39,7 +39,7 @@ reason: switching 30 days → 7 days is not meant to move those numbers.
 
 One call per period change:
 
-`GET /v1/reports/dashboard?days=N` → `getDashboardAnalytics(token, days)`
+`GET /v1/reports/dashboard?days=N` (or `?from=YYYY-MM-DD&to=YYYY-MM-DD` for the **Custom** range, which overrides `days`) → `getDashboardAnalytics(token, days | { from, to })`
 ([pos-api.ts](../../apps/web/src/api/pos-api.ts)).
 
 `DashboardAnalytics` supplies everything on the page:
@@ -170,18 +170,21 @@ the same fact is already visible in the top-products table.
 
 ## Known gaps
 
-- **No auto-refresh.** Data is fetched on mount and on every period change, but there is no
-  interval, no manual refresh button, and no invalidation after a sale completes on the POS screen.
-  Re-selecting a period, or navigating away and back, is the way to update the numbers.
-- **No custom date range.** The API takes a day count (`days`, 1–90), not a `from`/`to` pair, so the
-  picker offers fixed windows only and every window ends today. A custom range would need a new
-  query shape on `/v1/reports/dashboard`.
+- **Auto-refresh is limited to "tab revisited".** Data is fetched on mount, on every period change,
+  and when the browser tab becomes visible again more than 60 s after the last load
+  (`visibilitychange`). There is no interval and no manual refresh button. An in-app "sale
+  completed" event was deliberately *not* built: with no router, POS Checkout and the Dashboard are
+  never mounted together, so navigating to the Dashboard already refetches. The case this covers is a
+  Dashboard left open on a screen while another terminal sells.
+- **Custom range is capped at 90 days and shows no vs-yesterday delta** (the delta is a Today-only
+  comparison). A custom range may end in the past; the operational half (stock, expiry, recent
+  sales) is still point-in-time and ignores it.
 - The 30-day expiry horizon is fixed and independent of the period picker.
 - No per-method trend — the payment panel is a period total, not a series.
-- No drill-through: rows in Recent Sales, Low Stock and Expiring Soon are not clickable. "View all"
-  and the per-row Purchase link land on the destination screen unfiltered — Inventory has no
-  low-stock or expiry filter to deep-link into, and there is no `GET /v1/sales/:id` JSON route for
-  a bill detail view.
+- Partial drill-through: an invoice number in **Recent Sales** opens a read-only bill detail modal
+  (`SaleDetailModal`, `GET /v1/sales/:id`, only for users with `sales.view`). Low Stock and Expiring
+  Soon rows are still not clickable, and "View all" / the per-row Purchase link land on the
+  destination screen unfiltered — Inventory has no low-stock or expiry filter to deep-link into.
 - **No per-product reorder level.** "Critical" is derived from half the shop-wide
   `lowStockThreshold`; a slow-moving product and a fast-moving one are judged by the same number.
 - No Return/Refund quick action — returns and voids are API-only with no UI

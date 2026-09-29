@@ -12,9 +12,12 @@ interface LoginPageProps {
 }
 
 export function LoginPage({ onLoggedIn, onSignUp, sessionExpired = false }: LoginPageProps) {
+  // Never prefill credentials outside a dev build: these strings ship inside the
+  // production bundle, and the seeded account they name exists on every install.
+  // import.meta.env.DEV is false in anything Vite builds for production.
   const [tenantCode, setTenantCode] = useState('');
-  const [username, setUsername] = useState('admin');
-  const [password, setPassword] = useState('admin123');
+  const [username, setUsername] = useState(import.meta.env.DEV ? 'admin' : '');
+  const [password, setPassword] = useState(import.meta.env.DEV ? 'admin123' : '');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -35,6 +38,7 @@ export function LoginPage({ onLoggedIn, onSignUp, sessionExpired = false }: Logi
           permissions: result.user.permissions,
         },
         { id: result.tenant.id, code: result.tenant.code, displayName: result.tenant.displayName },
+        result.license,
       );
       onLoggedIn(result.licenseWarning);
     } catch (err) {
