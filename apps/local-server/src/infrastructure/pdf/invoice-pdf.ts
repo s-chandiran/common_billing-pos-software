@@ -252,7 +252,6 @@ export async function buildInvoicePdf(data: InvoicePdfData): Promise<Buffer> {
   const itemTableBody: unknown[][] = [
     [
       { text: '#', style: 'tableHeader' },
-      { text: 'HSN Code', style: 'tableHeader' },
       { text: 'Product Name', style: 'tableHeader' },
       { text: 'MRP', style: 'tableHeader' },
       { text: 'Qty', style: 'tableHeader' },
@@ -269,7 +268,6 @@ export async function buildInvoicePdf(data: InvoicePdfData): Promise<Buffer> {
     itemTableBody.push([
       { text: String(index + 1) },
       { text: wrappableName(item.productName), noWrap: false },
-      { text: String(item.hsnCode), alignment: 'center' },
       { text: amount(item.mrpPaise), alignment: 'center' },
       { text: String(item.quantity), alignment: 'center' },
       { text: amount(item.unitPricePaise), alignment: 'center' },

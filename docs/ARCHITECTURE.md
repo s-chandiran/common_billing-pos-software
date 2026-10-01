@@ -463,21 +463,63 @@ POS UI at http://localhost:5173 (Vite proxies `/api` to the API). Docker: http:/
 ## Packaging (Docker)
 
 ```bash
+cp .env.example .env     # then fill in every value — compose fails on a missing one
 docker compose up --build -d
 ```
 
-The compose stack is MySQL + Fastify API + nginx serving `apps/web`.
+The compose stack is MySQL + Fastify API + nginx serving `apps/web`, plus Adminer.
+Adminer starts with `docker compose up` and is published on loopback only, at
+`http://127.0.0.1:8088` (host `8088` → container `8080`). The previous host port
+`8081` is left unused because Windows often cannot bind it.
+
+MySQL is likewise published as `127.0.0.1:3311:3306`. Bound to every interface it let
+anyone on the LAN read every pharmacy's rows directly, with none of the API's `shop_id`
+scoping in the way. For remote DB access use an SSH tunnel instead of widening the binding.
 
 ## Environment per deployment
 
-| Variable | Production value |
-|----------|------------------|
-| `NODE_ENV` | `production` |
-| `JWT_SECRET` | Strong random secret (32+ bytes) |
-| `DATABASE_PATH` | `C:\RetailPOS\data\pos.db` |
-| `BACKUP_DIR` | `C:\RetailPOS\data\backups` |
-| `HOST` | `127.0.0.1` (single machine) or `0.0.0.0` (LAN server) |
-| `LOG_LEVEL` | `info` |
+The root `.env` next to `docker-compose.yml` is what Compose substitutes from; it is
+gitignored (see `.env.example`). `apps/local-server/.env` is a separate file, used by
+`npm run dev` only.
+
+| Variable | Production value | Missing / default behaviour |
+|----------|------------------|------------------------------|
+| `NODE_ENV` | `production` | Defaults to `development` → permissive CORS. Compose sets it. |
+| `JWT_SECRET` | Strong random secret (32+ bytes) | Startup fails if absent, <16 chars, or equal to the shipped dev default |
+| `DB_PASSWORD` / `MYSQL_ROOT_PASSWORD` | Per-deployment secrets | Compose fails with a named error — no `change-me` fallback |
+| `SEED_ADMIN_PASSWORD` | Per-deployment secret | **Startup fails** in production if absent or equal to `admin123` |
+| `SEED_VENDOR_ADMIN_PASSWORD` | Per-deployment secret | **Startup fails** in production if absent or equal to `vendor123` |
+| `BACKUP_DIR` | `/app/apps/local-server/data/backups` | Defaults to `./data/backups` |
+| `PURCHASE_INVOICE_DIR` / `SHOP_LOGO_DIR` | Docker volumes (see compose) | Default to `./data/*`, which a container rebuild discards |
+| `HOST` | `127.0.0.1` (single machine) or `0.0.0.0` (LAN server) | Defaults to `0.0.0.0` — LAN-reachable |
+| `LOG_LEVEL` | `info` | Defaults to `info` |
+
+### Seeded accounts: fresh vs. existing deployment
+
+The seed creates two built-in accounts — `admin` (the default pharmacy's SUPER_ADMIN) and
+`vendor-admin` (the platform operator, which administers **every** tenant). It runs on every
+boot, but it only ever **inserts a missing account**; it never rotates an existing one. That
+asymmetry is the whole point of the procedure below.
+
+```
+Fresh production deployment:
+  required secrets must be supplied before startup.
+
+Existing deployment:
+  changing seed environment variables does not rotate existing accounts.
+  Existing admin/vendor-admin credentials must therefore be audited and
+  reset/removed separately before considering the deployment hardened.
+```
+
+Concretely, for a database that has run before:
+
+1. Set `SEED_ADMIN_PASSWORD` and `SEED_VENDOR_ADMIN_PASSWORD` in the root `.env` — the API
+   refuses to start in production without them.
+2. Check whether `vendor-admin` / `admin` already exist. If an earlier boot created them,
+   they still carry `vendor123` / `admin123`, and the new env vars do not touch them.
+3. Reset or disable those rows explicitly (change the password, or
+   `UPDATE users SET is_active = 0` for an account nobody uses).
+4. Only then is the deployment hardened.
 
 ## Windows service (optional)
 

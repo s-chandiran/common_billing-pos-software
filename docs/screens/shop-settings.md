@@ -23,6 +23,9 @@ printable HTML, 80mm roll).
 | `GET /v1/settings`, `GET /v1/settings/logo` | `authorize('settings.view')` ([auth.routes.ts:129](../../apps/local-server/src/routes/auth.routes.ts:129)) |
 | `PUT /v1/settings`, `POST /v1/settings/logo` | `authorize('settings.update')` ([auth.routes.ts:147](../../apps/local-server/src/routes/auth.routes.ts:147)) |
 
+- `terminals.manage`: required for the **POS Terminals** tab and its routes (`/v1/terminals*`, `terminals.routes.ts`); the tab is hidden without it. See "POS Terminals tab" below.
+- `users.manage`: required for the **Users** tab and its routes (`/v1/users*`, `users.routes.ts`); the tab is hidden without it. See "Users tab" below.
+
 The nav gate uses `settings.update`, so a `settings.view`-only role has no route to this screen.
 
 ## Data flow
@@ -47,12 +50,32 @@ value, so a partial patch is also accepted
 ## UI structure
 
 - Header: "Shop Settings" / "Store identity shown on every invoice" + **Back to POS**.
-- Logo row: circular preview (or the first letter of the shop name as a placeholder) and a file
-  picker accepting `image/png,image/jpeg,image/webp,image/svg+xml`.
+- **Tab row** (React state `tab`, no router): **Pharmacy Info**, **Print Header**, **WhatsApp**
+  and **Email report** (both rendered only when `canConfigureIntegrations()` — no empty slot
+  otherwise), **POS Terminals** (when the user has `terminals.manage`), **Users** (when the user
+  has `users.manage`), **Theme**. Pharmacy
+  Info and Print Header share one `<form>` and one set of state, so switching tabs never discards
+  unsaved edits; **Save Settings** saves both and appears only on those two tabs. WhatsApp mounts
+  `WhatsappSettingsSection` (own form, own endpoints — see
+  [shop-settings-whatsapp.md](shop-settings-whatsapp.md)). **Email report** mounts
+  `EmailSettingsSection` (SMTP, from address, MD address, test connection and test email — see
+  [shop-settings-email.md](shop-settings-email.md)).
+- **Theme tab** — three cards (Classic Teal = the original look, Vibrant Indigo, Neutral Slate).
+  Clicking one applies it immediately; no Save and no API call. Logic in
+  [theme.ts](../../apps/web/src/lib/theme.ts): sets `data-theme` on `<html>` and stores it in
+  `localStorage['pos.theme']`; `main.tsx` applies it before React mounts. Invalid/missing stored
+  value → teal. Token overrides live in `styles.css` (`:root[data-theme=…]`).
+- **Pharmacy Info tab** — Logo row: circular preview (or the first letter of the shop name as a placeholder) and a file
+  picker accepting `image/png,image/jpeg,image/webp`. **SVG is rejected** (SEC-03): it is a
+  script-bearing document served back from the API's own origin, so `POST /v1/settings/logo`
+  answers `400` for `image/svg+xml`. A logo uploaded as SVG before this change still renders —
+  `.svg` remains in the server's extension→MIME map — it just cannot be replaced with another
+  one. `GET /v1/settings/logo` now sends `X-Content-Type-Options: nosniff` and an explicit
+  `Content-Disposition: inline; filename=…`.
 - **Store Identity** — Shop Name, Invoice Prefix.
 - **Contact** — Address, Phone.
 - **Compliance** — GST Number, Drug License Number.
-- **Print Header** — Document Title, Header Alignment (`Centered` / `Left (logo beside name)`),
+- **Print Header tab** — Document Title, Header Alignment (`Centered` / `Left (logo beside name)`),
   Tagline, Email, Website, Footer Note; a grid of show/hide checkboxes (Logo, Address, Phone,
   Email, Website, GST Number, Drug Licence, Patient / Bill details); and a live **Preview** card
   that re-renders as the fields change.
@@ -107,8 +130,8 @@ row — the header config only adds the print-only lines and the switches.
 - Changing **Invoice Prefix** affects future invoice numbering; the screen gives no warning and no
   preview of the resulting format. Uniqueness/collision behaviour is
   `TBD — needs confirmation`.
-- Shop Name can be saved empty, in which case the sidebar falls back to `Retail POS`
-  ([AppShell.tsx:14](../../apps/web/src/components/AppShell.tsx:14)).
+- Shop Name can be saved empty, in which case the sidebar falls back to `SRP Web Solutions`
+  ([AppShell.tsx:16](../../apps/web/src/components/AppShell.tsx:16)).
 - Status and error are cleared at the start of each submit, so the two never show together.
 
 ## Known gaps
@@ -118,7 +141,36 @@ row — the header config only adds the print-only lines and the switches.
   enforced server-side (`receiptHeaderConfigSchema` in `packages/shared-validation`).
 - The header config is presentation-only and shop-scoped; there is no per-terminal or per-document
   override, and no way to reset it back to the shipped defaults from the UI other than retyping.
-- No file-size or dimension limit on the logo, and no way to remove a logo once set.
+- No file-size (beyond the 10MB multipart cap) or dimension limit on the logo, and no way to remove a logo once set.
 - Tax configuration is not editable here despite being part of the settings payload.
 - No dirty-state tracking — navigating away silently discards unsaved edits.
 - The **Back to POS** button goes to the dashboard.
+- Theme is per browser, not per pharmacy, and only surfaces that consume the CSS tokens re-theme;
+  older screens with literal hex colours stay teal.
+
+## POS Terminals tab
+
+Component: [TerminalsSection.tsx](../../apps/web/src/components/TerminalsSection.tsx). Shows
+`used / total` terminals, each terminal's status and last-seen time, **Revoke**, **Set up this
+computer as POS** (only when this browser holds no device key) and **Add POS (pairing code)**, which
+reserves a slot and shows the code and its 15-minute expiry. When full it explains that another POS
+license must be purchased. Calls: `GET /v1/terminals`, `POST /v1/terminals/register|pairing`,
+`POST /v1/terminals/:id/revoke`. Limits are enforced server-side; the UI only disables buttons.
+The device key is stored in `localStorage['pos.terminalKey']` (`lib/terminal-key.ts`). Known gap: a
+terminal revoked from another browser is not detected here until that browser's next sale fails.
+
+## Users tab
+
+Component: [UsersSection.tsx](../../apps/web/src/components/UsersSection.tsx). Self-service login
+management, capped by the tenant's paid **user-seat** entitlement — a separate, independent
+entitlement from POS terminals (see the licensing gotcha in `.claude/CLAUDE.md`). Shows
+`used / total` users, the plan's included/additional breakdown, the shop's user list (username,
+display name, role, active), a **Create user** form (Cashier or Inventory Manager only — never
+SUPER_ADMIN) that is replaced with an upsell message once the seat limit is reached, and a
+**Reset password** action per row (new password shown once). Calls: `GET /v1/users`,
+`POST /v1/users`, `POST /v1/users/:id/reset-password` — all gated `users.manage` and scoped to the
+caller's own shop (`requireShopId`, never a client-supplied shop id). The seat limit is enforced
+**server-side** (`409 USER_SEAT_LIMIT_REACHED` from `user-seats.service.ts`); the UI's disabled
+state is convenience only. Raising the entitlement (buying an additional seat) is vendor-only —
+`PATCH /v1/admin/tenants/:id/user-seats`, exposed on the vendor portal's Tenant Detail → Users tab
+— there is no self-service way to purchase a seat from this screen.

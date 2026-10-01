@@ -8,6 +8,10 @@ export interface FefoBatch {
   quantity: number;
   sellingPricePaise: Paise;
   mrpPaise: Paise;
+  /** Coherent-set strip/tablet pricing for this batch (both set together, or both null —
+   *  see docs/BUSINESS_RULES.md § strip/tablet pricing). Never mixed with the product's. */
+  unitsPerPack: number | null;
+  unitSellingPricePaise: Paise | null;
 }
 
 export interface FefoAllocation {
@@ -27,6 +31,8 @@ export interface SaleLineRequest {
   quantity: number;
   unitPricePaise?: Paise;
   discountPaise?: Paise;
+  /** When set, allocate only this batch. Omitted sales still use FEFO. */
+  batchId?: string;
 }
 
 export interface SalePaymentRequest {
@@ -42,6 +48,7 @@ export interface CreateSaleRequest {
   createdBy: string | null;
   items: SaleLineRequest[];
   payments: SalePaymentRequest[];
+  customerId?: string | null;
   notes?: string | null;
   doctorName?: string | null;
   patientName?: string | null;
@@ -59,6 +66,8 @@ export interface SaleProductContext {
   gstRatePercent: number;
   hsnCode: string | null;
   packSize: string | null;
+  unitsPerPack: number | null;
+  unitSellingPricePaise: Paise | null;
 }
 
 export interface SaleBuildContext {
@@ -105,6 +114,7 @@ export interface SaleCommitPayload {
   sequenceDate: string;
   createdBy: string | null;
   createdAt: string;
+  customerId: string | null;
   notes: string | null;
   doctorName: string | null;
   patientName: string | null;

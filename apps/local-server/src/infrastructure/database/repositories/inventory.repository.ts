@@ -111,7 +111,8 @@ export class SqliteInventoryRepository implements InventoryRepository {
       shopId,
       productId,
     );
-    return row!.total;
+    // mysql2 returns SUM() as a DECIMAL string; reconcileProduct compares it with `===`.
+    return Number(row!.total);
   }
 
   async hasOpeningStock(shopId: string, productId: string): Promise<boolean> {

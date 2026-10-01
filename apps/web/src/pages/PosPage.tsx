@@ -6,24 +6,44 @@ import {
   fetchInvoicePdfBlob,
   fetchInvoiceHtml,
   listCustomers,
+  listSales,
   searchByBarcode,
   searchProducts,
   type ProductMatchMode,
   type ProductSearchResult,
+  type SaleListItem,
 } from '../api/pos-api.js';
 import { ApiError } from '../api/client.js';
 import { CameraScannerModal } from '../components/CameraScannerModal.js';
+import { PhoneScannerModal } from '../components/PhoneScannerModal.js';
+import { SaleDetailModal } from '../components/SaleDetailModal.js';
+import { TooltipButton } from '../components/TooltipButton.js';
+import { TerminalSetupPanel } from '../components/TerminalSetupPanel.js';
 import {
   addProduct,
   canAddUnit,
+  cartLineKey,
+  canSelectStripMode,
+  canSwitchToStrip,
+  cartGrossPaise,
   cartItemCount,
+  cartLineDiscountPaise,
+  cartNetGstTotals,
+  cartNetTotalPaise,
   cartTotalPaise,
   clearCart,
   createCart,
+  distributeBillDiscount,
+  lineDiscountPaise,
   lineGst,
   lineMrpTotalPaise,
   lineTotalPaise,
+  pendingAddQuantity,
   sellableQuantity,
+  setLineDiscountPaise,
+  setLineDiscountPercent,
+  setUnitMode,
+  unitStep,
   updateQuantity,
   type CartState,
 } from '../lib/cart.js';
@@ -65,12 +85,16 @@ export function PosPage() {
   const userId = getStoredUser()?.id ?? 'anonymous';
   const barcodeRef = useRef<HTMLInputElement>(null);
   const cashRef = useRef<HTMLInputElement>(null);
+  const customerNameRef = useRef<HTMLInputElement>(null);
+  const customerPhoneRef = useRef<HTMLInputElement>(null);
+  const doctorNameRef = useRef<HTMLInputElement>(null);
   const shortcutsRef = useRef<{
     blocked: boolean;
     newSale: () => void;
     park: () => void;
     charge: () => void;
     cash: () => void;
+    customerCycle: () => void;
   } | null>(null);
 
   const [cart, setCart] = useState<CartState>(createCart);
@@ -80,6 +104,7 @@ export function PosPage() {
   const [customerPhone, setCustomerPhone] = useState('');
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [needsTerminal, setNeedsTerminal] = useState(false);
   const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [lastInvoice, setLastInvoice] = useState<string | null>(null);
   const [lastSaleId, setLastSaleId] = useState<string | null>(null);
@@ -91,11 +116,21 @@ export function PosPage() {
   const [suggestionMode, setSuggestionMode] = useState<ProductMatchMode>('PREFIX');
   const [activeSuggestionIndex, setActiveSuggestionIndex] = useState(-1);
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [phoneScannerOpen, setPhoneScannerOpen] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('CASH');
   const [cashReceived, setCashReceived] = useState('');
   const [parkedBills, setParkedBills] = useState<ParkedBill[]>(() => loadParkedBills(userId));
   const [parkedListOpen, setParkedListOpen] = useState(false);
   const [cartGuard, setCartGuard] = useState<CartGuardPrompt | null>(null);
+  const [billDiscountInput, setBillDiscountInput] = useState('');
+  const [remark, setRemark] = useState('');
+  const [keysOpen, setKeysOpen] = useState(false);
+  const [findInvoiceOpen, setFindInvoiceOpen] = useState(false);
+  const [findInvoiceQuery, setFindInvoiceQuery] = useState('');
+  const [findInvoiceResults, setFindInvoiceResults] = useState<SaleListItem[]>([]);
+  const [findInvoiceLoading, setFindInvoiceLoading] = useState(false);
+  const [findInvoiceError, setFindInvoiceError] = useState<string | null>(null);
+  const [detailSaleId, setDetailSaleId] = useState<string | null>(null);
   const checkoutInFlight = useRef(false);
   const pendingSale = useRef<{ key: string; id: string } | null>(null);
   const searchRequestId = useRef(0);
@@ -142,6 +177,7 @@ export function PosPage() {
       const handlers: Record<string, () => void> = {
         F1: () => barcodeRef.current?.focus(),
         F2: actions.newSale,
+        F3: actions.customerCycle,
         F5: actions.park,
         F6: actions.cash,
         F9: actions.charge,
@@ -168,7 +204,9 @@ export function PosPage() {
       return;
     }
 
-    if (!canAddUnit(cart, product.id, available)) {
+    const lineKey = cartLineKey({ productId: product.id, pinnedBatchId: product.pinnedBatchId });
+    const increment = pendingAddQuantity(cart, product);
+    if (!canAddUnit(cart, lineKey, available, increment)) {
       setError(`"${product.name}" has no more stock available to add.`);
       setStatus(null);
       barcodeRef.current?.focus();
@@ -205,6 +243,13 @@ export function PosPage() {
       const product = products[0]!;
       tryAddProduct(product);
     } catch (err) {
+      // A scanned code that fails the barcode search's own validation (e.g. too long) is
+      // still "this code doesn't match a product" from the operator's chair — never leak the
+      // server's generic "Invalid request" for that; it reads as broken, not as no-match.
+      if (err instanceof ApiError && err.code === 'VALIDATION_ERROR') {
+        setError(`No product found for barcode ${value}`);
+        return;
+      }
       setError(err instanceof ApiError ? err.message : 'Search failed');
     }
   }
@@ -265,13 +310,22 @@ export function PosPage() {
    * create is treated the same as "already exists". Full details (email,
    * age, address, gender) are filled in later from the Customers screen.
    */
-  async function ensureCustomerRecord(name: string, phone: string) {
-    const matches = await listCustomers(accessToken, { q: phone, limit: 5 });
-    if (matches.some((c) => c.phone === phone)) return;
+  async function ensureCustomerRecord(name: string, phone: string): Promise<string> {
+    // Same normalisation as the server's normalizePhone(), so "98765 43210" finds "9876543210".
+    const key = phone.replace(/[^\d+]/g, '');
+    const findExisting = async () => {
+      const matches = await listCustomers(accessToken, { q: key, limit: 5 });
+      return matches.find((c) => c.phone === key)?.id;
+    };
+    const existing = await findExisting();
+    if (existing) return existing;
     try {
-      await createCustomer(accessToken, { name, phone });
+      return (await createCustomer(accessToken, { name, phone })).id;
     } catch (err) {
-      if (err instanceof ApiError && err.code === 'CONFLICT') return;
+      if (err instanceof ApiError && err.code === 'CONFLICT') {
+        const raced = await findExisting();
+        if (raced) return raced;
+      }
       throw err;
     }
   }
@@ -284,6 +338,8 @@ export function PosPage() {
     setCustomerName('');
     setCustomerPhone('');
     setCashReceived('');
+    setBillDiscountInput('');
+    setRemark('');
     pendingSale.current = null;
     setError(null);
     setStatus(null);
@@ -301,6 +357,8 @@ export function PosPage() {
       doctorName,
       customerName,
       customerPhone,
+      billDiscountPaise: parseRupeesToPaise(billDiscountInput) ?? 0,
+      remark,
     });
   }
 
@@ -329,6 +387,8 @@ export function PosPage() {
     setCustomerName(bill.customerName);
     setCustomerPhone(bill.customerPhone);
     setCashReceived('');
+    setBillDiscountInput(bill.billDiscountPaise ? (bill.billDiscountPaise / 100).toFixed(2) : '');
+    setRemark(bill.remark);
     pendingSale.current = null;
     setError(null);
     setStatus(`Resumed parked #${bill.number}`);
@@ -367,10 +427,47 @@ export function PosPage() {
     setCartGuard({ kind: 'clear' });
   }
 
+  /** F3: steps focus through the Customer → Phone → Doctor fields, wrapping back to Customer.
+   *  Starts the cycle at Customer whenever focus is somewhere else entirely. */
+  function cycleCustomerFields() {
+    const order = [customerNameRef, customerPhoneRef, doctorNameRef];
+    const active = document.activeElement;
+    const currentIndex = order.findIndex((ref) => ref.current === active);
+    const next = order[(currentIndex + 1) % order.length];
+    next?.current?.focus();
+  }
+
+  /** Enter in a cart row's Qty field moves to that row's Dis% field; Enter in Dis% returns focus
+   *  to the search box, ready for the next medicine — the same place a completed Add leaves it. */
+  function focusSiblingInRow(source: HTMLElement, selector: string) {
+    const row = source.closest('tr');
+    const target = row?.querySelector<HTMLInputElement>(selector);
+    target?.focus();
+    target?.select();
+  }
+
+  function handleCartRowKeyDown(event: KeyboardEvent<HTMLInputElement>, productId: string, next: 'dis' | 'search') {
+    if (event.ctrlKey && event.key === 'Delete') {
+      event.preventDefault();
+      setCart((current) => updateQuantity(current, productId, 0));
+      barcodeRef.current?.focus();
+      return;
+    }
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      if (next === 'dis') {
+        focusSiblingInRow(event.currentTarget, 'input.dis-input');
+      } else {
+        barcodeRef.current?.focus();
+      }
+    }
+  }
+
   async function handleCheckout() {
     if (cart.lines.length === 0 || checkoutInFlight.current) return;
 
-    const totalPaise = cartTotalPaise(cart);
+    const billDiscountPaise = parseRupeesToPaise(billDiscountInput) ?? 0;
+    const totalPaise = cartNetTotalPaise(cart, billDiscountPaise);
     // Re-check the cash rule here, not only through the disabled button: a keyboard path or a
     // later UI change must not be able to bill a customer who hasn't handed over enough cash.
     if (paymentMethod === 'CASH') {
@@ -399,9 +496,10 @@ export function PosPage() {
       checkoutInFlight.current = false;
       return;
     }
+    let customerId: string | undefined;
     if (name && phone) {
       try {
-        await ensureCustomerRecord(name, phone);
+        customerId = await ensureCustomerRecord(name, phone);
       } catch (err) {
         setError(err instanceof ApiError ? err.message : 'Could not save the customer');
         setCheckoutLoading(false);
@@ -411,15 +509,29 @@ export function PosPage() {
     }
 
     try {
-      const items = cart.lines.map((line) => ({
+      const discountShares = distributeBillDiscount(cart, billDiscountPaise);
+      const items = cart.lines.map((line, index) => ({
         productId: line.productId,
         quantity: line.quantity,
+        ...(line.pinnedBatchId ? { batchId: line.pinnedBatchId } : {}),
+        // Only sent for products with strip pricing — omitted otherwise so every other
+        // product keeps today's default (server resolves batch/product sellingPricePaise).
+        // quantity always stays the base tablet count; unitPricePaise is always the
+        // per-tablet price for whichever mode (strip or loose) is selected — see
+        // docs/BUSINESS_RULES.md § strip/tablet pricing.
+        ...(line.unitsPerPack != null ? { unitPricePaise: line.unitPricePaise } : {}),
+        // Combines this line's own Dis% with its share of the Bill Discount ₹ field — see
+        // distributeBillDiscount() in cart.ts. Omitted when zero, same convention as above.
+        ...(discountShares[index]!.totalDiscountPaise > 0
+          ? { discountPaise: discountShares[index]!.totalDiscountPaise }
+          : {}),
       }));
       const doctor = doctorName.trim();
+      const note = remark.trim();
       // Reuse the same clientTransactionId when retrying an identical bill after a failure, so a
       // request that actually committed is replayed by the server instead of creating a second
       // sale. Any change to the bill produces a new key and therefore a new id.
-      const key = JSON.stringify({ items, paymentMethod, totalPaise, doctor });
+      const key = JSON.stringify({ items, paymentMethod, totalPaise, doctor, note, customerId, name, phone });
       if (pendingSale.current?.key !== key) {
         pendingSale.current = { key, id: crypto.randomUUID() };
       }
@@ -428,6 +540,8 @@ export function PosPage() {
         items,
         payments: [{ method: paymentMethod, amountPaise: totalPaise }],
         ...(doctor ? { doctorName: doctor } : {}),
+        ...(note ? { notes: note } : {}),
+        ...(customerId ? { customerId, patientName: name, patientPhone: phone } : {}),
       });
       pendingSale.current = null;
       setCart(clearCart());
@@ -435,6 +549,8 @@ export function PosPage() {
       setCustomerName('');
       setCustomerPhone('');
       setCashReceived('');
+      setBillDiscountInput('');
+      setRemark('');
       setLastInvoice(sale.invoiceNumber);
       setLastSaleId(sale.id);
       setLastTotalPaise(totalPaise);
@@ -442,6 +558,9 @@ export function PosPage() {
       setStatus(`Sale complete — ${sale.invoiceNumber}`);
       barcodeRef.current?.focus();
     } catch (err) {
+      if (err instanceof ApiError && err.code === 'TERMINAL_NOT_REGISTERED') {
+        setNeedsTerminal(true);
+      }
       setError(err instanceof ApiError ? err.message : 'Checkout failed');
     } finally {
       setCheckoutLoading(false);
@@ -482,16 +601,59 @@ export function PosPage() {
     barcodeRef.current?.focus();
   }
 
-  const totalPaise = cartTotalPaise(cart);
+  function openFindInvoice() {
+    setFindInvoiceOpen(true);
+    setFindInvoiceQuery('');
+    setFindInvoiceResults([]);
+    setFindInvoiceError(null);
+  }
+
+  async function handleFindInvoiceSearch(event?: FormEvent) {
+    event?.preventDefault();
+    const q = findInvoiceQuery.trim();
+    if (!q) {
+      setFindInvoiceResults([]);
+      return;
+    }
+    setFindInvoiceLoading(true);
+    setFindInvoiceError(null);
+    try {
+      const result = await listSales(accessToken, { q, pageSize: 20 });
+      setFindInvoiceResults(result.items);
+    } catch (err) {
+      setFindInvoiceError(err instanceof ApiError ? err.message : 'Search failed');
+    } finally {
+      setFindInvoiceLoading(false);
+    }
+  }
+
+  const billDiscountPaise = parseRupeesToPaise(billDiscountInput) ?? 0;
+  const grossPaise = cartGrossPaise(cart);
+  const lineDiscountTotalPaise = cartLineDiscountPaise(cart);
+  const totalPaise = cartNetTotalPaise(cart, billDiscountPaise);
+  const totalDiscountPaise = grossPaise - totalPaise;
   const cash = cashStatus(totalPaise, parseRupeesToPaise(cashReceived));
   const cashSatisfied = paymentMethod !== 'CASH' || cash.kind === 'ok';
-  // Prices are GST-inclusive, so the summary splits the existing total rather than adding tax on top.
-  const cartCgstPaise = cart.lines.reduce((sum, line) => sum + lineGst(line).cgstPaise, 0);
-  const cartSgstPaise = cart.lines.reduce((sum, line) => sum + lineGst(line).sgstPaise, 0);
+  // Prices are GST-inclusive, so the summary splits the existing (post-discount) total rather
+  // than adding tax on top.
+  const { cgstPaise: cartCgstPaise, sgstPaise: cartSgstPaise } = cartNetGstTotals(cart, billDiscountPaise);
+  const gstPaise = cartCgstPaise + cartSgstPaise;
+  // Bill-bar "Subtotal" is displayed as the taxable (excl.-GST) value, derived from the unchanged
+  // (GST-inclusive) Total so the row always reads Subtotal - Discount + GST = Total. This is a
+  // display-only reconciliation — totalPaise, the actual charged/printed amount, is untouched.
+  const subtotalPaise = totalPaise - gstPaise + totalDiscountPaise;
 
   // Handlers close over render-time state, so the single key listener reads the latest through a ref.
   shortcutsRef.current = {
-    blocked: paymentModalOpen || parkedListOpen || cartGuard !== null || scannerOpen,
+    blocked:
+      paymentModalOpen ||
+      parkedListOpen ||
+      cartGuard !== null ||
+      scannerOpen ||
+      phoneScannerOpen ||
+      findInvoiceOpen ||
+      keysOpen ||
+      detailSaleId !== null,
     newSale: handleClearCart,
     park: handleParkBill,
     charge: () => {
@@ -506,6 +668,7 @@ export function PosPage() {
         setTimeout(() => cashRef.current?.focus(), 0);
       }
     },
+    customerCycle: cycleCustomerFields,
   };
 
   return (
@@ -574,6 +737,14 @@ export function PosPage() {
 
       {scannerOpen ? (
         <CameraScannerModal onScan={handleCameraScan} onClose={() => setScannerOpen(false)} />
+      ) : null}
+
+      {phoneScannerOpen ? (
+        <PhoneScannerModal
+          token={accessToken}
+          onScan={(code) => void handleScannedCode(code)}
+          onClose={() => setPhoneScannerOpen(false)}
+        />
       ) : null}
 
       {parkedListOpen ? (
@@ -692,6 +863,92 @@ export function PosPage() {
         </div>
       ) : null}
 
+      {keysOpen ? (
+        <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+          <div className="modal keys-modal">
+            <div className="modal-header-row">
+              <h3>Keyboard shortcuts</h3>
+            </div>
+            <div className="keys-groups">
+              <div className="keys-group">
+                <h4>The Bill</h4>
+                <ul className="keys-list">
+                  <li><kbd>F1</kbd> Search medicine</li>
+                  <li><kbd>F2</kbd> New sale</li>
+                  <li><kbd>F3</kbd> Customer → phone → doctor</li>
+                  <li><kbd>F5</kbd> Hold bill</li>
+                  <li><kbd>F6</kbd> Cash / focus cash received</li>
+                  <li><kbd>F9</kbd> Go &amp; print bill</li>
+                </ul>
+              </div>
+              <div className="keys-group">
+                <h4>Lines</h4>
+                <ul className="keys-list">
+                  <li><kbd>Enter</kbd> Qty → Dis% → next medicine</li>
+                  <li><kbd>Ctrl</kbd> <kbd>Del</kbd> Remove the line</li>
+                </ul>
+              </div>
+            </div>
+            <div className="receipt-actions">
+              <button type="button" onClick={() => setKeysOpen(false)} autoFocus>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {findInvoiceOpen ? (
+        <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Find invoice">
+          <div className="modal">
+            <div className="modal-header-row">
+              <h3>Find Invoice</h3>
+            </div>
+            <form onSubmit={handleFindInvoiceSearch} autoComplete="off">
+              <input
+                value={findInvoiceQuery}
+                onChange={(e) => setFindInvoiceQuery(e.target.value)}
+                placeholder="Invoice number or patient name"
+                aria-label="Search invoices"
+                autoFocus
+              />
+            </form>
+            {findInvoiceError ? <p className="error">{findInvoiceError}</p> : null}
+            {findInvoiceLoading ? <p className="muted">Searching…</p> : null}
+            {!findInvoiceLoading && findInvoiceQuery.trim() && findInvoiceResults.length === 0 ? (
+              <p className="muted">No invoices found.</p>
+            ) : null}
+            {findInvoiceResults.length > 0 ? (
+              <ul className="parked-list">
+                {findInvoiceResults.map((sale) => (
+                  <li key={sale.id} className="parked-row">
+                    <div className="parked-info">
+                      <strong>{sale.invoiceNumber}</strong>
+                      <div className="line-meta">
+                        {sale.itemCount} item(s) · {formatPaise(sale.totalPaise)} · {sale.status}
+                      </div>
+                      {sale.patientName ? <div className="line-meta">{sale.patientName}</div> : null}
+                    </div>
+                    <div className="row-actions">
+                      <button type="button" onClick={() => setDetailSaleId(sale.id)}>
+                        View
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            <div className="receipt-actions">
+              <button type="button" className="ghost" onClick={() => setFindInvoiceOpen(false)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {detailSaleId ? <SaleDetailModal saleId={detailSaleId} onClose={() => setDetailSaleId(null)} /> : null}
+
       <div className="pos-grid">
         <section className="pos-main">
           <div className="panel pos-searchbar">
@@ -743,20 +1000,46 @@ export function PosPage() {
                 Add
               </button>
             </form>
-            <button type="button" className="ghost" onClick={() => setScannerOpen(true)}>
-              📷 Camera
+            <button type="button" className="ghost" onClick={() => setPhoneScannerOpen(true)}>
+              📷 Phone Scanner
+            </button>
+            <TooltipButton
+              type="button"
+              className="ghost icon-btn"
+              tooltip="Scan with this device's camera"
+              onClick={() => setScannerOpen(true)}
+            >
+              🎥
+            </TooltipButton>
+            <button type="button" className="ghost" onClick={openFindInvoice}>
+              Find Invoice
+            </button>
+            <button type="button" className="ghost" onClick={handleClearCart}>
+              New Bill
             </button>
             <button
               type="button"
               className="ghost"
-              onClick={() => setParkedListOpen(true)}
-              disabled={parkedBills.length === 0}
+              onClick={cart.lines.length > 0 ? handleParkBill : () => setParkedListOpen(true)}
+              disabled={cart.lines.length === 0 && parkedBills.length === 0}
             >
-              Parked ({parkedBills.length})
+              Hold
+            </button>
+            <button type="button" className="ghost" onClick={() => setKeysOpen(true)}>
+              ⌨ Keys
             </button>
           </div>
           {status ? <p className="status">{status}</p> : null}
           {error ? <p className="error">{error}</p> : null}
+          {needsTerminal ? (
+            <TerminalSetupPanel
+              onRegistered={() => {
+                setNeedsTerminal(false);
+                setError(null);
+                setStatus('This computer is now a POS terminal — press Charge again.');
+              }}
+            />
+          ) : null}
 
           <div className="panel pos-cart">
             <div className="pos-cart-title">
@@ -777,14 +1060,21 @@ export function PosPage() {
                   <span>Scan a barcode or search a medicine to begin</span>
                 </div>
               ) : (
-                <table className="cart-table">
+                <table className="cart-table table-card-mobile label-stack">
                   <thead>
                     <tr>
                       <th>#</th>
-                      <th>Medicine</th>
+                      <th>Product</th>
+                      <th>Batch</th>
+                      <th>Expiry</th>
+                      <th>Unit</th>
+                      <th className="num">Pack</th>
                       <th>Qty</th>
-                      <th className="num">MRP</th>
                       <th className="num">Rate</th>
+                      <th className="num">MRP</th>
+                      <th className="num">Dis%</th>
+                      <th className="num">Dis ₹</th>
+                      <th className="num">GST%</th>
                       <th className="num">Amount</th>
                       <th />
                     </tr>
@@ -792,70 +1082,164 @@ export function PosPage() {
                   <tbody>
                     {cart.lines.map((line, index) => {
                       const gst = lineGst(line);
+                      const step = unitStep(line);
+                      const displayQuantity =
+                        line.unitMode === 'STRIP' && line.unitsPerPack
+                          ? line.quantity / line.unitsPerPack
+                          : line.quantity;
                       return (
                         <tr
-                          key={line.productId}
+                          key={cartLineKey(line)}
                           title={`CGST ${gst.cgstRatePercent.toFixed(1)}% ${formatPaise(gst.cgstPaise)} · SGST ${gst.sgstRatePercent.toFixed(1)}% ${formatPaise(gst.sgstPaise)}`}
                         >
-                          <td>{index + 1}</td>
-                          <td>
+                          <td data-label="#">{index + 1}</td>
+                          <td data-label="Product">
                             <strong>{line.name}</strong>
-                            {line.batchNumber || line.expiryDate ? (
-                              <div className="line-meta">
-                                Batch: {line.batchNumber ?? '-'} · Exp: {line.expiryDate ?? '-'}
-                              </div>
-                            ) : null}
                           </td>
-                          <td>
+                          <td data-label="Batch">{line.batchNumber ?? '-'}</td>
+                          <td data-label="Expiry">{line.expiryDate ?? '-'}</td>
+                          <td data-label="Unit">
+                            {line.unitsPerPack != null ? (
+                              <div className="unit-toggle" role="group" aria-label={`${line.name} unit`}>
+                                <button
+                                  type="button"
+                                  className={line.unitMode === 'TABLET' ? 'active' : undefined}
+                                  aria-pressed={line.unitMode === 'TABLET'}
+                                  onClick={() => setCart((current) => setUnitMode(current, cartLineKey(line), 'TABLET'))}
+                                >
+                                  Tablet
+                                </button>
+                                <button
+                                  type="button"
+                                  className={line.unitMode === 'STRIP' ? 'active' : undefined}
+                                  aria-pressed={line.unitMode === 'STRIP'}
+                                  disabled={!canSwitchToStrip(line)}
+                                  title={
+                                    !canSwitchToStrip(line)
+                                      ? `Not enough stock for a full strip of ${line.unitsPerPack} tablets`
+                                      : !canSelectStripMode(line)
+                                        ? `Quantity will round up to 1 full strip (${line.unitsPerPack} tablets)`
+                                        : undefined
+                                  }
+                                  onClick={() => setCart((current) => setUnitMode(current, cartLineKey(line), 'STRIP'))}
+                                >
+                                  Strip
+                                </button>
+                              </div>
+                            ) : (
+                              'TABLET'
+                            )}
+                          </td>
+                          <td className="num" data-label="Pack">{line.unitsPerPack ?? '-'}</td>
+                          <td data-label="Qty">
                             <div className="qty-controls">
-                              <button
+                              <TooltipButton
                                 type="button"
+                                tooltip="Decrease quantity"
                                 aria-label={`Decrease ${line.name}`}
                                 onClick={() => {
                                   setCart((current) =>
-                                    updateQuantity(current, line.productId, line.quantity - 1),
+                                    updateQuantity(current, cartLineKey(line), line.quantity - step),
                                   );
                                   setError(null);
                                   setStatus(null);
                                 }}
                               >
                                 −
-                              </button>
-                              <span>{line.quantity}</span>
-                              <button
+                              </TooltipButton>
+                              <input
+                                type="number"
+                                className="qty-input"
+                                min={0}
+                                value={displayQuantity}
+                                aria-label={`${line.name} quantity`}
+                                onChange={(e) => {
+                                  const typed = e.target.valueAsNumber;
+                                  if (!Number.isFinite(typed) || typed < 0) return;
+                                  const baseQuantity =
+                                    line.unitMode === 'STRIP' && line.unitsPerPack
+                                      ? typed * line.unitsPerPack
+                                      : typed;
+                                  const increment = baseQuantity - line.quantity;
+                                  if (increment > 0 && !canAddUnit(cart, cartLineKey(line), line.availableQuantity, increment)) {
+                                    return;
+                                  }
+                                  setCart((current) => updateQuantity(current, cartLineKey(line), baseQuantity));
+                                  setError(null);
+                                  setStatus(null);
+                                }}
+                                onKeyDown={(e) => handleCartRowKeyDown(e, cartLineKey(line), 'dis')}
+                              />
+                              <TooltipButton
                                 type="button"
+                                tooltip="Increase quantity"
                                 aria-label={`Increase ${line.name}`}
-                                disabled={!canAddUnit(cart, line.productId, line.availableQuantity)}
+                                disabled={!canAddUnit(cart, cartLineKey(line), line.availableQuantity, step)}
                                 onClick={() => {
                                   setCart((current) => {
-                                    if (!canAddUnit(current, line.productId, line.availableQuantity)) {
+                                    if (!canAddUnit(current, cartLineKey(line), line.availableQuantity, step)) {
                                       return current;
                                     }
-                                    return updateQuantity(current, line.productId, line.quantity + 1);
+                                    return updateQuantity(current, cartLineKey(line), line.quantity + step);
                                   });
                                   setError(null);
                                   setStatus(null);
                                 }}
                               >
                                 +
-                              </button>
+                              </TooltipButton>
                             </div>
                           </td>
-                          <td className="num">{formatPaise(lineMrpTotalPaise(line))}</td>
-                          <td className="num">{formatPaise(line.unitPricePaise)}</td>
-                          <td className="num line-amount">{formatPaise(lineTotalPaise(line))}</td>
-                          <td>
-                            <button
+                          <td className="num" data-label="Rate">{formatPaise(line.unitPricePaise)}</td>
+                          <td className="num" data-label="MRP">{formatPaise(lineMrpTotalPaise(line))}</td>
+                          <td data-label="Dis%">
+                            <input
+                              type="number"
+                              className="dis-input"
+                              min={0}
+                              max={100}
+                              step={0.1}
+                              value={Number(line.discountPercent.toFixed(2))}
+                              aria-label={`${line.name} discount percent`}
+                              onChange={(e) => {
+                                const percent = e.target.valueAsNumber;
+                                setCart((current) =>
+                                  setLineDiscountPercent(current, cartLineKey(line), Number.isFinite(percent) ? percent : 0),
+                                );
+                              }}
+                              onKeyDown={(e) => handleCartRowKeyDown(e, cartLineKey(line), 'search')}
+                            />
+                          </td>
+                          <td data-label="Dis ₹">
+                            <input
+                              type="number"
+                              className="dis-input"
+                              min={0}
+                              step={0.01}
+                              value={(lineDiscountPaise(line) / 100).toFixed(2)}
+                              aria-label={`${line.name} discount amount`}
+                              onChange={(e) => {
+                                const rupees = e.target.valueAsNumber;
+                                const paise = Number.isFinite(rupees) ? Math.round(rupees * 100) : 0;
+                                setCart((current) => setLineDiscountPaise(current, cartLineKey(line), paise));
+                              }}
+                            />
+                          </td>
+                          <td className="num" data-label="GST%">{line.gstRatePercent}%</td>
+                          <td className="num line-amount" data-label="Amount">{formatPaise(lineTotalPaise(line))}</td>
+                          <td data-label="Remove">
+                            <TooltipButton
                               type="button"
                               className="cart-remove"
+                              tooltip="Remove item"
                               aria-label={`Remove ${line.name}`}
                               onClick={() => {
-                                setCart((current) => updateQuantity(current, line.productId, 0));
+                                setCart((current) => updateQuantity(current, cartLineKey(line), 0));
                                 barcodeRef.current?.focus();
                               }}
                             >
                               ✕
-                            </button>
+                            </TooltipButton>
                           </td>
                         </tr>
                       );
@@ -865,53 +1249,32 @@ export function PosPage() {
               )}
             </div>
           </div>
-          <div className="pos-hints">
-            <kbd>F1</kbd> Search · <kbd>F2</kbd> New sale · <kbd>F5</kbd> Park · <kbd>F6</kbd> Cash ·{' '}
-            <kbd>F9</kbd> Charge
-          </div>
         </section>
 
         <aside className="panel pos-checkout">
           <h3 className="pos-section-title">Customer</h3>
           <div className="pos-fields">
             <input
+              ref={customerNameRef}
               value={customerName}
               onChange={(e) => setCustomerName(e.target.value)}
               placeholder="Walk-in customer name"
               aria-label="Customer name"
             />
             <input
+              ref={customerPhoneRef}
               value={customerPhone}
               onChange={(e) => setCustomerPhone(e.target.value)}
               placeholder="📱 Phone number"
               aria-label="Customer phone"
             />
             <input
+              ref={doctorNameRef}
               value={doctorName}
               onChange={(e) => setDoctorName(e.target.value)}
               placeholder="Prescribing doctor — Dr. Name"
               aria-label="Prescribing doctor"
             />
-          </div>
-
-          <h3 className="pos-section-title">Bill summary</h3>
-          <div className="bill-summary">
-            <div>
-              <span>Taxable value</span>
-              <span>{formatPaise(totalPaise - cartCgstPaise - cartSgstPaise)}</span>
-            </div>
-            <div>
-              <span>CGST</span>
-              <span>{formatPaise(cartCgstPaise)}</span>
-            </div>
-            <div>
-              <span>SGST</span>
-              <span>{formatPaise(cartSgstPaise)}</span>
-            </div>
-            <div className="total-row">
-              <span>Total</span>
-              <strong>{formatPaise(totalPaise)}</strong>
-            </div>
           </div>
 
           <h3 className="pos-section-title">Payment</h3>
@@ -980,30 +1343,78 @@ export function PosPage() {
               ) : null}
             </div>
           ) : null}
-
-          <div className="checkout-actions">
-            <button
-              type="button"
-              className="checkout"
-              onClick={() => void handleCheckout()}
-              disabled={cart.lines.length === 0 || checkoutLoading || !cashSatisfied}
-            >
-              {checkoutLoading
-                ? 'Processing…'
-                : `Charge ${formatPaise(totalPaise)} (${
-                    PAYMENT_METHODS.find((p) => p.method === paymentMethod)?.label ?? 'Cash'
-                  })`}
-            </button>
-            <button
-              type="button"
-              className="ghost"
-              onClick={handleParkBill}
-              disabled={cart.lines.length === 0 || checkoutLoading}
-            >
-              Park Bill
-            </button>
-          </div>
         </aside>
+      </div>
+
+      <div className="panel pos-billbar">
+        <div className="pos-billbar-totals">
+          <div>
+            <span className="pos-billbar-label">Items</span>
+            <strong>{cart.lines.length}</strong>
+          </div>
+          <div>
+            <span className="pos-billbar-label">Qty</span>
+            <strong>{cartItemCount(cart)}</strong>
+          </div>
+          <div>
+            <span className="pos-billbar-label">Subtotal</span>
+            <strong>{formatPaise(subtotalPaise)}</strong>
+          </div>
+          <div>
+            <span className="pos-billbar-label">Discount</span>
+            <strong>-{formatPaise(totalDiscountPaise)}</strong>
+          </div>
+          <div>
+            <label className="pos-billbar-label" htmlFor="bill-discount-input">
+              Bill Discount ₹
+            </label>
+            <input
+              id="bill-discount-input"
+              inputMode="decimal"
+              className="bill-discount-input"
+              value={billDiscountInput}
+              onChange={(e) => setBillDiscountInput(e.target.value)}
+              placeholder="0"
+              disabled={checkoutLoading}
+            />
+          </div>
+          <div>
+            <span className="pos-billbar-label">GST</span>
+            <strong>{formatPaise(cartCgstPaise + cartSgstPaise)}</strong>
+          </div>
+          <div className="pos-billbar-total">
+            <span className="pos-billbar-label">Total</span>
+            <strong>{formatPaise(totalPaise)}</strong>
+          </div>
+        </div>
+        <label className="pos-billbar-remark">
+          Remark
+          <input
+            value={remark}
+            onChange={(e) => setRemark(e.target.value)}
+            placeholder="Note for this bill"
+            disabled={checkoutLoading}
+          />
+        </label>
+        <div className="pos-billbar-actions">
+          <button
+            type="button"
+            className="checkout"
+            onClick={() => void handleCheckout()}
+            disabled={cart.lines.length === 0 || checkoutLoading || !cashSatisfied}
+          >
+            {checkoutLoading ? 'Processing…' : 'Go & Print Bill (F9)'}
+          </button>
+          <TooltipButton
+            type="button"
+            className="pos-billbar-help"
+            tooltip="Keyboard shortcuts"
+            aria-label="Keyboard shortcuts"
+            onClick={() => setKeysOpen(true)}
+          >
+            ?
+          </TooltipButton>
+        </div>
       </div>
     </div>
   );

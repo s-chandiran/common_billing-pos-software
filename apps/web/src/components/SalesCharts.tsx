@@ -77,8 +77,8 @@ export function SalesCharts({
   return (
     <div className="dashboard-charts">
       <section className="panel chart-panel chart-wide">
-        <div className="panel-head">
-          <h2>Revenue &amp; Sales — {rangeLabel}</h2>
+        <div className="panel-head tableheadcolor">
+          <h2><i className="fa-solid fa-chart-column"></i> Revenue &amp; Sales — {rangeLabel}</h2>
           <div className="metric-toggle" role="group" aria-label="Chart metric">
             {METRIC_ORDER.map((key) => (
               <button
@@ -147,7 +147,7 @@ export function SalesCharts({
       </section>
 
       <section className="panel chart-panel">
-        <h2>Payment methods</h2>
+        <h2 className='tableheadcolor'><i className="fa-solid fa-credit-card"></i> Payment methods</h2>
         <dl className="sales-summary">
           <div>
             <dt>Revenue</dt>
@@ -181,12 +181,12 @@ export function SalesCharts({
       </section>
 
       <section className="panel chart-panel chart-full">
-        <h2>Top selling products — {rangeLabel}</h2>
+        <h2><i className="fa-solid fa-trophy"></i> Top selling products — {rangeLabel}</h2>
         {!hasProducts ? (
           <p className="muted chart-empty">No sales recorded yet.</p>
         ) : (
           <div className="table-wrap">
-            <table className="dashboard-table table-numeric">
+            <table className="dashboard-table table-numeric tableheadcolor">
               <thead>
                 <tr>
                   <th className="col-rank">#</th>

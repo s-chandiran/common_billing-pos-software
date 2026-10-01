@@ -74,6 +74,7 @@ describe('whatsapp invoice notifications', () => {
   let db: Awaited<ReturnType<typeof buildApp>>['db'];
   let tempDir: string;
   let adminToken: string;
+  let terminalKey: string;
   let shopId: string;
   let deps: DispatcherDeps;
 
@@ -95,6 +96,14 @@ describe('whatsapp invoice notifications', () => {
       payload: { username: 'admin', password: 'admin123' },
     });
     adminToken = login.json().data.accessToken;
+
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/v1/terminals/register',
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: {},
+    });
+    terminalKey = reg.json().data.deviceKey;
     shopId = login.json().data.shop?.id ?? 'default';
 
     const salesRepo = new SqliteSalesRepository(db.db, db.pool);
@@ -117,7 +126,7 @@ describe('whatsapp invoice notifications', () => {
     await db.db.run('DELETE FROM notification_outbox');
   });
 
-  const auth = (token = adminToken) => ({ authorization: `Bearer ${token}` });
+  const auth = (token = adminToken) => ({ authorization: `Bearer ${token}`, 'x-terminal-key': terminalKey });
 
   async function configureWhatsapp(
     token: string,

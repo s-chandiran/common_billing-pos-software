@@ -115,7 +115,7 @@ An offline-first Generic Retail POS platform with Pharmacy as its first vertical
 - Cash drawer hardware integration
 - Sale returns / voids via any UI or API
 - Multi-counter LAN deployment
-- Customer account management UI (schema exists; no UI, and `customerId` is currently ignored by the sale service)
+- Customer search-and-pick at POS checkout (the directory, bill-time name + phone quick-add, sale ↔ customer linking and per-customer purchase history are live — see `docs/screens/customers.md`)
 - Audit log writes on mutations (table exists, unused)
 - Automated concurrency gate test in CI
 - Automated backup restore API

@@ -1,11 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
 import { BrowserMultiFormatReader } from '@zxing/browser';
 import { DecodeHintType } from '@zxing/library';
+import { TooltipButton } from './TooltipButton.js';
 
 interface CameraScannerModalProps {
   onScan: (code: string) => void;
   onClose: () => void;
+  /** Keep decoding after a hit instead of stopping the camera — used by the phone-facing
+   *  scan page, which relays every code rather than capturing just one. A short per-code
+   *  debounce avoids re-firing the same barcode held in frame across several decodes. */
+  continuous?: boolean;
+  /** 'modal' (default): the usual overlay+card dialog. 'embedded': just the viewport and
+   *  status text, no overlay/card/header — for PhoneScanPage.tsx, which supplies its own
+   *  full-screen chrome around the same camera logic rather than duplicating it. */
+  variant?: 'modal' | 'embedded';
 }
+
+const REPEAT_DEBOUNCE_MS = 1500;
 
 type ScannerStatus = 'starting' | 'scanning' | 'error';
 
@@ -20,12 +31,18 @@ function describeCameraError(err: unknown): string {
   return 'Could not start the camera. Try again or use the barcode input instead.';
 }
 
-export function CameraScannerModal({ onScan, onClose }: CameraScannerModalProps) {
+export function CameraScannerModal({
+  onScan,
+  onClose,
+  continuous = false,
+  variant = 'modal',
+}: CameraScannerModalProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const controlsRef = useRef<{ stop: () => void } | null>(null);
   const [status, setStatus] = useState<ScannerStatus>('starting');
   const [message, setMessage] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
+  const lastScanRef = useRef<{ code: string; at: number } | null>(null);
 
   useEffect(() => {
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
@@ -46,9 +63,24 @@ export function CameraScannerModal({ onScan, onClose }: CameraScannerModalProps)
       if (!video) return;
       const controls = await reader.decodeFromConstraints(constraints, video, (result, err) => {
         if (cancelled) return;
+        // A frame reaching this callback (hit or miss) proves the camera is live — flip out of
+        // 'starting' here rather than waiting on the outer await below, which can resolve after
+        // the first few frames (or a successful decode) have already gone through.
+        setStatus((current) => (current === 'starting' ? 'scanning' : current));
         if (result) {
-          controlsRef.current?.stop();
-          onScan(result.getText());
+          const text = result.getText();
+          if (!continuous) {
+            controlsRef.current?.stop();
+            onScan(text);
+            return;
+          }
+          const last = lastScanRef.current;
+          const now = Date.now();
+          if (last && last.code === text && now - last.at < REPEAT_DEBOUNCE_MS) {
+            return;
+          }
+          lastScanRef.current = { code: text, at: now };
+          onScan(text);
           return;
         }
         if (err && err.name !== 'NotFoundException') {
@@ -86,36 +118,57 @@ export function CameraScannerModal({ onScan, onClose }: CameraScannerModalProps)
       controlsRef.current?.stop();
       controlsRef.current = null;
     };
-  }, [onScan, retryNonce]);
+  }, [onScan, retryNonce, continuous]);
+
+  const body = (
+    <>
+      <div className={variant === 'embedded' ? 'phone-scan-viewport' : 'camera-scanner-viewport'}>
+        <video ref={videoRef} muted playsInline />
+        {variant === 'embedded' && status === 'scanning' ? (
+          <div className="phone-scan-frame" aria-hidden="true">
+            <span className="corner tl" />
+            <span className="corner tr" />
+            <span className="corner bl" />
+            <span className="corner br" />
+            <span className="scan-line" />
+          </div>
+        ) : null}
+      </div>
+      {status === 'starting' ? <p className="muted">Starting camera…</p> : null}
+      {status === 'error' && message ? (
+        <>
+          <p className="error">{message}</p>
+          <div className="receipt-actions">
+            <button type="button" className="ghost" onClick={() => setRetryNonce((n) => n + 1)}>
+              Try again
+            </button>
+            {variant === 'modal' ? (
+              <button type="button" onClick={onClose}>
+                Close
+              </button>
+            ) : null}
+          </div>
+        </>
+      ) : variant === 'modal' ? (
+        <p className="muted">Point the camera at a barcode or QR code.</p>
+      ) : null}
+    </>
+  );
+
+  if (variant === 'embedded') {
+    return body;
+  }
 
   return (
     <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Scan with camera">
       <div className="modal">
         <div className="modal-header-row">
           <h3>Scan with camera</h3>
-          <button type="button" className="ghost" onClick={onClose} aria-label="Close">
+          <TooltipButton type="button" className="ghost icon-btn" tooltip="Close" onClick={onClose}>
             ✕
-          </button>
+          </TooltipButton>
         </div>
-        <div className="camera-scanner-viewport">
-          <video ref={videoRef} muted playsInline />
-        </div>
-        {status === 'starting' ? <p className="muted">Starting camera…</p> : null}
-        {status === 'error' && message ? (
-          <>
-            <p className="error">{message}</p>
-            <div className="receipt-actions">
-              <button type="button" className="ghost" onClick={() => setRetryNonce((n) => n + 1)}>
-                Try again
-              </button>
-              <button type="button" onClick={onClose}>
-                Close
-              </button>
-            </div>
-          </>
-        ) : (
-          <p className="muted">Point the camera at a barcode or QR code.</p>
-        )}
+        {body}
       </div>
     </div>
   );

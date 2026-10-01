@@ -3,6 +3,13 @@ import {
   ASSIGNABLE_TENANT_USER_ROLES,
   createTenantUser,
   getTenant,
+  getTenantTerminals,
+  getTenantUserSeats,
+  revokeTenantTerminal,
+  setTerminalEntitlement,
+  setTenantUserSeats,
+  type TerminalOverview,
+  type UserSeatOverview,
   issueLicense,
   listTenantActivity,
   listTenantPurchaseInvoices,
@@ -27,10 +34,11 @@ interface TenantDetailPageProps {
   onRenew: (tenantId: string) => void;
 }
 
-type Tab = 'overview' | 'users' | 'sales' | 'invoices' | 'activity';
+type Tab = 'overview' | 'terminals' | 'users' | 'sales' | 'invoices' | 'activity';
 
 const TABS: Array<{ id: Tab; label: string }> = [
   { id: 'overview', label: 'Overview' },
+  { id: 'terminals', label: 'POS Terminals' },
   { id: 'users', label: 'Users' },
   { id: 'sales', label: 'Sales' },
   { id: 'invoices', label: 'Purchase Invoices' },
@@ -57,6 +65,18 @@ const tabButtonStyle = (active: boolean): CSSProperties => ({
   color: active ? '#fff' : '#0f172a',
   cursor: 'pointer',
 });
+
+// `Math.random()` is not a CSPRNG — its output is predictable from previous draws, which is
+// the wrong primitive for something that becomes an account's password. 16 chars from
+// crypto.getRandomValues over an unambiguous alphabet (no O/0/I/l), well past the server's
+// 8-character minimum, and read aloud or copied once from the banner below.
+const PASSWORD_ALPHABET = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function generatePassword(length = 16): string {
+  const bytes = new Uint32Array(length);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (n) => PASSWORD_ALPHABET[n % PASSWORD_ALPHABET.length]).join('');
+}
 
 export function TenantDetailPage({ tenantId, onBack, onRenew }: TenantDetailPageProps) {
   const [tenant, setTenant] = useState<TenantSummary | null>(null);
@@ -117,6 +137,7 @@ export function TenantDetailPage({ tenantId, onBack, onRenew }: TenantDetailPage
       {tab === 'overview' ? (
         <OverviewTab tenant={tenant} token={token} busy={busy} onRenew={onRenew} run={run} />
       ) : null}
+      {tab === 'terminals' ? <TerminalsTab token={token} tenantId={tenant.id} /> : null}
       {tab === 'users' ? <UsersTab token={token} tenantId={tenant.id} /> : null}
       {tab === 'sales' ? <SalesTab token={token} tenantId={tenant.id} /> : null}
       {tab === 'invoices' ? <InvoicesTab token={token} tenantId={tenant.id} /> : null}
@@ -204,6 +225,10 @@ function UsersTab({ token, tenantId }: { token: string; tenantId: string }) {
   const [newRoleId, setNewRoleId] = useState(ASSIGNABLE_TENANT_USER_ROLES[0]?.id ?? '');
   const [newShopId, setNewShopId] = useState('');
 
+  const [seats, setSeats] = useState<UserSeatOverview | null>(null);
+  const [extraSeats, setExtraSeats] = useState(0);
+  const [seatsBusy, setSeatsBusy] = useState(false);
+
   const shopIds = Array.from(new Set(users.map((u) => u.shopId)));
   const shopOptions = shopIds.map((id) => ({ id, name: users.find((u) => u.shopId === id)?.shopName ?? id }));
 
@@ -215,9 +240,29 @@ function UsersTab({ token, tenantId }: { token: string; tenantId: string }) {
         if (!newShopId && rows.length > 0) setNewShopId(rows[0]!.shopId);
       })
       .catch((err) => setError(err instanceof ApiError ? err.message : 'Failed to load users'));
+    getTenantUserSeats(token, tenantId)
+      .then((overview) => {
+        setSeats(overview);
+        setExtraSeats(overview.entitlement.extra);
+      })
+      .catch((err) => setError(err instanceof ApiError ? err.message : 'Failed to load user-seat entitlement'));
   }
 
   useEffect(load, [tenantId]);
+
+  async function handleSaveSeats() {
+    setError(null);
+    setSeatsBusy(true);
+    try {
+      const overview = await setTenantUserSeats(token, tenantId, extraSeats);
+      setSeats(overview);
+      setExtraSeats(overview.entitlement.extra);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to update user-seat entitlement');
+    } finally {
+      setSeatsBusy(false);
+    }
+  }
 
   async function handleAddUser() {
     setError(null);
@@ -243,7 +288,7 @@ function UsersTab({ token, tenantId }: { token: string; tenantId: string }) {
   }
 
   async function handleResetPassword(user: TenantUser) {
-    const generated = Math.random().toString(36).slice(2, 10);
+    const generated = generatePassword();
     setError(null);
     setBusy(true);
     try {
@@ -259,6 +304,36 @@ function UsersTab({ token, tenantId }: { token: string; tenantId: string }) {
   return (
     <div>
       {error ? <p style={{ color: '#b91c1c' }}>{error}</p> : null}
+
+      {seats ? (
+        <div style={{ marginBottom: 16 }}>
+          <p>
+            Included <strong>{seats.entitlement.included}</strong> + Additional{' '}
+            <strong>{seats.entitlement.extra}</strong> = Total <strong>{seats.entitlement.total}</strong> · Active{' '}
+            <strong>
+              {seats.used} / {seats.entitlement.total}
+            </strong>
+          </p>
+          <p style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            Additional user seats:
+            <input
+              type="number"
+              min={0}
+              value={extraSeats}
+              style={{ width: 80 }}
+              onChange={(e) => setExtraSeats(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
+            />
+            <button
+              type="button"
+              disabled={seatsBusy || extraSeats === seats.entitlement.extra}
+              onClick={() => void handleSaveSeats()}
+            >
+              Save
+            </button>
+          </p>
+        </div>
+      ) : null}
+
       {resetBanner ? (
         <div style={{ padding: 12, borderRadius: 8, background: '#fef9c3', marginBottom: 12 }}>
           New password for <strong>{resetBanner.username}</strong>: <code>{resetBanner.password}</code>
@@ -267,34 +342,36 @@ function UsersTab({ token, tenantId }: { token: string; tenantId: string }) {
         </div>
       ) : null}
 
-      <table style={{ width: '100%', borderCollapse: 'collapse', marginBottom: 12 }}>
-        <thead>
-          <tr style={{ textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
-            <th>Username</th>
-            <th>Display name</th>
-            <th>Shop</th>
-            <th>Role</th>
-            <th>Active</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          {users.map((u) => (
-            <tr key={u.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
-              <td>{u.username}</td>
-              <td>{u.displayName}</td>
-              <td>{u.shopName}</td>
-              <td>{u.roleName}</td>
-              <td>{u.isActive ? 'Yes' : 'No'}</td>
-              <td>
-                <button type="button" disabled={busy} onClick={() => handleResetPassword(u)}>
-                  Reset password
-                </button>
-              </td>
+      <div className="table-wrap">
+        <table className="admin-table" style={{ width: '100%', borderCollapse: 'collapse', marginBottom: 12 }}>
+          <thead>
+            <tr style={{ textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
+              <th>Username</th>
+              <th>Display name</th>
+              <th>Shop</th>
+              <th>Role</th>
+              <th>Active</th>
+              <th></th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {users.map((u) => (
+              <tr key={u.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                <td data-label="Username">{u.username}</td>
+                <td data-label="Display name">{u.displayName}</td>
+                <td data-label="Shop">{u.shopName}</td>
+                <td data-label="Role">{u.roleName}</td>
+                <td data-label="Active">{u.isActive ? 'Yes' : 'No'}</td>
+                <td data-label="Actions">
+                  <button type="button" disabled={busy} onClick={() => handleResetPassword(u)}>
+                    Reset password
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
 
       {!showAddForm ? (
         <button type="button" onClick={() => setShowAddForm(true)}>+ Add user</button>
@@ -380,28 +457,30 @@ function SalesTab({ token, tenantId }: { token: string; tenantId: string }) {
   return (
     <div>
       {error ? <p style={{ color: '#b91c1c' }}>{error}</p> : null}
-      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-        <thead>
-          <tr style={{ textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
-            <th>Invoice #</th>
-            <th>Shop</th>
-            <th>Status</th>
-            <th>Total</th>
-            <th>Date</th>
-          </tr>
-        </thead>
-        <tbody>
-          {items.map((s) => (
-            <tr key={s.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
-              <td>{s.invoiceNumber}</td>
-              <td>{s.shopName}</td>
-              <td>{s.status}</td>
-              <td>{formatPaise(s.totalPaise)}</td>
-              <td>{new Date(s.createdAt).toLocaleString()}</td>
+      <div className="table-wrap">
+        <table className="admin-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <thead>
+            <tr style={{ textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
+              <th>Invoice #</th>
+              <th>Shop</th>
+              <th>Status</th>
+              <th>Total</th>
+              <th>Date</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {items.map((s) => (
+              <tr key={s.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                <td data-label="Invoice #">{s.invoiceNumber}</td>
+                <td data-label="Shop">{s.shopName}</td>
+                <td data-label="Status">{s.status}</td>
+                <td data-label="Total">{formatPaise(s.totalPaise)}</td>
+                <td data-label="Date">{new Date(s.createdAt).toLocaleString()}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
       <Pager page={page} meta={meta} onChange={setPage} />
     </div>
   );
@@ -416,30 +495,32 @@ function InvoicesTab({ token, tenantId }: { token: string; tenantId: string }) {
   return (
     <div>
       {error ? <p style={{ color: '#b91c1c' }}>{error}</p> : null}
-      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-        <thead>
-          <tr style={{ textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
-            <th>Bill #</th>
-            <th>Shop</th>
-            <th>Supplier</th>
-            <th>Status</th>
-            <th>Total</th>
-            <th>Date</th>
-          </tr>
-        </thead>
-        <tbody>
-          {items.map((inv) => (
-            <tr key={inv.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
-              <td>{inv.billNo}</td>
-              <td>{inv.shopName}</td>
-              <td>{inv.supplierName}</td>
-              <td>{inv.status}</td>
-              <td>{formatPaise(inv.grandTotalPaise)}</td>
-              <td>{new Date(inv.createdAt).toLocaleString()}</td>
+      <div className="table-wrap">
+        <table className="admin-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <thead>
+            <tr style={{ textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
+              <th>Bill #</th>
+              <th>Shop</th>
+              <th>Supplier</th>
+              <th>Status</th>
+              <th>Total</th>
+              <th>Date</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {items.map((inv) => (
+              <tr key={inv.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                <td data-label="Bill #">{inv.billNo}</td>
+                <td data-label="Shop">{inv.shopName}</td>
+                <td data-label="Supplier">{inv.supplierName}</td>
+                <td data-label="Status">{inv.status}</td>
+                <td data-label="Total">{formatPaise(inv.grandTotalPaise)}</td>
+                <td data-label="Date">{new Date(inv.createdAt).toLocaleString()}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
       <Pager page={page} meta={meta} onChange={setPage} />
     </div>
   );
@@ -455,29 +536,127 @@ function ActivityTab({ token, tenantId }: { token: string; tenantId: string }) {
     <div>
       {error ? <p style={{ color: '#b91c1c' }}>{error}</p> : null}
       {items.length === 0 ? <p style={{ color: '#64748b' }}>No activity yet.</p> : null}
-      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-        <thead>
-          <tr style={{ textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
-            <th>When</th>
-            <th>Action</th>
-            <th>Entity</th>
-            <th>User</th>
-            <th>Shop</th>
-          </tr>
-        </thead>
-        <tbody>
-          {items.map((a) => (
-            <tr key={a.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
-              <td>{new Date(a.createdAt).toLocaleString()}</td>
-              <td>{a.action}</td>
-              <td>{a.entityType}{a.entityId ? ` (${a.entityId.slice(0, 8)})` : ''}</td>
-              <td>{a.userDisplayName ?? '—'}</td>
-              <td>{a.shopName}</td>
+      <div className="table-wrap">
+        <table className="admin-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <thead>
+            <tr style={{ textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
+              <th>When</th>
+              <th>Action</th>
+              <th>Entity</th>
+              <th>User</th>
+              <th>Shop</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {items.map((a) => (
+              <tr key={a.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                <td data-label="When">{new Date(a.createdAt).toLocaleString()}</td>
+                <td data-label="Action">{a.action}</td>
+                <td data-label="Entity">{a.entityType}{a.entityId ? ` (${a.entityId.slice(0, 8)})` : ''}</td>
+                <td data-label="User">{a.userDisplayName ?? '—'}</td>
+                <td data-label="Shop">{a.shopName}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
       <Pager page={page} meta={meta} onChange={setPage} />
+    </div>
+  );
+}
+
+function TerminalsTab({ token, tenantId }: { token: string; tenantId: string }) {
+  const [data, setData] = useState<TerminalOverview | null>(null);
+  const [extra, setExtra] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  function apply(next: TerminalOverview) {
+    setData(next);
+    setExtra(next.entitlement.extra);
+  }
+
+  useEffect(() => {
+    getTenantTerminals(token, tenantId)
+      .then(apply)
+      .catch((err) => setError(err instanceof ApiError ? err.message : 'Failed to load terminals'));
+  }, [token, tenantId]);
+
+  async function run(action: () => Promise<TerminalOverview>) {
+    setBusy(true);
+    setError(null);
+    try {
+      apply(await action());
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Request failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!data) return <p>{error ?? 'Loading…'}</p>;
+
+  return (
+    <div>
+      {error ? <p style={{ color: '#b91c1c' }}>{error}</p> : null}
+      <p>
+        Included <strong>{data.entitlement.included}</strong> + Additional{' '}
+        <strong>{data.entitlement.extra}</strong> = Total <strong>{data.entitlement.total}</strong> · Active{' '}
+        <strong>
+          {data.used} / {data.entitlement.total}
+        </strong>
+      </p>
+      <p style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        Additional POS licenses:
+        <input
+          type="number"
+          min={0}
+          value={extra}
+          style={{ width: 80 }}
+          onChange={(e) => setExtra(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
+        />
+        <button
+          type="button"
+          disabled={busy || extra === data.entitlement.extra}
+          onClick={() => void run(() => setTerminalEntitlement(token, tenantId, extra))}
+        >
+          Save
+        </button>
+      </p>
+      <div className="table-wrap">
+        <table className="admin-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <thead>
+            <tr style={{ textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
+              <th>Terminal</th>
+              <th>Status</th>
+              <th>Key</th>
+              <th>Last seen</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {data.terminals.map((t) => (
+              <tr key={t.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                <td data-label="Terminal">{t.name}</td>
+                <td data-label="Status">{t.status}</td>
+                <td data-label="Key">{t.keyPrefix ? `${t.keyPrefix}…` : '—'}</td>
+                <td data-label="Last seen">{t.lastSeenAt ? new Date(t.lastSeenAt).toLocaleString() : '—'}</td>
+                <td data-label="Actions">
+                  {t.status !== 'REVOKED' ? (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void run(() => revokeTenantTerminal(token, tenantId, t.id))}
+                    >
+                      Revoke
+                    </button>
+                  ) : null}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

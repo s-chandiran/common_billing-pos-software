@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import {
+  emailSettingsPatchSchema,
   notificationsSettingsPatchSchema,
   whatsappSettingsPatchSchema,
   whatsappTestSendSchema,
@@ -13,10 +14,16 @@ import { getProvider, shouldSend } from '../infrastructure/notifications/channel
 import { normalizePhone } from '../infrastructure/notifications/phone.js';
 import { buildTestInvoicePdf } from '../infrastructure/notifications/templates/test-invoice.js';
 import {
+  emailVerificationClears,
+  getEmailConfig,
   getGroupMasked,
   getWhatsappConfig,
   setGroup,
 } from '../application/integration-settings.service.js';
+import {
+  getLatestEmailReport,
+  testEmailConnection,
+} from '../application/email-report.service.js';
 import { getShopSettings } from '../application/settings.service.js';
 import { isGroup } from '../infrastructure/config/settings-registry.js';
 import { AppError } from '../shared/errors/app-error.js';
@@ -43,12 +50,14 @@ export async function registerIntegrationSettingsRoutes(
   app: FastifyInstance,
   db: DatabaseConnection,
   jwtSecret: string,
+  licenseEnforcementDisabled = false,
 ): Promise<void> {
   const tokenSigner = createTokenSigner(jwtSecret);
   const protectedPreHandlers = createProtectedPreHandlers(
     (token) => tokenSigner.verifyAccessToken(token),
     (sessionId) => isSessionRevoked(db.db, sessionId),
     new SqlTenantRepository(db.db),
+    licenseEnforcementDisabled,
   );
 
   const gate = [
@@ -65,9 +74,9 @@ export async function registerIntegrationSettingsRoutes(
   }
 
   function parsePatch(group: string, body: unknown): Record<string, unknown> {
-    return group === 'whatsapp'
-      ? (whatsappSettingsPatchSchema.parse(body) as Record<string, unknown>)
-      : (notificationsSettingsPatchSchema.parse(body) as Record<string, unknown>);
+    if (group === 'whatsapp') return whatsappSettingsPatchSchema.parse(body) as Record<string, unknown>;
+    if (group === 'email') return emailSettingsPatchSchema.parse(body) as Record<string, unknown>;
+    return notificationsSettingsPatchSchema.parse(body) as Record<string, unknown>;
   }
 
   app.get('/v1/settings/integrations/:group', { preHandler: gate }, async (request, reply) => {
@@ -83,7 +92,16 @@ export async function registerIntegrationSettingsRoutes(
     const shopId = requireShopId(request);
     const patch = parsePatch(group, request.body ?? {});
 
-    await setGroup(db.db, shopId, group, patch, request.auth?.sub ?? null);
+    if (group === 'email') {
+      const current = await getEmailConfig(db.db, shopId);
+      await setGroup(db.db, shopId, group, patch, request.auth?.sub ?? null);
+      const clears = emailVerificationClears(current, patch);
+      if (Object.keys(clears).length > 0) {
+        await setGroup(db.db, shopId, group, clears, request.auth?.sub ?? null);
+      }
+    } else {
+      await setGroup(db.db, shopId, group, patch, request.auth?.sub ?? null);
+    }
 
     reply.send({
       success: true,
@@ -200,6 +218,28 @@ export async function registerIntegrationSettingsRoutes(
       });
 
       reply.send({ success: true, data: result, requestId: request.id });
+    },
+  );
+
+  const emailTestLimit = {
+    max: 5,
+    timeWindow: '15 minutes',
+    keyGenerator: (request: { auth?: { shopId: string; sub: string }; ip: string }) =>
+      `email-test:${request.auth?.shopId ?? request.ip}:${request.auth?.sub ?? 'anon'}`,
+  };
+
+  app.get('/v1/settings/integrations/email/report', { preHandler: gate }, async (request, reply) => {
+    const data = await getLatestEmailReport(db.db, requireShopId(request));
+    reply.send({ success: true, data, requestId: request.id });
+  });
+
+  app.post(
+    '/v1/settings/integrations/email/test-connection',
+    { preHandler: gate, config: { rateLimit: emailTestLimit } },
+    async (request, reply) => {
+      const shopId = requireShopId(request);
+      const data = await testEmailConnection(db.db, shopId, request.auth?.sub ?? null);
+      reply.send({ success: true, data, requestId: request.id });
     },
   );
 }

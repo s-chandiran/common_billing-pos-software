@@ -16,6 +16,7 @@ export async function registerInventoryRoutes(
   app: FastifyInstance,
   db: DatabaseConnection,
   jwtSecret: string,
+  licenseEnforcementDisabled = false,
 ): Promise<void> {
   const inventoryRepo = new SqliteInventoryRepository(db.db, db.pool);
   const inventoryService = new InventoryService({ inventoryRepo });
@@ -25,6 +26,7 @@ export async function registerInventoryRoutes(
     (token) => tokenSigner.verifyAccessToken(token),
     (sessionId) => isSessionRevoked(db.db, sessionId),
     new SqlTenantRepository(db.db),
+    licenseEnforcementDisabled,
   );
 
   const shopId = requireShopId;

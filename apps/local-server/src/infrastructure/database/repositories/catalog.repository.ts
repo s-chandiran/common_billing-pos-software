@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto';
 import type {
   CatalogRepository,
   Category,
@@ -35,9 +36,37 @@ type ProductRow = {
   gst_rate_percent: number;
   hsn_code: string | null;
   pack_size: string | null;
+  units_per_pack: number | null;
+  unit_selling_price_paise: number | null;
   created_at: string;
   updated_at: string;
 };
+
+type LabelBatchPinRow = {
+  id: string;
+  product_id: string;
+  batch_number: string;
+  expiry_date: string;
+  mrp_paise: number | string;
+  selling_price_paise: number | string;
+  units_per_pack: number | null;
+  unit_selling_price_paise: number | string | null;
+  quantity: number | string;
+};
+
+export interface LabelBatchView {
+  productId: string;
+  productName: string;
+  batchId: string;
+  batchNumber: string;
+  expiryDate: string;
+  /** Per tablet, same storage as product_batches.mrp_paise. */
+  mrpPaise: number;
+  unitsPerPack: number | null;
+  quantity: number;
+  /** Null until Print Labels assigns a code for this batch. */
+  labelBarcode: string | null;
+}
 
 type BatchRow = {
   id: string;
@@ -48,6 +77,8 @@ type BatchRow = {
   selling_price_paise: number;
   mrp_paise: number;
   quantity: number;
+  units_per_pack: number | null;
+  unit_selling_price_paise: number | null;
   created_at: string;
   updated_at: string;
 };
@@ -115,8 +146,8 @@ export class SqliteCatalogRepository implements CatalogRepository {
     try {
       await runInTransaction(this.pool, async (tx) => {
         await tx.run(
-          `INSERT INTO products (id, shop_id, category_id, name, sku, selling_price_paise, is_active, is_pharmacy, gst_rate_percent, hsn_code, pack_size, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO products (id, shop_id, category_id, name, sku, selling_price_paise, is_active, is_pharmacy, gst_rate_percent, hsn_code, pack_size, units_per_pack, unit_selling_price_paise, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
           input.id,
           input.shopId,
           input.categoryId ?? null,
@@ -127,11 +158,18 @@ export class SqliteCatalogRepository implements CatalogRepository {
           input.gstRatePercent ?? 5,
           input.hsnCode ?? null,
           input.packSize ?? null,
+          input.unitsPerPack ?? null,
+          input.unitSellingPricePaise ?? null,
           input.createdAt,
           input.updatedAt,
         );
 
         for (const barcode of input.barcodes ?? []) {
+          const labelHit = await tx.get<{ id: string }>(
+            'SELECT id FROM product_batches WHERE label_barcode = ? LIMIT 1',
+            barcode,
+          );
+          if (labelHit) throw new Error('CONFLICT:barcode exists');
           await tx.run(
             `INSERT INTO product_barcodes (id, product_id, barcode, created_at) VALUES (?, ?, ?, ?)`,
             crypto.randomUUID(),
@@ -181,6 +219,11 @@ export class SqliteCatalogRepository implements CatalogRepository {
   }
 
   async addProductBarcode(productId: string, barcode: string, createdAt: string): Promise<void> {
+    const labelHit = await this.db.get<{ id: string }>(
+      'SELECT id FROM product_batches WHERE label_barcode = ? LIMIT 1',
+      barcode,
+    );
+    if (labelHit) throw new Error('CONFLICT:barcode exists');
     try {
       await this.db.run(
         `INSERT INTO product_barcodes (id, product_id, barcode, created_at) VALUES (?, ?, ?, ?)`,
@@ -203,7 +246,16 @@ export class SqliteCatalogRepository implements CatalogRepository {
     patch: Partial<
       Pick<
         Product,
-        'name' | 'sku' | 'categoryId' | 'sellingPricePaise' | 'isActive' | 'gstRatePercent' | 'hsnCode' | 'packSize'
+        | 'name'
+        | 'sku'
+        | 'categoryId'
+        | 'sellingPricePaise'
+        | 'isActive'
+        | 'gstRatePercent'
+        | 'hsnCode'
+        | 'packSize'
+        | 'unitsPerPack'
+        | 'unitSellingPricePaise'
       >
     >,
     updatedAt: string,
@@ -212,7 +264,7 @@ export class SqliteCatalogRepository implements CatalogRepository {
     if (!existing) return null;
 
     await this.db.run(
-      `UPDATE products SET name = ?, sku = ?, category_id = ?, selling_price_paise = ?, is_active = ?, gst_rate_percent = ?, hsn_code = ?, pack_size = ?, updated_at = ?
+      `UPDATE products SET name = ?, sku = ?, category_id = ?, selling_price_paise = ?, is_active = ?, gst_rate_percent = ?, hsn_code = ?, pack_size = ?, units_per_pack = ?, unit_selling_price_paise = ?, updated_at = ?
        WHERE id = ? AND shop_id = ?`,
       patch.name ?? existing.name,
       patch.sku !== undefined ? patch.sku : existing.sku,
@@ -222,6 +274,8 @@ export class SqliteCatalogRepository implements CatalogRepository {
       patch.gstRatePercent ?? existing.gstRatePercent,
       patch.hsnCode !== undefined ? patch.hsnCode : existing.hsnCode,
       patch.packSize !== undefined ? patch.packSize : existing.packSize,
+      patch.unitsPerPack !== undefined ? patch.unitsPerPack : existing.unitsPerPack,
+      patch.unitSellingPricePaise !== undefined ? patch.unitSellingPricePaise : existing.unitSellingPricePaise,
       updatedAt,
       id,
       shopId,
@@ -271,6 +325,29 @@ export class SqliteCatalogRepository implements CatalogRepository {
     const limit = query.limit ?? 50;
 
     if (query.barcode) {
+      // A shelf sticker is checked first so it pins that batch. A product barcode or QR
+      // that is not a label code still resolves the product and leaves FEFO to pick the batch.
+      const labelBatch = await this.db.get<LabelBatchPinRow>(
+        `SELECT b.id, b.product_id, b.batch_number, b.expiry_date, b.mrp_paise,
+                b.selling_price_paise, b.units_per_pack, b.unit_selling_price_paise, b.quantity
+         FROM product_batches b
+         JOIN products p ON p.id = b.product_id AND p.shop_id = b.shop_id
+         WHERE b.shop_id = ? AND p.is_active = 1 AND b.label_barcode = ?
+         LIMIT 1`,
+        shopId,
+        query.barcode,
+      );
+      if (labelBatch) {
+        const row = await this.db.get<ProductRow>(
+          'SELECT * FROM products WHERE shop_id = ? AND id = ? AND is_active = 1',
+          shopId,
+          labelBatch.product_id,
+        );
+        if (!row) return [];
+        const product = await this.hydrateProduct(row);
+        return [await this.pinProductToBatch(product, labelBatch)];
+      }
+
       const row = await this.db.get<ProductRow>(
         `SELECT p.* FROM products p
          WHERE p.shop_id = ? AND p.is_active = 1
@@ -321,8 +398,9 @@ export class SqliteCatalogRepository implements CatalogRepository {
         await tx.run(
           `INSERT INTO product_batches (
             id, shop_id, product_id, batch_number, expiry_date,
-            purchase_price_paise, selling_price_paise, mrp_paise, quantity, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+            purchase_price_paise, selling_price_paise, mrp_paise, quantity,
+            units_per_pack, unit_selling_price_paise, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
           input.id,
           product.shop_id,
           input.productId,
@@ -331,6 +409,8 @@ export class SqliteCatalogRepository implements CatalogRepository {
           input.purchasePricePaise,
           input.sellingPricePaise,
           input.mrpPaise,
+          input.unitsPerPack ?? null,
+          input.unitSellingPricePaise ?? null,
           input.createdAt,
           input.updatedAt,
         );
@@ -389,6 +469,65 @@ export class SqliteCatalogRepository implements CatalogRepository {
     return updated;
   }
 
+  async updateBatch(
+    shopId: string,
+    productId: string,
+    batchId: string,
+    patch: Partial<
+      Pick<
+        ProductBatch,
+        | 'batchNumber'
+        | 'expiryDate'
+        | 'purchasePricePaise'
+        | 'sellingPricePaise'
+        | 'mrpPaise'
+        | 'unitsPerPack'
+        | 'unitSellingPricePaise'
+      >
+    >,
+    updatedAt: string,
+  ): Promise<ProductBatch | null> {
+    const existing = await this.db.get<BatchRow>(
+      'SELECT * FROM product_batches WHERE id = ? AND shop_id = ? AND product_id = ?',
+      batchId,
+      shopId,
+      productId,
+    );
+    if (!existing) return null;
+
+    // Deliberately never touches `quantity` — that only ever moves through
+    // recordStockMovement (see incrementBatchQuantity), so product_batches, stock_movements
+    // and inventory_balances stay in sync.
+    try {
+      await this.db.run(
+        `UPDATE product_batches SET batch_number = ?, expiry_date = ?, purchase_price_paise = ?,
+           selling_price_paise = ?, mrp_paise = ?, units_per_pack = ?, unit_selling_price_paise = ?,
+           updated_at = ?
+         WHERE id = ? AND shop_id = ? AND product_id = ?`,
+        patch.batchNumber ?? existing.batch_number,
+        patch.expiryDate ?? existing.expiry_date,
+        patch.purchasePricePaise ?? existing.purchase_price_paise,
+        patch.sellingPricePaise ?? existing.selling_price_paise,
+        patch.mrpPaise ?? existing.mrp_paise,
+        patch.unitsPerPack !== undefined ? patch.unitsPerPack : existing.units_per_pack,
+        patch.unitSellingPricePaise !== undefined
+          ? patch.unitSellingPricePaise
+          : existing.unit_selling_price_paise,
+        updatedAt,
+        batchId,
+        shopId,
+        productId,
+      );
+    } catch (err: unknown) {
+      if (isDuplicateKeyError(err)) {
+        throw new Error('CONFLICT:batch number exists');
+      }
+      throw err;
+    }
+
+    return this.findBatch(batchId);
+  }
+
   async listBatches(productId: string): Promise<ProductBatch[]> {
     const rows = await this.db.all<BatchRow>(
       'SELECT * FROM product_batches WHERE product_id = ? ORDER BY expiry_date',
@@ -411,7 +550,16 @@ export class SqliteCatalogRepository implements CatalogRepository {
     const today = new Date().toISOString().slice(0, 10);
     let availableQuantity = 0;
     let medicine: MedicineDetails | undefined;
-    let earliestBatch: { batch_number: string; expiry_date: string; mrp_paise: number } | undefined;
+    let earliestBatch:
+      | {
+          batch_number: string;
+          expiry_date: string;
+          mrp_paise: number;
+          selling_price_paise: number;
+          units_per_pack: number | null;
+          unit_selling_price_paise: number | null;
+        }
+      | undefined;
     if (row.is_pharmacy) {
       const med = await this.db.get<{
         generic_name: string | null;
@@ -434,8 +582,12 @@ export class SqliteCatalogRepository implements CatalogRepository {
         batch_number: string;
         expiry_date: string;
         mrp_paise: number;
+        selling_price_paise: number;
+        units_per_pack: number | null;
+        unit_selling_price_paise: number | null;
       }>(
-        `SELECT batch_number, expiry_date, mrp_paise FROM product_batches
+        `SELECT batch_number, expiry_date, mrp_paise, selling_price_paise, units_per_pack, unit_selling_price_paise
+         FROM product_batches
          WHERE shop_id = ? AND product_id = ? AND quantity > 0 AND expiry_date >= ?
          ORDER BY expiry_date ASC LIMIT 1`,
         row.shop_id,
@@ -497,6 +649,8 @@ export class SqliteCatalogRepository implements CatalogRepository {
       gstRatePercent: Number(row.gst_rate_percent),
       hsnCode: row.hsn_code ?? null,
       packSize: row.pack_size ?? null,
+      unitsPerPack: row.units_per_pack ?? null,
+      unitSellingPricePaise: row.unit_selling_price_paise ?? null,
       barcodes: barcodes.map((b) => b.barcode),
       availableQuantity,
       totalReceivedQuantity,
@@ -508,8 +662,149 @@ export class SqliteCatalogRepository implements CatalogRepository {
             mrpPaise: earliestBatch.mrp_paise,
           }
         : {}),
+      // Coherent-set rule: only surface the batch's strip/tablet pricing when the batch
+      // itself has a complete set (unitsPerPack + sellingPricePaise + unitSellingPricePaise).
+      // A batch missing any of these must never be mixed with the product-level fields above
+      // — callers fall back to the product-level set as a whole instead.
+      ...(earliestBatch && earliestBatch.units_per_pack != null && earliestBatch.unit_selling_price_paise != null
+        ? {
+            batchSellingPricePaise: earliestBatch.selling_price_paise,
+            batchUnitsPerPack: earliestBatch.units_per_pack,
+            batchUnitSellingPricePaise: earliestBatch.unit_selling_price_paise,
+          }
+        : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
+    };
+  }
+
+  /**
+   * In-stock batches for the Barcode Labels screen. Read-only: a missing label code stays
+   * null until `assignLabelBarcodes` runs for the batches the operator actually prints.
+   */
+  async listLabelBatches(shopId: string): Promise<LabelBatchView[]> {
+    const rows = await this.db.all<{
+      batch_id: string;
+      batch_number: string;
+      expiry_date: string;
+      mrp_paise: number | string;
+      units_per_pack: number | null;
+      quantity: number | string;
+      label_barcode: string | null;
+      product_id: string;
+      product_name: string;
+    }>(
+      `SELECT b.id AS batch_id, b.batch_number, b.expiry_date, b.mrp_paise, b.units_per_pack,
+              b.quantity, b.label_barcode, p.id AS product_id, p.name AS product_name
+       FROM product_batches b
+       JOIN products p ON p.id = b.product_id AND p.shop_id = b.shop_id
+       WHERE b.shop_id = ? AND b.quantity > 0 AND p.is_active = 1
+       ORDER BY p.name, b.expiry_date, b.batch_number`,
+      shopId,
+    );
+
+    return rows.map((row) => ({
+      productId: row.product_id,
+      productName: row.product_name,
+      batchId: row.batch_id,
+      batchNumber: row.batch_number,
+      expiryDate: row.expiry_date,
+      mrpPaise: Number(row.mrp_paise),
+      unitsPerPack: row.units_per_pack == null ? null : Math.trunc(Number(row.units_per_pack)),
+      quantity: Math.trunc(Number(row.quantity)),
+      labelBarcode: row.label_barcode,
+    }));
+  }
+
+  /**
+   * Assigns an NXB code to each of these batches that does not have one yet.
+   * Every id must be a batch of this shop; a foreign id throws NOT_FOUND.
+   */
+  async assignLabelBarcodes(
+    shopId: string,
+    batchIds: string[],
+  ): Promise<Array<{ batchId: string; labelBarcode: string }>> {
+    const unique = [...new Set(batchIds)];
+    const placeholders = unique.map(() => '?').join(', ');
+    const rows = await this.db.all<{ id: string; label_barcode: string | null }>(
+      `SELECT id, label_barcode FROM product_batches
+       WHERE shop_id = ? AND id IN (${placeholders})`,
+      shopId,
+      ...unique,
+    );
+    if (rows.length !== unique.length) throw new Error('NOT_FOUND:batch');
+
+    const assigned: Array<{ batchId: string; labelBarcode: string }> = [];
+    for (const row of rows) {
+      const labelBarcode = row.label_barcode ?? (await this.assignLabelBarcode(shopId, row.id));
+      assigned.push({ batchId: row.id, labelBarcode });
+    }
+    return assigned;
+  }
+
+  private async assignLabelBarcode(shopId: string, batchId: string): Promise<string> {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const code = `NXB${String(randomInt(0, 1_000_000)).padStart(6, '0')}`;
+      const taken = await this.db.get<{ ok: number }>(
+        `SELECT 1 AS ok FROM product_batches WHERE label_barcode = ?
+         UNION ALL SELECT 1 FROM product_barcodes WHERE barcode = ?
+         UNION ALL SELECT 1 FROM product_qrcodes WHERE qrcode = ?
+         LIMIT 1`,
+        code,
+        code,
+        code,
+      );
+      if (taken) continue;
+      try {
+        const result = await this.db.run(
+          `UPDATE product_batches
+           SET label_barcode = ?, updated_at = ?
+           WHERE id = ? AND shop_id = ? AND label_barcode IS NULL`,
+          code,
+          new Date().toISOString(),
+          batchId,
+          shopId,
+        );
+        if (result.changes === 1) return code;
+      } catch (err: unknown) {
+        if (!isDuplicateKeyError(err, 'label_barcode')) throw err;
+        continue;
+      }
+      const existing = await this.db.get<{ label_barcode: string | null }>(
+        'SELECT label_barcode FROM product_batches WHERE id = ? AND shop_id = ?',
+        batchId,
+        shopId,
+      );
+      if (existing?.label_barcode) return existing.label_barcode;
+    }
+    throw new Error('CONFLICT:could not assign a label barcode');
+  }
+
+  /** Overlay a label-barcode hit onto a hydrated product so the cart pins that batch. */
+  private async pinProductToBatch(product: Product, batch: LabelBatchPinRow): Promise<Product> {
+    const today = new Date().toISOString().slice(0, 10);
+    const ledger = await this.db.get<{ qty: number | string }>(
+      `SELECT COALESCE(quantity, 0) AS qty FROM inventory_balances
+       WHERE shop_id = ? AND product_id = ?`,
+      product.shopId,
+      product.id,
+    );
+    const batchQty = Math.trunc(Number(batch.quantity));
+    const sellable = batch.expiry_date >= today ? batchQty : 0;
+    const ledgerQuantity = Math.trunc(Number(ledger?.qty ?? 0));
+    const unitsPerPack = batch.units_per_pack == null ? null : Math.trunc(Number(batch.units_per_pack));
+    const unitSelling = batch.unit_selling_price_paise == null ? null : Number(batch.unit_selling_price_paise);
+    const coherent = unitsPerPack != null && unitSelling != null;
+    return {
+      ...product,
+      pinnedBatchId: batch.id,
+      batchNumber: batch.batch_number,
+      expiryDate: batch.expiry_date,
+      mrpPaise: Number(batch.mrp_paise),
+      availableQuantity: Math.min(sellable, ledgerQuantity),
+      batchSellingPricePaise: coherent ? Number(batch.selling_price_paise) : null,
+      batchUnitsPerPack: coherent ? unitsPerPack : null,
+      batchUnitSellingPricePaise: coherent ? unitSelling : null,
     };
   }
 }
@@ -536,6 +831,8 @@ function mapBatch(row: BatchRow): ProductBatch {
     sellingPricePaise: row.selling_price_paise,
     mrpPaise: row.mrp_paise,
     quantity: row.quantity,
+    unitsPerPack: row.units_per_pack ?? null,
+    unitSellingPricePaise: row.unit_selling_price_paise ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };

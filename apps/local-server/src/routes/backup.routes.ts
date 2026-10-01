@@ -3,11 +3,10 @@ import type { ServerConfig } from '../config/index.js';
 import { BackupService } from '../application/backup.service.js';
 import type { DatabaseConnection } from '../infrastructure/database/connection.js';
 import { isSessionRevoked } from '../infrastructure/database/repositories/auth.repository.js';
-import { SqlTenantRepository } from '../infrastructure/database/repositories/tenant.repository.js';
 import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
 import {
-  authorize,
-  createProtectedPreHandlers,
+  authorizeExact,
+  createAuthenticateMiddleware,
   requireShopId,
 } from '../shared/middleware/auth.middleware.js';
 
@@ -34,6 +33,17 @@ function toPublicBackup(backup: {
   };
 }
 
+/** Vendor-only gate, NOT `authorize('backups.create')`.
+ *
+ *  `authorize()` honours SUPER_ADMIN's `'*'`, and `provisionTenant()` hands
+ *  `role-super-admin` to every tenant administrator — including anyone who self-signs-up
+ *  through the public `POST /v1/auth/signup`. Since `createBackup()` dumps the WHOLE
+ *  database (every pharmacy's rows, not just the caller's shop), that combination let any
+ *  trial account dump the platform. `authorizeExact()` tests literal membership, so the
+ *  revoked grant in migration 034 is what actually decides access — the same reasoning as
+ *  the `/v1/admin/*` gate. */
+const requireVendorBackupPermission = authorizeExact('backups.create');
+
 export async function registerBackupRoutes(
   app: FastifyInstance,
   db: DatabaseConnection,
@@ -43,17 +53,20 @@ export async function registerBackupRoutes(
   const backupService = new BackupService(db.db);
 
   const tokenSigner = createTokenSigner(jwtSecret);
-  const protectedPreHandlers = createProtectedPreHandlers(
+  // authenticate() only, without the license guard — the same arrangement as /v1/admin/*.
+  // These routes are vendor-operated now (see requireVendorBackupPermission), and the
+  // vendor tenant is SYSTEM, which deliberately holds no license: running the guard here
+  // would answer NO_LICENSE for the one account allowed to call them.
+  const authenticate = createAuthenticateMiddleware(
     (token) => tokenSigner.verifyAccessToken(token),
     (sessionId) => isSessionRevoked(db.db, sessionId),
-    new SqlTenantRepository(db.db),
   );
 
   const shopId = requireShopId;
 
   app.get(
     '/v1/backups',
-    { preHandler: [...protectedPreHandlers, authorize('backups.create')] },
+    { preHandler: [authenticate, requireVendorBackupPermission] },
     async (request, reply) => {
       const backups = (await backupService.listBackups(shopId(request))).map(toPublicBackup);
       reply.send({ success: true, data: backups, requestId: request.id });
@@ -62,7 +75,7 @@ export async function registerBackupRoutes(
 
   app.post(
     '/v1/backups',
-    { preHandler: [...protectedPreHandlers, authorize('backups.create')] },
+    { preHandler: [authenticate, requireVendorBackupPermission] },
     async (request, reply) => {
       const backup = await backupService.createBackup({
         shopId: shopId(request),
@@ -76,7 +89,7 @@ export async function registerBackupRoutes(
 
   app.post(
     '/v1/backups/:id/verify',
-    { preHandler: [...protectedPreHandlers, authorize('backups.create')] },
+    { preHandler: [authenticate, requireVendorBackupPermission] },
     async (request, reply) => {
       const { id } = request.params as { id: string };
       const result = await backupService.verifyBackup(shopId(request), id);

@@ -27,6 +27,15 @@ export const licenseExpiresAtSchema = z
     message: 'License expiry must be a valid ISO-8601 date-time (e.g. 2027-01-31T00:00:00.000Z)',
   });
 
+/** Minimum shape for a password this system CREATES (signup, vendor-created tenants,
+ *  admin-created users). Raised from 6 to 8 characters in SEC-05: six characters is below
+ *  every current baseline, and these accounts are reachable from the public internet.
+ *  `loginSchema.password` deliberately stays `min(1)` — a login must accept whatever an
+ *  older account already has, and rejecting it at the schema would leak which passwords
+ *  are too short while locking existing users out. Length is the only rule enforced here;
+ *  there is no composition or breach check, and hashing is argon2id (password.ts). */
+export const newPasswordSchema = z.string().min(8).max(200);
+
 export const loginSchema = z.object({
   tenantCode: tenantCodeSchema.optional(),
   username: z.string().min(1).max(100),
@@ -42,7 +51,7 @@ export const createTenantSchema = z.object({
   contactPhone: z.string().max(32).optional().nullable(),
   contactEmail: z.string().email().max(255).optional().nullable(),
   adminUsername: z.string().min(1).max(100),
-  adminPassword: z.string().min(6).max(200),
+  adminPassword: newPasswordSchema,
 });
 
 export type CreateTenantInput = z.infer<typeof createTenantSchema>;
@@ -55,7 +64,7 @@ export const signupTenantSchema = z.object({
   tenantCode: tenantCodeSchema,
   displayName: z.string().min(1).max(255),
   adminUsername: z.string().min(1).max(100),
-  adminPassword: z.string().min(6).max(200),
+  adminPassword: newPasswordSchema,
   contactName: z.string().max(255).optional().nullable(),
   contactPhone: z.string().max(32).optional().nullable(),
   contactEmail: z.string().email().max(255).optional().nullable(),
@@ -90,13 +99,13 @@ export type RenewLicenseInput = z.infer<typeof renewLicenseSchema>;
 
 /** Adds an additional login to one of a tenant's shops, from the vendor-admin portal.
  *  roleId is required (no silent default) and further checked server-side against an
- *  explicit allow-list — see ALLOWED_TENANT_USER_ROLE_IDS in tenant-admin-ops.service.ts —
+ *  explicit allow-list — see ASSIGNABLE_SHOP_ROLE_IDS in assignable-roles.ts —
  *  so this schema only guards shape, not which roles are actually assignable. */
 export const createTenantUserSchema = z.object({
   shopId: z.string().min(1),
   username: z.string().min(1).max(100),
   displayName: z.string().min(1).max(255),
-  password: z.string().min(6).max(200),
+  password: newPasswordSchema,
   roleId: z.string().min(1),
   email: z.string().email().max(255).optional().nullable(),
   phone: z.string().max(32).optional().nullable(),
@@ -105,7 +114,7 @@ export const createTenantUserSchema = z.object({
 export type CreateTenantUserInput = z.infer<typeof createTenantUserSchema>;
 
 export const resetTenantUserPasswordSchema = z.object({
-  newPassword: z.string().min(6).max(200),
+  newPassword: newPasswordSchema,
 });
 
 export type ResetTenantUserPasswordInput = z.infer<typeof resetTenantUserPasswordSchema>;
@@ -132,6 +141,8 @@ export const saleItemSchema = z.object({
   quantity: z.number().int().positive(),
   unitPricePaise: paiseSchema.optional(),
   discountPaise: paiseSchema.optional(),
+  /** Pins the sale line to one batch (a shelf-sticker scan). Omitted lines stay on FEFO. */
+  batchId: uuidSchema.optional(),
 });
 
 export const createSaleSchema = z.object({
@@ -177,6 +188,7 @@ export const saleSearchSchema = z.object({
   from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   status: z.enum(['COMPLETED', 'CANCELLED', 'VOID']).optional(),
+  customerId: uuidSchema.optional(),
   page: z.coerce.number().int().positive().default(1),
   pageSize: z.coerce.number().int().positive().max(200).default(25),
 });
@@ -260,6 +272,32 @@ export const createBatchSchema = z
     path: ['sellingPricePaise'],
   });
 
+/** All fields optional (PATCH semantics), deliberately no `quantity` — quantity only ever
+ *  moves through POST /v1/inventory/adjustments (recordStockMovement), never a direct write. */
+export const updateBatchSchema = z
+  .object({
+    batchNumber: z.string().min(1).max(100).optional(),
+    expiryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Must be YYYY-MM-DD').optional(),
+    purchasePricePaise: paiseSchema.optional(),
+    sellingPricePaise: paiseSchema.optional(),
+    mrpPaise: paiseSchema.optional(),
+    unitsPerPack: z.number().int().positive().optional().nullable(),
+    unitSellingPricePaise: paiseSchema.optional().nullable(),
+  })
+  .refine(
+    (data) =>
+      data.sellingPricePaise === undefined ||
+      data.mrpPaise === undefined ||
+      // mrpPaise is stored per base unit (per tablet); sellingPricePaise is whole strip/pack, so
+      // scale mrpPaise up by unitsPerPack before comparing — otherwise a strip's selling price
+      // always looks like it exceeds the per-tablet MRP.
+      data.sellingPricePaise <= data.mrpPaise * (data.unitsPerPack ?? 1),
+    {
+      message: 'sellingPricePaise cannot exceed mrpPaise',
+      path: ['sellingPricePaise'],
+    },
+  );
+
 export const openingStockSchema = z.object({
   productId: uuidSchema,
   quantity: z.number().int().positive(),
@@ -275,9 +313,18 @@ export const adjustmentSchema = z.object({
   notes: z.string().max(500).optional().nullable(),
 });
 
+/** Body of POST /v1/products/label-batches. Assigns a shelf code only to these batches. */
+export const assignLabelBarcodesSchema = z.object({
+  batchIds: z.array(uuidSchema).min(1).max(500),
+});
+
+export type AssignLabelBarcodesInput = z.infer<typeof assignLabelBarcodesSchema>;
+
 export const productSearchSchema = z.object({
   q: z.string().min(1).max(200).optional(),
-  barcode: z.string().min(1).max(100).optional(),
+  // 255 to match phone-scan.routes.ts's scanBodySchema.code — the Phone Scanner relays a code
+  // this long, and the desktop's own re-resolution must not reject what the phone accepted.
+  barcode: z.string().min(1).max(255).optional(),
   limit: z.coerce.number().int().positive().max(100).optional(),
 });
 
@@ -326,10 +373,40 @@ export const salesSummaryReportSchema = z.object({
   to: dateSchema,
 });
 
-export const dashboardAnalyticsSchema = z.object({
-  days: z.coerce.number().int().min(1).max(90).optional(),
-  lowStockThreshold: z.coerce.number().int().min(0).max(1000).optional(),
+export const gstSummaryReportSchema = z.object({
+  from: dateSchema,
+  to: dateSchema,
 });
+
+export const reportExportFormatSchema = z.enum(['json', 'csv', 'pdf']);
+
+const reportFindSchema = z.string().trim().max(100).optional();
+
+/** Product-wise sales and purchase lines share this query. `format` defaults to JSON. */
+export const rangedReportQuerySchema = z.object({
+  from: dateSchema,
+  to: dateSchema,
+  q: reportFindSchema,
+  format: reportExportFormatSchema.optional(),
+});
+
+export const stockReportQuerySchema = z.object({
+  q: reportFindSchema,
+  format: reportExportFormatSchema.optional(),
+});
+
+export const dashboardAnalyticsSchema = z
+  .object({
+    days: z.coerce.number().int().min(1).max(90).optional(),
+    /** Custom period (shop-local days, inclusive). Both or neither; overrides `days`. */
+    from: dateSchema.optional(),
+    to: dateSchema.optional(),
+    lowStockThreshold: z.coerce.number().int().min(0).max(1000).optional(),
+  })
+  .refine((q) => (q.from === undefined) === (q.to === undefined), {
+    message: 'from and to must be given together',
+    path: ['from'],
+  });
 
 /** Pharmacy purchase-invoice line — amounts in rupees (converted to paise at import). */
 export const pharmacyImportLineSchema = z.object({
@@ -374,7 +451,18 @@ export const updatePurchaseInvoiceItemSchema = z
     packSize: z.number().int().positive().max(100000).optional().nullable(),
     baseUnit: purchaseBaseUnitSchema.optional().nullable(),
     sellingPricePaise: paiseSchema.optional().nullable(),
+    /** Per-tablet price. On a STRIP/TABLET review row this is the sale price of one tablet,
+     *  not sale rate divided by pack size. */
+    unitSellingPricePaise: paiseSchema.optional().nullable(),
     parseStatus: purchaseParseStatusSchema.optional(),
+    /** Informational only — never fed into purchaseCostPaise/sellingPricePaise arithmetic. */
+    freeQty: z.number().int().nonnegative().optional().nullable(),
+    scheme: z.string().max(64).optional().nullable(),
+    schemePercent: z.number().nonnegative().max(100).optional().nullable(),
+    discountPercent: z.number().nonnegative().max(100).optional().nullable(),
+    /** Manual-add only: overrides the auto-generated barcode for a NEW-match product.
+     *  Ignored for a MATCHED row, which keeps its existing product's barcode. */
+    barcodeValue: z.string().trim().min(6).max(32).optional().nullable(),
   })
   .superRefine((item, ctx) => {
     if (item.matchStatus === 'MATCHED' && !item.productId) {
@@ -384,13 +472,55 @@ export const updatePurchaseInvoiceItemSchema = z
         path: ['productId'],
       });
     }
+    if (item.sellingPricePaise != null && item.sellingPricePaise > item.mrpPaise) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'sellingPricePaise cannot exceed mrpPaise',
+        path: ['sellingPricePaise'],
+      });
+    }
   });
 
 export const updatePurchaseInvoiceItemsSchema = z.object({
   items: z.array(updatePurchaseInvoiceItemSchema).min(1).max(500),
+  /** Whole-invoice discount; optional so a plain item-only save leaves it untouched. */
+  billDiscountPaise: paiseSchema.optional(),
+  /** "Total printed on the bill" — defaults server-side to grandTotal - billDiscount if omitted. */
+  netAmountPaise: paiseSchema.optional(),
 });
 
 export type UpdatePurchaseInvoiceItemsInput = z.infer<typeof updatePurchaseInvoiceItemsSchema>;
+
+/** Reviewed bill submitted with the original PDF. Nothing is stored until this is accepted. */
+export const confirmPurchaseUploadItemSchema = updatePurchaseInvoiceItemSchema.and(
+  z.object({
+    sNo: z.number().int().positive().max(10000),
+    amountPaise: paiseSchema,
+    taxablePaise: paiseSchema,
+    cgstPaise: paiseSchema,
+    sgstPaise: paiseSchema,
+    totalPaise: paiseSchema,
+  }),
+);
+
+export const confirmPurchaseUploadSchema = z.object({
+  invoice: z.object({
+    billNo: z.string().trim().min(1).max(64),
+    billDate: dateSchema,
+    supplierName: z.string().trim().min(1).max(255),
+    supplierGst: z.string().trim().max(32).optional().nullable(),
+    buyerGst: z.string().trim().max(32).optional().nullable(),
+    grandTotalPaise: paiseSchema,
+    validationWarnings: z.array(z.string().max(500)).max(50).optional(),
+    /** Whole-invoice discount; defaults to 0 when omitted. */
+    billDiscountPaise: paiseSchema.optional(),
+    /** "Total printed on the bill" — defaults to grandTotal - billDiscount when omitted. */
+    netAmountPaise: paiseSchema.optional(),
+  }),
+  items: z.array(confirmPurchaseUploadItemSchema).min(1).max(500),
+});
+
+export type ConfirmPurchaseUploadInput = z.infer<typeof confirmPurchaseUploadSchema>;
 
 // --- Integration settings (app_settings) ------------------------------------
 //
@@ -441,3 +571,71 @@ export const whatsappTestSendSchema = z
   .strict();
 
 export type WhatsappTestSendInput = z.infer<typeof whatsappTestSendSchema>;
+
+const emailAddressSchema = z.string().trim().email().max(254);
+
+/** Daily MD report + the SMTP account that sends it. Verification flags are absent
+ *  on purpose: the server sets them only after a successful test connection or test email. */
+export const emailSettingsPatchSchema = z
+  .object({
+    report_enabled: z.boolean().optional(),
+    report_hour: z.number().int().min(0).max(23).optional(),
+    smtp_host: z.string().trim().min(1).max(255).optional().nullable(),
+    smtp_port: z.number().int().min(1).max(65535).optional(),
+    smtp_secure: z.boolean().optional(),
+    smtp_user: z.string().trim().min(1).max(254).optional().nullable(),
+    smtp_password: z.string().min(1).max(1024).optional().nullable(),
+    from_address: emailAddressSchema.optional().nullable(),
+    from_name: z.string().trim().max(120).optional().nullable(),
+    md_recipient: emailAddressSchema.optional().nullable(),
+  })
+  .strict();
+
+export type EmailSettingsPatchInput = z.infer<typeof emailSettingsPatchSchema>;
+
+/** Register this device as a POS terminal. `pairingCode` claims a slot reserved by "Add POS";
+ *  omitted, the device takes a free slot directly. The code is never a credential. */
+export const registerTerminalSchema = z.object({
+  name: z.string().trim().min(1).max(100).optional(),
+  pairingCode: z.string().trim().min(6).max(16).optional(),
+});
+
+export type RegisterTerminalInput = z.infer<typeof registerTerminalSchema>;
+
+/** Vendor-only. Total entitlement = plan.included_terminals + extraTerminals. */
+export const setTerminalEntitlementSchema = z.object({
+  extraTerminals: z.number().int().min(0).max(1000),
+});
+
+export type SetTerminalEntitlementInput = z.infer<typeof setTerminalEntitlementSchema>;
+
+/** Vendor-only. Total entitlement = plan.included_user_seats + extraUserSeats. Mirrors
+ *  setTerminalEntitlementSchema — user seats and POS terminal seats are independent
+ *  entitlements, never combined into one number. */
+export const setUserSeatEntitlementSchema = z.object({
+  extraUserSeats: z.number().int().min(0).max(1000),
+});
+
+export type SetUserSeatEntitlementInput = z.infer<typeof setUserSeatEntitlementSchema>;
+
+/** Adds an additional login to the CALLER'S OWN shop (self-service, pharmacy-admin path).
+ *  No shopId field — the shop comes from the access token (requireShopId), never the
+ *  request body. roleId is checked server-side against ASSIGNABLE_SHOP_ROLE_IDS
+ *  (assignable-roles.ts), and creation is further capped by the shop's user-seat
+ *  entitlement — see user-seats.service.ts. */
+export const createShopUserSchema = z.object({
+  username: z.string().min(1).max(100),
+  displayName: z.string().min(1).max(255),
+  password: newPasswordSchema,
+  roleId: z.string().min(1),
+  email: z.string().email().max(255).optional().nullable(),
+  phone: z.string().max(32).optional().nullable(),
+});
+
+export type CreateShopUserInput = z.infer<typeof createShopUserSchema>;
+
+export const resetShopUserPasswordSchema = z.object({
+  newPassword: newPasswordSchema,
+});
+
+export type ResetShopUserPasswordInput = z.infer<typeof resetShopUserPasswordSchema>;

@@ -2,14 +2,22 @@ import type {
   DailySalesReport,
   DashboardAnalytics,
   DashboardExpiry,
+  DashboardRange,
   DashboardLowStockItem,
   DashboardRecentSale,
+  GstSlabRow,
+  GstSummaryReport,
   InventoryReport,
   PaymentBreakdown,
+  ProductSalesReport,
+  PurchaseLinesReport,
   ReportsRepository,
   SalesSummaryReport,
+  StockReport,
 } from '@retail-pos/domain-core';
+import { REPORT_ROW_CAP } from '@retail-pos/domain-core';
 import type { PaymentMethod } from '@retail-pos/shared-types';
+import { buildNameLikePattern } from './catalog.repository.js';
 import type { DbClient } from '../connection.js';
 
 /** mysql2 returns BIGINT / DECIMAL aggregates as strings. */
@@ -28,9 +36,29 @@ function sqlInt(value: unknown): number {
  */
 const SHOP_TIME_ZONE = 'Asia/Kolkata';
 
-/** `YYYY-MM-DD` in shop time. `en-CA` formats as ISO, which is why it is used here. */
+/** Shop-local calendar date and hour. `en-CA` dates are `YYYY-MM-DD`. Hour `24` (midnight
+ *  on some engines) is folded back to `0`. This is the clock the daily MD email uses,
+ *  so a report cannot be scheduled off the server process's own zone. */
+export function shopLocalClock(now = new Date()): { date: string; hour: number } {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: SHOP_TIME_ZONE,
+    hour12: false,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+  }).formatToParts(now);
+  const at = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((part) => part.type === type)?.value ?? '';
+  return {
+    date: `${at('year')}-${at('month')}-${at('day')}`,
+    hour: Number(at('hour')) % 24,
+  };
+}
+
+/** `YYYY-MM-DD` in shop time. */
 function shopToday(now = new Date()): string {
-  return now.toLocaleDateString('en-CA', { timeZone: SHOP_TIME_ZONE });
+  return shopLocalClock(now).date;
 }
 
 /** `YYYY-MM-DD` `days` after `date`, both read as plain calendar dates. */
@@ -124,6 +152,21 @@ function localDateExpr(alias: string): string {
   return `DATE_FORMAT(DATE_ADD(STR_TO_DATE(SUBSTRING(${alias}.created_at, 1, 19), '%Y-%m-%dT%H:%i:%s'), INTERVAL ? MINUTE), '%Y-%m-%d')`;
 }
 
+/** `LIKE ? ESCAPE '\\'` clause. A blank find adds nothing. */
+function nameLike(expr: string, q: string | null): { sql: string; params: string[] } {
+  const term = q?.trim() ?? '';
+  if (!term) return { sql: '', params: [] };
+  return {
+    sql: ` AND ${expr} LIKE ? ESCAPE '\\\\'`,
+    params: [buildNameLikePattern(term, 'CONTAINS')],
+  };
+}
+
+function capRows<T>(rows: T[]): { rows: T[]; truncated: boolean } {
+  if (rows.length <= REPORT_ROW_CAP) return { rows, truncated: false };
+  return { rows: rows.slice(0, REPORT_ROW_CAP), truncated: true };
+}
+
 export class SqliteReportsRepository implements ReportsRepository {
   constructor(private readonly db: DbClient) {}
 
@@ -154,6 +197,79 @@ export class SqliteReportsRepository implements ReportsRepository {
       totalPaise: summary.totalPaise,
       averageSalePaise,
       payments,
+    };
+  }
+
+  /**
+   * GST by rate slab over a shop-local day window. Only COMPLETED bills count, so a fully
+   * returned/void bill drops out; a *partial* return leaves its bill COMPLETED and is not
+   * netted (documented gap). Line totals are tax-inclusive: taxable = line total - cgst - sgst.
+   * sale_items is reached through `sales`, which carries the `shop_id` ownership check.
+   */
+  async getGstSummary(shopId: string, from: string, to: string): Promise<GstSummaryReport> {
+    const window = dayWindow(from, to);
+    const rows = await this.db.all<{
+      rate_percent: number;
+      bill_count: number;
+      gross_paise: number;
+      cgst_paise: number;
+      sgst_paise: number;
+    }>(
+      `SELECT ROUND(si.cgst_rate_percent + si.sgst_rate_percent, 2) AS rate_percent,
+              COUNT(DISTINCT s.id) AS bill_count,
+              COALESCE(SUM(si.line_total_paise), 0) AS gross_paise,
+              COALESCE(SUM(si.cgst_paise), 0) AS cgst_paise,
+              COALESCE(SUM(si.sgst_paise), 0) AS sgst_paise
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       WHERE s.shop_id = ? AND s.status = 'COMPLETED'
+         AND s.created_at >= ? AND s.created_at < ?
+       GROUP BY ROUND(si.cgst_rate_percent + si.sgst_rate_percent, 2)
+       ORDER BY rate_percent`,
+      shopId,
+      window.startUtc,
+      window.endUtcExclusive,
+    );
+
+    const slabs: GstSlabRow[] = rows.map((row) => {
+      const grossPaise = sqlInt(row.gross_paise);
+      const cgstPaise = sqlInt(row.cgst_paise);
+      const sgstPaise = sqlInt(row.sgst_paise);
+      return {
+        ratePercent: Number(row.rate_percent),
+        billCount: sqlInt(row.bill_count),
+        grossPaise,
+        taxableValuePaise: grossPaise - cgstPaise - sgstPaise,
+        cgstPaise,
+        sgstPaise,
+        totalTaxPaise: cgstPaise + sgstPaise,
+      };
+    });
+
+    const billRow = await this.db.get<{ bill_count: number }>(
+      `SELECT COUNT(DISTINCT s.id) AS bill_count
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       WHERE s.shop_id = ? AND s.status = 'COMPLETED'
+         AND s.created_at >= ? AND s.created_at < ?`,
+      shopId,
+      window.startUtc,
+      window.endUtcExclusive,
+    );
+
+    const sum = (pick: (row: GstSlabRow) => number) => slabs.reduce((acc, row) => acc + pick(row), 0);
+    return {
+      from,
+      to,
+      slabs,
+      totals: {
+        billCount: sqlInt(billRow?.bill_count),
+        grossPaise: sum((r) => r.grossPaise),
+        taxableValuePaise: sum((r) => r.taxableValuePaise),
+        cgstPaise: sum((r) => r.cgstPaise),
+        sgstPaise: sum((r) => r.sgstPaise),
+        totalTaxPaise: sum((r) => r.totalTaxPaise),
+      },
     };
   }
 
@@ -289,16 +405,135 @@ export class SqliteReportsRepository implements ReportsRepository {
     };
   }
 
+  async getProductSales(shopId: string, from: string, to: string, q: string | null): Promise<ProductSalesReport> {
+    const window = dayWindow(from, to);
+    const name = nameLike('p.name', q);
+    const rows = await this.db.all<{
+      product_name: string;
+      quantity: number;
+      amount_paise: number;
+    }>(
+      `SELECT p.name AS product_name,
+              SUM(si.quantity) AS quantity,
+              COALESCE(SUM(si.line_total_paise), 0) AS amount_paise
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       JOIN products p ON p.id = si.product_id AND p.shop_id = s.shop_id
+       WHERE s.shop_id = ? AND s.status = 'COMPLETED'
+         AND s.created_at >= ? AND s.created_at < ?${name.sql}
+       GROUP BY p.id, p.name
+       ORDER BY p.name
+       LIMIT ?`,
+      shopId,
+      window.startUtc,
+      window.endUtcExclusive,
+      ...name.params,
+      REPORT_ROW_CAP + 1,
+    );
+    const capped = capRows(rows);
+    return {
+      from,
+      to,
+      query: q?.trim() || null,
+      truncated: capped.truncated,
+      rows: capped.rows.map((row) => ({
+        productName: row.product_name,
+        quantity: sqlInt(row.quantity),
+        amountPaise: sqlInt(row.amount_paise),
+      })),
+    };
+  }
+
+  async getPurchaseLines(shopId: string, from: string, to: string, q: string | null): Promise<PurchaseLinesReport> {
+    const productExpr = `COALESCE(NULLIF(pii.product_catalog_name, ''), pii.product_name)`;
+    const name = nameLike(productExpr, q);
+    const rows = await this.db.all<{
+      bill_date: string;
+      bill_no: string;
+      supplier_name: string;
+      product_name: string;
+      batch_no: string;
+      quantity: number;
+      amount_paise: number;
+    }>(
+      `SELECT pi.bill_date, pi.bill_no, pi.supplier_name,
+              ${productExpr} AS product_name,
+              pii.batch_no, pii.quantity, pii.amount_paise
+       FROM purchase_invoice_items pii
+       JOIN purchase_invoices pi ON pi.id = pii.invoice_id
+       WHERE pi.shop_id = ? AND pi.status = 'CONFIRMED'
+         AND pi.bill_date >= ? AND pi.bill_date <= ?${name.sql}
+       ORDER BY pi.bill_date, pi.bill_no, pii.s_no
+       LIMIT ?`,
+      shopId,
+      from,
+      to,
+      ...name.params,
+      REPORT_ROW_CAP + 1,
+    );
+    const capped = capRows(rows);
+    return {
+      from,
+      to,
+      query: q?.trim() || null,
+      truncated: capped.truncated,
+      rows: capped.rows.map((row) => ({
+        billDate: row.bill_date,
+        billNo: row.bill_no,
+        supplierName: row.supplier_name,
+        productName: row.product_name,
+        batchNo: row.batch_no,
+        quantity: sqlInt(row.quantity),
+        amountPaise: sqlInt(row.amount_paise),
+      })),
+    };
+  }
+
+  async getStockReport(shopId: string, q: string | null): Promise<StockReport> {
+    const name = nameLike('p.name', q);
+    const rows = await this.db.all<{
+      product_name: string;
+      batch_number: string;
+      expiry_date: string;
+      quantity: number;
+    }>(
+      `SELECT p.name AS product_name, b.batch_number, b.expiry_date, b.quantity
+       FROM product_batches b
+       JOIN products p ON p.id = b.product_id AND p.shop_id = b.shop_id
+       WHERE b.shop_id = ? AND b.quantity > 0${name.sql}
+       ORDER BY p.name, b.expiry_date, b.batch_number
+       LIMIT ?`,
+      shopId,
+      ...name.params,
+      REPORT_ROW_CAP + 1,
+    );
+    const capped = capRows(rows);
+    return {
+      query: q?.trim() || null,
+      truncated: capped.truncated,
+      rows: capped.rows.map((row) => ({
+        productName: row.product_name,
+        batchNumber: row.batch_number,
+        expiryDate: row.expiry_date,
+        quantity: sqlInt(row.quantity),
+      })),
+    };
+  }
+
   async getDashboardAnalytics(
     shopId: string,
     days: number,
     lowStockThreshold: number,
+    range?: DashboardRange,
   ): Promise<DashboardAnalytics> {
     // The window is `days` shop-local calendar days ending today: `days = 1` is
-    // today alone, `days = 7` is today plus the previous six.
+    // today alone, `days = 7` is today plus the previous six. An explicit `range`
+    // replaces it (and may end in the past); `days` is then derived from it.
     const todayStr = shopToday();
-    const fromStr = addDays(todayStr, -(days - 1));
-    const window = dayWindow(fromStr, todayStr);
+    const fromStr = range ? range.from : addDays(todayStr, -(days - 1));
+    const toStr = range ? range.to : todayStr;
+    const windowDays = range ? daysBetween(range.from, range.to) + 1 : days;
+    const window = dayWindow(fromStr, toStr);
 
     const todaySummary = await this.getDailySales(shopId, todayStr);
     const inventory = await this.getInventoryReport(shopId);
@@ -344,7 +579,7 @@ export class SqliteReportsRepository implements ReportsRepository {
 
     const trendMap = new Map(trendRows.map((row) => [row.sale_date, row]));
     const itemMap = new Map(itemRows.map((row) => [row.sale_date, row.item_count]));
-    const trend = Array.from({ length: days }, (_, index) => {
+    const trend = Array.from({ length: windowDays }, (_, index) => {
       const dateStr = addDays(fromStr, index);
       const row = trendMap.get(dateStr);
       return {

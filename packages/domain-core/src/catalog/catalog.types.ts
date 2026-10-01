@@ -49,12 +49,32 @@ export interface Product {
   gstRatePercent: number;
   hsnCode: string | null;
   packSize: string | null;
+  /** Numeric tablets-per-strip, independent of the display label `packSize`. Null when strip pricing is not set. */
+  unitsPerPack: number | null;
+  /** Per-tablet selling price. May differ from sellingPricePaise / unitsPerPack — only the initial default is derived that way; once edited it is stored independently. */
+  unitSellingPricePaise: Paise | null;
   barcodes: string[];
+  /**
+   * Set only when the lookup matched `product_batches.label_barcode`. The batch fields
+   * on this product are that batch, and a sale of it must send this id so checkout does
+   * not fall through to earliest-expiry. Absent on a normal product-barcode or name hit.
+   */
+  pinnedBatchId?: string;
   medicine?: MedicineDetails;
   /** Earliest-expiry, non-expired batch info — populated for pharmacy products on search/lookup. */
   batchNumber?: string | null;
   expiryDate?: string | null;
   mrpPaise?: Paise | null;
+  /**
+   * Earliest-batch strip/tablet pricing, present only when that batch has a COHERENT set
+   * (unitsPerPack + sellingPricePaise + unitSellingPricePaise all set — see the batch-over-
+   * product resolution rule in docs/BUSINESS_RULES.md). Never mix these with the product-level
+   * unitsPerPack/unitSellingPricePaise fields above — when absent, callers fall back to the
+   * complete product-level set instead, never a partial mix of batch + product fields.
+   */
+  batchSellingPricePaise?: Paise | null;
+  batchUnitsPerPack?: number | null;
+  batchUnitSellingPricePaise?: Paise | null;
   /**
    * Units that checkout can actually sell right now.
    * Pharmacy: sum of non-expired batch quantities. Other products: inventory_balances.
@@ -79,6 +99,10 @@ export interface ProductBatch {
   sellingPricePaise: Paise;
   mrpPaise: Paise;
   quantity: number;
+  /** Numeric tablets-per-strip for this batch. Null when strip pricing is not set. */
+  unitsPerPack: number | null;
+  /** Per-tablet selling price for this batch. See Product.unitSellingPricePaise for the independence rule. */
+  unitSellingPricePaise: Paise | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -101,6 +125,8 @@ export interface CreateProductInput {
   hsnCode?: string | null;
   packSize?: string | null;
   gstRatePercent?: number;
+  unitsPerPack?: number | null;
+  unitSellingPricePaise?: Paise | null;
 }
 
 export interface CreateBatchInput {
@@ -111,6 +137,8 @@ export interface CreateBatchInput {
   sellingPricePaise: Paise;
   mrpPaise: Paise;
   quantity: number;
+  unitsPerPack?: number | null;
+  unitSellingPricePaise?: Paise | null;
 }
 
 export interface PharmacyImportLineInput {
@@ -160,7 +188,16 @@ export interface CatalogRepository {
     patch: Partial<
       Pick<
         Product,
-        'name' | 'sku' | 'categoryId' | 'sellingPricePaise' | 'isActive' | 'gstRatePercent' | 'hsnCode' | 'packSize'
+        | 'name'
+        | 'sku'
+        | 'categoryId'
+        | 'sellingPricePaise'
+        | 'isActive'
+        | 'gstRatePercent'
+        | 'hsnCode'
+        | 'packSize'
+        | 'unitsPerPack'
+        | 'unitSellingPricePaise'
       >
     >,
     updatedAt: string,
@@ -184,4 +221,28 @@ export interface CatalogRepository {
   listBatches(productId: string): Promise<ProductBatch[]>;
   findBatch(id: string): Promise<ProductBatch | null>;
   incrementBatchQuantity(id: string, delta: number, updatedAt: string): Promise<ProductBatch>;
+  /**
+   * Updates a batch's descriptive/pricing fields only — never `quantity`, which moves
+   * exclusively through `recordStockMovement` (see `incrementBatchQuantity`). Returns null
+   * when the batch doesn't exist for that shop/product (a foreign id, never another
+   * pharmacy's batch).
+   */
+  updateBatch(
+    shopId: string,
+    productId: string,
+    batchId: string,
+    patch: Partial<
+      Pick<
+        ProductBatch,
+        | 'batchNumber'
+        | 'expiryDate'
+        | 'purchasePricePaise'
+        | 'sellingPricePaise'
+        | 'mrpPaise'
+        | 'unitsPerPack'
+        | 'unitSellingPricePaise'
+      >
+    >,
+    updatedAt: string,
+  ): Promise<ProductBatch | null>;
 }

@@ -54,7 +54,7 @@ Ordered roughly by what the production checklist and locked-rules documents flag
 - [ ] **Receipt printing** — ESC/POS thermal printer integration from the web POS; not started.
 - [ ] **Cash drawer integration** — pulse via printer kick, dependent on receipt printing work.
 - [ ] **Multi-counter LAN** — terminal registration API, JWT `terminalId` propagation, non-localhost host configuration in shop settings, offline detection/retry UX.
-- [ ] **Customer linking** — `customers` table and `customerId` field exist end-to-end in the schema and sale request, but `SalesService` currently ignores it; no customer create/search UI or API.
+- [x] **Customer linking** — POS quick-add resolves a customer id and `POST /v1/sales` writes it to `sales.customer_id` (shop-verified in the sale transaction); Customers → History lists a customer's bills via `GET /v1/sales?customerId=` (index from migration `033`). Remaining: search-and-pick an existing customer at the till.
 - [ ] **Backup restore API** — `POST /v1/backups/:id/restore` (`backups.restore` permission already seeded and reserved); restore today is a manual documented procedure.
 - [ ] **Docker packaging** — compose stack is in place; harden secrets, TLS, and production image size.
 - [ ] **Price-override permission** — decide on and enforce a dedicated permission (e.g. `sales.price_override`) for client-supplied `unitPricePaise`, per the architecture's stated intent; not currently gated beyond `sales.create`.

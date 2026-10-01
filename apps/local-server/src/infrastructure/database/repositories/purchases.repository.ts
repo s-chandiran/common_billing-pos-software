@@ -33,6 +33,8 @@ type InvoiceRow = {
   cgst_paise: number;
   sgst_paise: number;
   grand_total_paise: number;
+  bill_discount_paise: number;
+  net_amount_paise: number;
   validation_warnings: string | null;
   created_at: string;
   created_by: string;
@@ -54,6 +56,7 @@ type ItemRow = {
   purchase_cost_paise: number | null;
   cost_per_base_unit_paise: number | null;
   selling_price_paise: number | null;
+  unit_selling_price_paise: number | null;
   quantity: number;
   purchase_unit: string | null;
   pack_size: number | null;
@@ -69,6 +72,13 @@ type ItemRow = {
   product_id: string | null;
   match_status: PurchaseMatchStatus;
   parse_status: PurchaseParseStatus;
+  // Manual-add + scheme/discount recording (039). Informational only.
+  free_qty: number | null;
+  scheme: string | null;
+  scheme_percent: number | null;
+  discount_percent: number | null;
+  barcode_value: string | null;
+  is_manual: number;
   // Snapshot of the linked products row (022), taken when product_id is set.
   product_sku: string | null;
   product_category_id: string | null;
@@ -233,38 +243,52 @@ export class PurchasesRepository {
 
   async updateItems(invoiceId: string, patches: ItemPatch[]): Promise<void> {
     await runInTransaction(this.pool, async (tx) => {
-      for (const patch of patches) {
+      await applyItemPatches(tx, invoiceId, patches);
+    });
+  }
+
+  /**
+   * Same as updateItems(), plus brand-new manually-added rows (inserts) and an optional
+   * whole-invoice totals update, all in one transaction — used when the reviewer has added
+   * lines by hand on a saved REVIEW draft.
+   */
+  async addAndUpdateItems(
+    invoiceId: string,
+    inserts: InsertInvoiceItemInput[],
+    patches: ItemPatch[],
+    totals?: { billDiscountPaise: number; netAmountPaise: number },
+  ): Promise<void> {
+    await runInTransaction(this.pool, async (tx) => {
+      if (inserts.length > 0) await insertItemRows(tx, inserts);
+      await applyItemPatches(tx, invoiceId, patches);
+      if (totals) {
         await tx.run(
-          `UPDATE purchase_invoice_items SET
-            product_id = ?, match_status = ?, product_name = ?, hsn_code = ?,
-            batch_no = ?, exp_date = ?, mrp_paise = ?, sale_rate_paise = ?,
-            cgst_percent = ?, sgst_percent = ?,
-            purchase_cost_paise = ?, quantity = ?, purchase_unit = ?, pack_size = ?,
-            base_unit = ?, base_quantity = ?, selling_price_paise = ?, parse_status = ?
-           WHERE id = ? AND invoice_id = ?`,
-          patch.productId,
-          patch.matchStatus,
-          patch.productName,
-          patch.hsnCode,
-          patch.batchNo,
-          patch.expDate,
-          patch.mrpPaise,
-          patch.saleRatePaise,
-          patch.cgstPercent,
-          patch.sgstPercent,
-          patch.purchaseCostPaise,
-          patch.quantity,
-          patch.purchaseUnit,
-          patch.packSize,
-          patch.baseUnit,
-          patch.baseQuantity,
-          patch.sellingPricePaise,
-          patch.parseStatus,
-          patch.id,
+          `UPDATE purchase_invoices SET bill_discount_paise = ?, net_amount_paise = ? WHERE id = ?`,
+          totals.billDiscountPaise,
+          totals.netAmountPaise,
           invoiceId,
         );
-        await applyProductSnapshot(tx, patch.id, patch.productId);
       }
+    });
+  }
+
+  /**
+   * Insert the invoice and its lines, then confirm them, in one transaction.
+   * A failed confirm rolls the invoice back — nothing is left in REVIEW.
+   */
+  async insertAndConfirm(
+    invoice: InsertInvoiceInput,
+    items: InsertInvoiceItemInput[],
+    patches: ItemPatch[],
+    userId: string,
+    confirmedAt: string,
+    confirmItems: ConfirmItemInput[],
+  ): Promise<ConfirmSummary> {
+    return runInTransaction(this.pool, async (tx) => {
+      await insertInvoiceRow(tx, invoice);
+      await insertItemRows(tx, items);
+      await applyItemPatches(tx, invoice.id, patches);
+      return confirmWithin(tx, invoice.shopId, invoice.id, userId, confirmedAt, confirmItems);
     });
   }
 
@@ -275,7 +299,63 @@ export class PurchasesRepository {
     confirmedAt: string,
     items: ConfirmItemInput[],
   ): Promise<ConfirmSummary> {
-    return runInTransaction(this.pool, async (tx) => {
+    return runInTransaction(this.pool, (tx) =>
+      confirmWithin(tx, shopId, invoiceId, userId, confirmedAt, items),
+    );
+  }
+}
+
+async function applyItemPatches(db: DbClient, invoiceId: string, patches: ItemPatch[]): Promise<void> {
+  for (const patch of patches) {
+    await db.run(
+      `UPDATE purchase_invoice_items SET
+        product_id = ?, match_status = ?, product_name = ?, hsn_code = ?,
+        batch_no = ?, exp_date = ?, mrp_paise = ?, sale_rate_paise = ?,
+        cgst_percent = ?, sgst_percent = ?,
+        purchase_cost_paise = ?, quantity = ?, purchase_unit = ?, pack_size = ?,
+        base_unit = ?, base_quantity = ?, selling_price_paise = ?, unit_selling_price_paise = ?,
+        parse_status = ?, free_qty = ?, scheme = ?, scheme_percent = ?, discount_percent = ?,
+        barcode_value = ?
+       WHERE id = ? AND invoice_id = ?`,
+      patch.productId,
+      patch.matchStatus,
+      patch.productName,
+      patch.hsnCode,
+      patch.batchNo,
+      patch.expDate,
+      patch.mrpPaise,
+      patch.saleRatePaise,
+      patch.cgstPercent,
+      patch.sgstPercent,
+      patch.purchaseCostPaise,
+      patch.quantity,
+      patch.purchaseUnit,
+      patch.packSize,
+      patch.baseUnit,
+      patch.baseQuantity,
+      patch.sellingPricePaise,
+      patch.unitSellingPricePaise,
+      patch.parseStatus,
+      patch.freeQty,
+      patch.scheme,
+      patch.schemePercent,
+      patch.discountPercent,
+      patch.barcodeValue,
+      patch.id,
+      invoiceId,
+    );
+    await applyProductSnapshot(db, patch.id, patch.productId);
+  }
+}
+
+async function confirmWithin(
+  tx: DbClient,
+  shopId: string,
+  invoiceId: string,
+  userId: string,
+  confirmedAt: string,
+  items: ConfirmItemInput[],
+): Promise<ConfirmSummary> {
       const invoice = await tx.get<InvoiceRow>(
         'SELECT * FROM purchase_invoices WHERE shop_id = ? AND id = ? FOR UPDATE',
         shopId,
@@ -306,9 +386,22 @@ export class PurchasesRepository {
 
       for (const item of items) {
         let productId = item.productId;
+        // Same bounded-rounding precedent as costPerBase/mrpPerBase below: only the initial
+        // default is derived this way. Once a reviewer has typed an explicit Tablet Price,
+        // item.unitSellingPricePaise carries that value and this division never runs again.
+        const unitSellingPrice =
+          item.unitSellingPricePaise ?? Math.round(item.sellingPricePaise / item.packSize);
         if (item.matchStatus === 'NEW') {
           productId = crypto.randomUUID();
-          const barcode = generateEan13(usedBarcodes);
+          let barcode: string;
+          if (item.barcodeValue) {
+            if (usedBarcodes.has(item.barcodeValue)) {
+              throw new Error(`VALIDATION_ERROR:Barcode ${item.barcodeValue} is already in use`);
+            }
+            barcode = item.barcodeValue;
+          } else {
+            barcode = generateEan13(usedBarcodes);
+          }
           usedBarcodes.add(barcode);
           const sku = generateSku(usedSkus);
           usedSkus.add(sku);
@@ -317,8 +410,9 @@ export class PurchasesRepository {
           await tx.run(
             `INSERT INTO products (
               id, shop_id, category_id, name, sku, selling_price_paise, is_active, is_pharmacy,
-              gst_rate_percent, hsn_code, pack_size, created_at, updated_at
-            ) VALUES (?, ?, NULL, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?)`,
+              gst_rate_percent, hsn_code, pack_size, units_per_pack, unit_selling_price_paise,
+              created_at, updated_at
+            ) VALUES (?, ?, NULL, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?)`,
             productId,
             shopId,
             item.productName,
@@ -327,6 +421,8 @@ export class PurchasesRepository {
             gstRate,
             item.hsnCode,
             packLabel,
+            item.packSize,
+            unitSellingPrice,
             confirmedAt,
             confirmedAt,
           );
@@ -355,13 +451,37 @@ export class PurchasesRepository {
         if (!productId) throw new Error('VALIDATION_ERROR:product is required');
 
         // Bounded rounding (≤0.5 paise per base unit), not float drift: a per-unit paise value
-        // can't always divide the pack cost exactly. `purchase_invoice_items.purchase_cost_paise`
-        // (below) keeps the exact, authoritative pack-level amount — treat that column, not
-        // cost_per_base_unit_paise * base_quantity, as the source of truth for invoice totals
-        // and financial reconciliation.
-        const costPerBase = Math.round(item.purchaseCostPaise / item.packSize);
-        const mrpPerBase = Math.round(item.mrpPaise / item.packSize);
+        // can't always divide the line amount exactly. `purchase_invoice_items.purchase_cost_paise`
+        // and `amount_paise` stay the imported figures — never rebuild the line total from
+        // cost_per_base_unit_paise * base_quantity.
         const baseQuantity = item.quantity * item.packSize;
+        const stripToTablet = item.purchaseUnit === 'STRIP' && item.baseUnit === 'TABLET';
+        const costPerBase = stripToTablet
+          ? Math.round(item.amountPaise / baseQuantity)
+          : Math.round(item.purchaseCostPaise / item.packSize);
+        const mrpPerBase = Math.round(item.mrpPaise / item.packSize);
+
+        // Existing products (MATCHED rows) may predate strip pricing — keep their
+        // units_per_pack/unit_selling_price_paise in step with this invoice's review values.
+        // Strip rows also store the whole-strip selling price (tablet price × tablets per strip).
+        if (item.matchStatus === 'MATCHED') {
+          if (stripToTablet) {
+            await tx.run(
+              `UPDATE products SET selling_price_paise = ?, units_per_pack = ?, unit_selling_price_paise = ? WHERE id = ?`,
+              item.sellingPricePaise,
+              item.packSize,
+              unitSellingPrice,
+              productId,
+            );
+          } else {
+            await tx.run(
+              `UPDATE products SET units_per_pack = ?, unit_selling_price_paise = ? WHERE id = ?`,
+              item.packSize,
+              unitSellingPrice,
+              productId,
+            );
+          }
+        }
 
         const existingBatch = await tx.get<{ id: string }>(
           `SELECT id FROM product_batches
@@ -376,11 +496,14 @@ export class PurchasesRepository {
           batchId = existingBatch.id;
           await tx.run(
             `UPDATE product_batches
-             SET purchase_price_paise = ?, selling_price_paise = ?, mrp_paise = ?, updated_at = ?
+             SET purchase_price_paise = ?, selling_price_paise = ?, mrp_paise = ?,
+                 units_per_pack = ?, unit_selling_price_paise = ?, updated_at = ?
              WHERE id = ?`,
             costPerBase,
             item.sellingPricePaise,
             mrpPerBase,
+            item.packSize,
+            unitSellingPrice,
             confirmedAt,
             batchId,
           );
@@ -390,8 +513,9 @@ export class PurchasesRepository {
           await tx.run(
             `INSERT INTO product_batches (
               id, shop_id, product_id, batch_number, expiry_date,
-              purchase_price_paise, selling_price_paise, mrp_paise, quantity, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+              purchase_price_paise, selling_price_paise, mrp_paise, quantity,
+              units_per_pack, unit_selling_price_paise, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
             batchId,
             shopId,
             productId,
@@ -400,6 +524,8 @@ export class PurchasesRepository {
             costPerBase,
             item.sellingPricePaise,
             mrpPerBase,
+            item.packSize,
+            unitSellingPrice,
             confirmedAt,
             confirmedAt,
           );
@@ -422,13 +548,14 @@ export class PurchasesRepository {
         await tx.run(
           `UPDATE purchase_invoice_items
            SET product_id = ?, cost_per_base_unit_paise = ?, base_quantity = ?,
-               selling_price_paise = ?, purchase_cost_paise = ?
+               selling_price_paise = ?, purchase_cost_paise = ?, unit_selling_price_paise = ?
            WHERE id = ?`,
           productId,
           costPerBase,
           baseQuantity,
           item.sellingPricePaise,
           item.purchaseCostPaise,
+          unitSellingPrice,
           item.id,
         );
 
@@ -461,9 +588,7 @@ export class PurchasesRepository {
         metadata: { productsCreated, batchesCreated, batchesUpdated },
       });
 
-      return { productsCreated, batchesCreated, batchesUpdated };
-    });
-  }
+  return { productsCreated, batchesCreated, batchesUpdated };
 }
 
 async function insertInvoiceRow(db: DbClient, input: InsertInvoiceInput): Promise<void> {
@@ -472,8 +597,9 @@ async function insertInvoiceRow(db: DbClient, input: InsertInvoiceInput): Promis
       `INSERT INTO purchase_invoices (
         id, shop_id, bill_no, bill_date, supplier_name, supplier_gst, buyer_gst,
         file_name, file_path, status, total_items, subtotal_paise, cgst_paise, sgst_paise,
-        grand_total_paise, validation_warnings, created_at, created_by, failed_reason
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        grand_total_paise, bill_discount_paise, net_amount_paise, validation_warnings,
+        created_at, created_by, failed_reason
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       input.id,
       input.shopId,
       input.billNo,
@@ -489,6 +615,8 @@ async function insertInvoiceRow(db: DbClient, input: InsertInvoiceInput): Promis
       input.cgstPaise,
       input.sgstPaise,
       input.grandTotalPaise,
+      input.billDiscountPaise,
+      input.netAmountPaise,
       input.validationWarnings.length > 0 ? JSON.stringify(input.validationWarnings) : null,
       input.createdAt,
       input.createdBy,
@@ -509,8 +637,9 @@ async function insertItemRows(db: DbClient, items: InsertInvoiceItemInput[]): Pr
         id, invoice_id, s_no, hsn_code, product_name, batch_no, exp_date,
         mrp_paise, sale_rate_paise, purchase_cost_paise, quantity,
         amount_paise, taxable_paise, cgst_percent, cgst_paise, sgst_percent, sgst_paise,
-        total_paise, product_id, match_status, parse_status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        total_paise, product_id, match_status, parse_status,
+        free_qty, scheme, scheme_percent, discount_percent, barcode_value, is_manual
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       item.id,
       item.invoiceId,
       item.sNo,
@@ -532,6 +661,12 @@ async function insertItemRows(db: DbClient, items: InsertInvoiceItemInput[]): Pr
       item.productId,
       item.matchStatus,
       item.parseStatus,
+      item.freeQty,
+      item.scheme,
+      item.schemePercent,
+      item.discountPercent,
+      item.barcodeValue,
+      item.isManual ? 1 : 0,
     );
     await applyProductSnapshot(db, item.id, item.productId);
   }
@@ -564,6 +699,8 @@ function mapInvoice(row: InvoiceRow): PurchaseInvoiceRecord {
     cgstPaise: Number(row.cgst_paise),
     sgstPaise: Number(row.sgst_paise),
     grandTotalPaise: Number(row.grand_total_paise),
+    billDiscountPaise: Number(row.bill_discount_paise),
+    netAmountPaise: Number(row.net_amount_paise),
     validationWarnings,
     createdAt: row.created_at,
     createdBy: row.created_by,
@@ -588,6 +725,8 @@ function mapItem(row: ItemRow): PurchaseInvoiceItemRecord {
     costPerBaseUnitPaise:
       row.cost_per_base_unit_paise == null ? null : Number(row.cost_per_base_unit_paise),
     sellingPricePaise: row.selling_price_paise == null ? null : Number(row.selling_price_paise),
+    unitSellingPricePaise:
+      row.unit_selling_price_paise == null ? null : Number(row.unit_selling_price_paise),
     quantity: row.quantity,
     purchaseUnit: row.purchase_unit,
     packSize: row.pack_size,
@@ -603,6 +742,12 @@ function mapItem(row: ItemRow): PurchaseInvoiceItemRecord {
     productId: row.product_id,
     matchStatus: row.match_status,
     parseStatus: row.parse_status,
+    freeQty: row.free_qty,
+    scheme: row.scheme,
+    schemePercent: row.scheme_percent == null ? null : Number(row.scheme_percent),
+    discountPercent: row.discount_percent == null ? null : Number(row.discount_percent),
+    barcodeValue: row.barcode_value,
+    isManual: row.is_manual === 1,
     productSku: row.product_sku,
     productCategoryId: row.product_category_id,
     productSellingPricePaise:

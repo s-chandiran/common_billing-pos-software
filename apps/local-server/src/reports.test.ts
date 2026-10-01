@@ -9,6 +9,7 @@ describe('reports vertical slice', () => {
   let db: Awaited<ReturnType<typeof buildApp>>['db'];
   let tempDir: string;
   let accessToken: string;
+  let terminalKey: string;
 
   /** The same shop-local calendar day the reports repository buckets by. */
   const shopToday = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
@@ -31,6 +32,14 @@ describe('reports vertical slice', () => {
       payload: { username: 'admin', password: 'admin123' },
     });
     accessToken = login.json().data.accessToken;
+
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/v1/terminals/register',
+      headers: { authorization: `Bearer ${accessToken}` },
+      payload: {},
+    });
+    terminalKey = reg.json().data.deviceKey;
   });
 
   afterAll(async () => {
@@ -38,7 +47,7 @@ describe('reports vertical slice', () => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  const authHeaders = () => ({ authorization: `Bearer ${accessToken}` });
+  const authHeaders = () => ({ authorization: `Bearer ${accessToken}`, 'x-terminal-key': terminalKey });
   // Reports bucket by shop-local calendar day, so the UTC date is the wrong question
   // to ask them between 18:30 and 24:00 UTC.
   const today = shopToday();
@@ -262,5 +271,185 @@ describe('reports vertical slice', () => {
     // Still counted: the early-morning bill belongs to today in shop time.
     expect(after.trend[0].saleCount).toBe(before.trend[0].saleCount);
     expect(after.trend[0].revenuePaise).toBe(before.trend[0].revenuePaise);
+  });
+
+  describe('gst summary', () => {
+    // A date no other suite writes to: the suites share one MySQL database and run
+    // concurrently, so a delta over "today" would be flaky. Only this test touches 2020-03-15.
+    const isolatedDay = '2020-03-15';
+    const isolatedCreatedAt = '2020-03-15T06:00:00.000Z';
+
+    const gstSummary = async (from: string, to: string) => {
+      const res = await app.inject({
+        method: 'GET',
+        url: `/v1/reports/gst-summary?from=${from}&to=${to}`,
+        headers: authHeaders(),
+      });
+      expect(res.statusCode).toBe(200);
+      return res.json().data as {
+        slabs: Array<{
+          ratePercent: number;
+          billCount: number;
+          grossPaise: number;
+          taxableValuePaise: number;
+          cgstPaise: number;
+          sgstPaise: number;
+          totalTaxPaise: number;
+        }>;
+        totals: { billCount: number; grossPaise: number; taxableValuePaise: number; totalTaxPaise: number };
+      };
+    };
+
+    async function createPharmacySale(pricePaise: number, gstRatePercent = 5) {
+      const productRes = await app.inject({
+        method: 'POST',
+        url: '/v1/products',
+        headers: authHeaders(),
+        payload: { name: `Gst Med ${crypto.randomUUID().slice(0, 6)}`, sellingPricePaise: pricePaise, isPharmacy: true, gstRatePercent },
+      });
+      const productId = productRes.json().data.id;
+      const batchRes = await app.inject({
+        method: 'POST',
+        url: `/v1/products/${productId}/batches`,
+        headers: authHeaders(),
+        payload: {
+          batchNumber: 'GST-1',
+          expiryDate: '2099-12-31',
+          purchasePricePaise: 500,
+          sellingPricePaise: pricePaise,
+          mrpPaise: pricePaise,
+          quantity: 0,
+        },
+      });
+      await app.inject({
+        method: 'POST',
+        url: '/v1/inventory/opening-stock',
+        headers: authHeaders(),
+        payload: { productId, quantity: 5, batchId: batchRes.json().data.id },
+      });
+      const saleRes = await app.inject({
+        method: 'POST',
+        url: '/v1/sales',
+        headers: authHeaders(),
+        payload: {
+          clientTransactionId: crypto.randomUUID(),
+          items: [{ productId, quantity: 1 }],
+          payments: [{ method: 'CASH', amountPaise: pricePaise }],
+        },
+      });
+      expect(saleRes.statusCode).toBe(201);
+      return saleRes.json().data.id as string;
+    }
+
+    it('splits a tax-inclusive bill into taxable value + CGST + SGST in its rate slab', async () => {
+      const before = await gstSummary(isolatedDay, isolatedDay);
+      const slab5 = (r: typeof before) => r.slabs.find((x) => x.ratePercent === 5);
+
+      // 1050 paise at 5% inclusive: taxable 1000, CGST 25, SGST 25.
+      const pharmacySaleId = await createPharmacySale(1050);
+      await db.db.run('UPDATE sales SET created_at = ? WHERE id = ?', isolatedCreatedAt, pharmacySaleId);
+      // Different rates on the same day land in their own slabs: 12% (1120 -> taxable 1000,
+      // CGST 60, SGST 60) and 0% (no tax, taxable == gross).
+      const twelveId = await createPharmacySale(1120, 12);
+      await db.db.run('UPDATE sales SET created_at = ? WHERE id = ?', isolatedCreatedAt, twelveId);
+      const zeroId = await createPharmacySale(900, 0);
+      await db.db.run('UPDATE sales SET created_at = ? WHERE id = ?', isolatedCreatedAt, zeroId);
+
+      const after = await gstSummary(isolatedDay, isolatedDay);
+
+      expect((slab5(after)?.grossPaise ?? 0) - (slab5(before)?.grossPaise ?? 0)).toBe(1050);
+      expect((slab5(after)?.taxableValuePaise ?? 0) - (slab5(before)?.taxableValuePaise ?? 0)).toBe(1000);
+      expect((slab5(after)?.cgstPaise ?? 0) - (slab5(before)?.cgstPaise ?? 0)).toBe(25);
+      expect((slab5(after)?.sgstPaise ?? 0) - (slab5(before)?.sgstPaise ?? 0)).toBe(25);
+      expect((slab5(after)?.billCount ?? 0) - (slab5(before)?.billCount ?? 0)).toBe(1);
+
+      const twelve = after.slabs.find((x) => x.ratePercent === 12);
+      expect(twelve).toBeDefined();
+      expect(twelve!.grossPaise).toBeGreaterThanOrEqual(1120);
+      expect(twelve!.cgstPaise).toBe(twelve!.sgstPaise);
+
+      const zero = after.slabs.find((x) => x.ratePercent === 0);
+      expect(zero).toBeDefined();
+      expect(zero!.totalTaxPaise).toBe(0);
+      expect(zero!.taxableValuePaise).toBe(zero!.grossPaise);
+      expect(after.slabs.map((x) => x.ratePercent)).toEqual([...after.slabs.map((x) => x.ratePercent)].sort((a, b) => a - b));
+
+      // Every slab reconciles, and the totals row is the sum of the slabs.
+      for (const slab of after.slabs) {
+        expect(slab.taxableValuePaise + slab.cgstPaise + slab.sgstPaise).toBe(slab.grossPaise);
+        expect(slab.totalTaxPaise).toBe(slab.cgstPaise + slab.sgstPaise);
+      }
+      expect(after.totals.grossPaise).toBe(after.slabs.reduce((n, s) => n + s.grossPaise, 0));
+      expect(after.totals.totalTaxPaise).toBe(after.slabs.reduce((n, s) => n + s.totalTaxPaise, 0));
+      // Distinct bills, not the sum of per-slab counts: a bill with mixed rates counts once.
+      expect(after.totals.billCount).toBeLessThanOrEqual(after.slabs.reduce((n, s) => n + s.billCount, 0));
+    });
+
+    it('leaves out a bill that was fully returned or voided', async () => {
+      const before = await gstSummary(isolatedDay, isolatedDay);
+      const saleId = await createPharmacySale(2100);
+      await db.db.run('UPDATE sales SET created_at = ?, status = ? WHERE id = ?', isolatedCreatedAt, 'VOID', saleId);
+
+      const after = await gstSummary(isolatedDay, isolatedDay);
+      expect(after.totals.grossPaise).toBe(before.totals.grossPaise);
+      expect(after.totals.billCount).toBe(before.totals.billCount);
+    });
+
+    it('returns empty slabs and zero totals for a period with no bills', async () => {
+      const report = await gstSummary('2019-01-01', '2019-01-31');
+      expect(report.slabs).toEqual([]);
+      expect(report.totals.billCount).toBe(0);
+      expect(report.totals.grossPaise).toBe(0);
+    });
+
+    it('rejects an inverted range and a malformed date', async () => {
+      const inverted = await app.inject({
+        method: 'GET',
+        url: '/v1/reports/gst-summary?from=2026-08-30&to=2026-08-01',
+        headers: authHeaders(),
+      });
+      expect(inverted.statusCode).toBe(400);
+
+      const malformed = await app.inject({
+        method: 'GET',
+        url: '/v1/reports/gst-summary?from=nope&to=2026-08-01',
+        headers: authHeaders(),
+      });
+      expect(malformed.statusCode).toBeGreaterThanOrEqual(400);
+      expect(malformed.statusCode).toBeLessThan(500);
+    });
+  });
+
+  describe('dashboard custom range', () => {
+    const get = (query: string) =>
+      app.inject({ method: 'GET', url: `/v1/reports/dashboard${query}`, headers: authHeaders() });
+
+    it('returns exactly the requested past days, zero-filled and consecutive', async () => {
+      const res = await get('?from=2020-03-14&to=2020-03-16');
+      expect(res.statusCode).toBe(200);
+      const { trend } = res.json().data;
+      expect(trend.map((p: { date: string }) => p.date)).toEqual(['2020-03-14', '2020-03-15', '2020-03-16']);
+      for (const point of trend) {
+        expect(point.saleCount).toBeGreaterThanOrEqual(0);
+        if (point.saleCount === 0) expect(point.revenuePaise).toBe(0);
+      }
+    });
+
+    it('a custom range overrides days', async () => {
+      const res = await get('?days=30&from=2020-03-15&to=2020-03-15');
+      expect(res.statusCode).toBe(200);
+      expect(res.json().data.trend).toHaveLength(1);
+    });
+
+    it('rejects a half-given, inverted, or over-long range', async () => {
+      expect((await get('?from=2020-03-14')).statusCode).toBe(400);
+      expect((await get('?from=2020-03-16&to=2020-03-14')).statusCode).toBe(400);
+      expect((await get('?from=2020-01-01&to=2020-06-01')).statusCode).toBe(400);
+    });
+
+    it('accepts exactly 90 days and rejects 91', async () => {
+      expect((await get('?from=2020-01-01&to=2020-03-30')).statusCode).toBe(200);
+      expect((await get('?from=2020-01-01&to=2020-03-31')).statusCode).toBe(400);
+    });
   });
 });

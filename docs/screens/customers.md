@@ -9,7 +9,9 @@ placeholder that previously sat on this nav entry.
 
 - `AppView = 'customers'`. Sidebar entry **Customers**, shown with `customers.view`
   ([AppShell.tsx:168](../../apps/web/src/components/AppShell.tsx:168)).
-- Self-contained; nothing on it navigates to another screen.
+- Does not navigate to another screen. The row **History** button opens a modal
+  ([CustomerHistoryModal.tsx](../../apps/web/src/components/CustomerHistoryModal.tsx)); clicking a
+  bill number inside it stacks the shared read-only `SaleDetailModal` on top.
 
 ## Permissions
 
@@ -17,12 +19,15 @@ placeholder that previously sat on this nav entry.
 | --- | --- | --- |
 | See the directory | `customers.view` → nav gate | `authorize('customers.view')` on `GET /v1/customers` and `/v1/customers/:id` |
 | Add / edit / remove | `customers.create` → `canWrite` | `authorize('customers.create')` on `POST`, `PATCH`, `DELETE` |
+| Purchase history | `sales.view` → `canViewHistory` | `authorize('sales.view')` on `GET /v1/sales?customerId=` and `GET /v1/sales/:id` |
 
-Seeded roles: `CASHIER` holds both `customers.create` and `customers.view`; `SUPER_ADMIN` holds
-`*`; `INVENTORY_MANAGER` holds neither, so the nav entry does not appear for them.
+Seeded roles: `CASHIER` holds `customers.create`, `customers.view` and `sales.view`; `SUPER_ADMIN`
+holds `*`; `INVENTORY_MANAGER` holds neither customer permission, so the nav entry does not appear
+for them.
 
 Without `customers.create` the page renders *"Your role can view customers but cannot add or edit
-them."*, hides **Add customer**, and drops the Actions column entirely.
+them."* and hides **Add customer** and the ✎/🗑 buttons. The Actions column is shown when the user
+has `customers.create` **or** `sales.view`, and dropped only when they have neither.
 
 ## Data flow
 
@@ -32,6 +37,8 @@ them."*, hides **Add customer**, and drops the Actions column entirely.
 | Add customer | `POST /v1/customers` → 201 |
 | Save changes | `PATCH /v1/customers/:id` |
 | Remove | `DELETE /v1/customers/:id` |
+| History (open, or change page) | `GET /v1/sales?customerId=<id>&page=&pageSize=20` |
+| Click a bill in History | `GET /v1/sales/:id` (via `SaleDetailModal`) |
 
 All four go through the new client functions in
 [pos-api.ts](../../apps/web/src/api/pos-api.ts). Every mutation is followed by a `refresh()` that
@@ -47,10 +54,26 @@ Backend chain: [customers.routes.ts](../../apps/local-server/src/routes/customer
 - Header: title, subtitle, and — with `customers.create` — **Add customer**.
 - Search panel: one input matching name, phone or email.
 - Feedback: red error line and green status line (`Added X` / `Updated X` / `Removed X`).
-- **Directory (N)** table: Name, Phone, Gender, Email, Age, Address, Actions (edit ✎ / remove 🗑).
-  Null fields render as `—`; gender renders as Male/Female/Other.
+- **Directory (N)** table: Name, Phone, then Gender, Email, Age and Address only when at least
+  one customer in the current result has that field, then Actions (**History** / edit ✎ / remove
+  🗑). A directory of name-and-phone walk-ins therefore does not show a row of dashes. The table
+  uses `.customers-table`, with Name at 40% of the width when every column is present; hidden
+  columns leave that share for Name. Phone, gender and age stay narrow; email and address wrap.
+  It does not use `.catalog-table` (that class is sized for the Inventory product grid and was
+  pinning Name at 3%). Hover or keyboard focus on each action shows a tooltip immediately
+  (Purchase history, Edit customer, Remove customer) via `TooltipButton`. A blank cell in a
+  column that is shown renders `—`; gender renders as Male/Female/Other.
+- **Below 900px** the same table becomes one card per customer (`.table-card-mobile`). The name is
+  the card title. Gender, email, age and address rows are omitted when they are empty, so a
+  walk-in with only a name and phone is not a stack of dashes. **Add customer** stretches to the
+  full header width. The Add/Edit modal and the purchase-history list scroll inside the viewport;
+  history bills use the same card layout.
+- **Purchase history** modal: customer name, phone and bill count, then a table of Bill No. (click
+  to open detail), Date, Items, Payment, Total, Status (`CANCELLED` shown as "Returned", same as the
+  Sales screen), newest first, 20 per page with Previous/Next.
 - One modal serves both **Add customer** and **Edit customer**: Name (required), Phone (required),
-  Gender (optional select — Male/Female/Other), Email, Age, Address.
+  Gender and Age side by side (stacked under 520px), then Email and Address. Gender is an optional
+  select — Male/Female/Other.
 
 ## Business rules and behaviour
 
@@ -93,6 +116,12 @@ Backend chain: [customers.routes.ts](../../apps/local-server/src/routes/customer
   ([customers.repository.ts:22](../../apps/local-server/src/infrastructure/database/repositories/customers.repository.ts:22)),
   ordered by name.
 - Writes are gated on **`customers.create`, not a `customers.update` permission** — see gaps.
+- **Purchase history is the set of sales whose `sales.customer_id` is this customer.** The link is
+  written by POS Checkout when a name + phone is entered (see [pos-checkout.md](./pos-checkout.md));
+  `createSaleAtomic()` rejects a `customerId` that is not an **active** customer of the caller's
+  shop with `404 Customer not found`, inside the sale transaction. The history query is the Sales
+  screen's own `listSales()` with a `customerId` filter, still anchored on `s.shop_id = ?`, and is
+  served by `idx_sales_shop_customer` (migration `033`). History includes returned and void bills.
 
 ## Edge cases
 
@@ -112,17 +141,21 @@ Backend chain: [customers.routes.ts](../../apps/local-server/src/routes/customer
 ## Known gaps
 
 - **No `customers.update` permission.** Add, edit and remove all require `customers.create`.
-  `seed.ts` inserts permission codes only when the `roles` table is empty, so adding a new code
-  would never reach an existing database's `CASHIER` role — granting it properly needs a data
-  migration (insert into `permissions` + `role_permissions`), which was left out of this slice.
+  Adding one now means the standard three-part change — a code in `ALL_PERMISSIONS`, a grant in
+  `ROLES`, **and** an idempotent `NOT EXISTS` migration for databases that already exist (the
+  seed only runs on demand). `seedRbac()` itself is per-row idempotent these days, so the old
+  reason given here — that the whole roles block was skipped unless `roles` was empty — no
+  longer applies; the migration is still required.
   Documented at [customers.routes.ts:18](../../apps/local-server/src/routes/customers.routes.ts:18).
-- **Customers are not attached to sales yet.** `sales.customer_id` and `createSaleSchema.customerId`
-  both exist, but `SalesService` still ignores the field. POS Checkout now has a name+phone
-  quick-add (see [pos-checkout.md](./pos-checkout.md)) that inserts into this same table, but it
-  never sends `customerId` on the sale — so a sale and a customer created for it are not linked in
-  the database, only by coincidence of the same phone/session. That linking was scoped out of this
-  slice deliberately.
-- **No purchase history** per customer, for the same reason: there would be nothing to show.
+- **Bills from before customer linking have no history.** Sales created before this change were
+  written with `customer_id = NULL` *and* no `patient_name`/`patient_phone` (POS never sent them),
+  so there is nothing to backfill from — those customers show "No bills linked" until their next
+  bill.
+- **History has no lifetime total / spend summary** — only the bill count. A correct "total spent"
+  would need to net returns and exclude voids, and was left out rather than shown wrong.
+- **A soft-deleted customer cannot be billed.** POS quick-add searches active customers only, so
+  re-entering a removed customer's phone tries to create a new row; that succeeds (the duplicate
+  check is active-only), giving the phone a second, separate history.
 - No way to view or restore a soft-deleted customer (`?includeInactive=true` exists, unused).
 - No pagination or sort in the UI — it renders whatever the 200-row default returns.
 - No merge for duplicates created before the phone check, or for duplicates that differ by phone.

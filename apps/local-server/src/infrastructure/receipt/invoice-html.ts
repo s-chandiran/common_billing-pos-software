@@ -129,11 +129,9 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
           <td class="c">${esc(amount(item.sgstPaise))}</td>
           <td class="c">${esc(amount(item.lineTotalPaise))}</td>
         </tr>`;
-        // <tr class="batch-row">
-        //   <td colspan="10">Batch: ${esc(item.batchNumber ?? '-')}    Exp: ${esc(
-        //     item.expiryDate ?? '-',
-        //   )}</td>
-        // </tr>`;
+        //  <tr class="batch-row">
+        //   <td colspan="10">Batch: ${esc(item.batchNumber ?? '-')}    Exp: ${esc(item.expiryDate ?? '-')}</td>
+        //  </tr>`;
     })
     .join('');
 
@@ -253,24 +251,24 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
 
   <table class="items">
     <colgroup>
+      <col style="width:2.5%" />
       <col style="" />
-      <col style="width:30%" />
-      <col  />
-      <col style="" />
-      <col  />
-      <col style="" />
-      <col  />
-      <col style="" />
-      <col  />
-      <col  />
+      <col style="width:7.5%" />
+      <col style="width:3.5%" />
+      <col style="width:7.5%" />
+      <col style="width:4%" />
+      <col style="width:6.5%" />
+      <col style="width:4%" />
+      <col style="width:6.5%" />
+      <col style="width:8%" />
     </colgroup>
     <thead>
       <tr>
-        <th>S No</th>
-        <th class="name">Medicine Name</th>
+        <th>#</th>
+        <th class="name">Product Name</th>
         <th>MRP</th>
         <th>Qty</th>
-        <th>Price Per Strip</th>
+        <th>Price/Strip</th>
         <th>CGST %</th>
         <th>CGST Amt</th>
         <th>SGST %</th>

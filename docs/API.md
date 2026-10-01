@@ -38,10 +38,33 @@ pharmacy is therefore indistinguishable from one that does not exist: those rout
 
 | Method | Path | Auth | Body / Query | Notes |
 |--------|------|------|---------------|-------|
-| POST | `/v1/auth/login` | Public | `{ tenantCode?, username, password }` (`loginSchema`) | Returns `{ accessToken, refreshToken, expiresInSeconds, user, tenant, shop, terminal, licenseWarning? }` via `AuthService.login` |
-| POST | `/v1/auth/signup` | Public | `{ tenantCode, displayName, adminUsername, adminPassword, contactName?, contactPhone?, contactEmail? }` (`signupTenantSchema`) | Self-service pharmacy signup — provisions a new tenant + shop + terminal + admin user + 14-day `TRIAL` license via `createTenant()`, then logs the new admin straight in. Returns the same shape as `/v1/auth/login`. `409 CONFLICT` if `tenantCode` is taken. Rate-limited 5/15min, keyed by `ip:tenantCode`. Unverified — no email/OTP check; `contactPhone`/`contactEmail` are stored on `tenants` only, never on `users`. See `docs/screens/signup.md`. |
-| POST | `/v1/auth/refresh` | Public | `{ refreshToken }` | Looks up session by hashed token, rejects if revoked/expired, issues new access token |
-| POST | `/v1/auth/logout` | Public (requires refresh token) | `{ refreshToken }` | Revokes the session; returns `{ loggedOut: true }` |
+| POST | `/v1/auth/login` | Public | `{ tenantCode?, username, password }` (`loginSchema`) | Returns `{ accessToken, refreshToken, expiresInSeconds, user, tenant, shop, terminal, licenseWarning?, license? }` via `AuthService.login`. `license` (`{ planCode, planName, expiresAt }`) is present for a VALID or GRACE license alike — it backs the web app's top-nav plan badge — and is omitted for the SYSTEM tenant or when `LICENSE_ENFORCEMENT_DISABLED` skips the license lookup entirely. `licenseWarning` only exists in the GRACE state. |
+| POST | `/v1/auth/signup` | Public | `{ tenantCode, displayName, adminUsername, adminPassword, contactName?, contactPhone?, contactEmail? }` (`signupTenantSchema`) | Self-service pharmacy signup — provisions a new tenant + shop + terminal + admin user + 14-day `TRIAL` license via `createTenant()`, then logs the new admin straight in. Returns the same shape as `/v1/auth/login`. `409 CONFLICT` if `tenantCode` is taken. Rate-limited 5/15min, keyed by **client IP alone** — `tenantCode` is caller-chosen, and including it let one script rotate it for unlimited buckets and therefore unlimited tenant creation. Unverified — no email/OTP check; `contactPhone`/`contactEmail` are stored on `tenants` only, never on `users`. See `docs/screens/signup.md`. |
+| POST | `/v1/auth/refresh` | Public | `{ refreshToken }` | Looks up session by hashed token, rejects if revoked/expired, issues new access token. Rate-limited 60/15min per IP. |
+| POST | `/v1/auth/logout` | Public (requires refresh token) | `{ refreshToken }` | Revokes the session; returns `{ loggedOut: true }`. Rate-limited 60/15min per IP. |
+
+### Rate limiting
+
+`@fastify/rate-limit` is registered with `global: false`, so only routes that opt in via
+`config.rateLimit` are throttled:
+
+| Route | Limit | Key |
+|-------|-------|-----|
+| `POST /v1/auth/login` | 5 / 15 min | `ip:tenantCode:username` |
+| `POST /v1/auth/signup` | 5 / 15 min | `ip` |
+| `POST /v1/auth/refresh` | 60 / 15 min | `ip` |
+| `POST /v1/auth/logout` | 60 / 15 min | `ip` |
+
+All four exceed with `429` and `{ code: 'TOO_MANY_ATTEMPTS' }`.
+
+**Every one of these depends on `request.ip` being the real client.** Fastify only reads
+`X-Forwarded-For` when `trustProxy` is set, which comes from the `TRUST_PROXY` env var
+(`config/index.ts`) and is **off by default**. Behind a reverse proxy with it off, every
+request carries the proxy's address: the login key collapses to `:tenantCode:username` in
+practice, so anyone can lock out a known account, and the IP-keyed limits become global
+counters. With it on while the API is directly exposed, a client can forge the header and
+skip the limits entirely. It must match the deployment's real topology — `docker-compose.yml`
+sets `TRUST_PROXY=true` because nginx fronts the API there.
 | GET | `/v1/settings` | Bearer + `settings.view` | — | Returns shop settings for the authenticated user's shop (includes `logoPath` and the complete `receiptHeader` print config) |
 | PUT | `/v1/settings` | Bearer + `settings.update` | `updateShopSettingsSchema` (see below) | Updates shop settings; `404` if shop not found |
 | POST | `/v1/settings/logo` | Bearer + `settings.update` | Multipart field `file` (PNG/JPEG/WEBP/SVG, ≤10MB) | Stores the shop logo to disk, replaces any previous logo file, returns updated shop settings |
@@ -107,12 +130,15 @@ returns the resolved terminal as `terminal: { id, name } | null`.
 | GET | `/v1/categories` | `products.view` | List categories for the shop |
 | POST | `/v1/categories` | `products.create` | `{ name, parentId? }` (`createCategorySchema`). `201` |
 | GET | `/v1/products` | `products.view` | List all products for the shop |
-| GET | `/v1/products/search` | `sales.create` | Query `{ q?, barcode?, limit? }` (`productSearchSchema`) — requires `q` or `barcode`, else `400 VALIDATION_ERROR`. `q` is **two-pass**: a case-insensitive prefix match on `products.name` (`LIKE '<q>%'`) and, **only when that returns zero rows**, a retry as a substring match (`LIKE '%<q>%'`). The response reports which pass produced the rows as `meta.matchMode` (`'PREFIX' \| 'CONTAINS' \| 'BARCODE'`); `data` is still the plain product array. LIKE wildcards in `q` (`%`, `_`, `\`) are escaped, so they match literally. `barcode` is an identity lookup — it never takes either name pass — and is exact-match against **either** `product_barcodes.barcode` or `product_qrcodes.qrcode` (added so a camera-scanned QR label resolves the same way a printed barcode does — see `docs/screens/pos-checkout.md`) |
+| GET | `/v1/products/search` | `sales.create` | Query `{ q?, barcode?, limit? }` (`productSearchSchema`) — requires `q` or `barcode`, else `400 VALIDATION_ERROR`. `q` is **two-pass**: a case-insensitive prefix match on `products.name` (`LIKE '<q>%'`) and, **only when that returns zero rows**, a retry as a substring match (`LIKE '%<q>%'`). The response reports which pass produced the rows as `meta.matchMode` (`'PREFIX' \| 'CONTAINS' \| 'BARCODE'`); `data` is still the plain product array. LIKE wildcards in `q` (`%`, `_`, `\`) are escaped, so they match literally. `barcode` is an identity lookup — it never takes either name pass. It checks `product_batches.label_barcode` for this shop **first**; a hit returns the product with `pinnedBatchId` set to that batch (batch number, expiry, MRP and strip pricing are that batch's, and `availableQuantity` is `min` of that batch's quantity and the product ledger). Otherwise it is an exact match against **either** `product_barcodes.barcode` or `product_qrcodes.qrcode`, with no `pinnedBatchId` (earliest-expiry still applies). See `docs/screens/barcode-labels.md` and `docs/screens/pos-checkout.md` |
+| GET | `/v1/products/label-batches` | `products.view` | In-stock batches (`quantity > 0`, active product) for the caller's shop: product id and name, batch id, batch number, expiry, per-tablet `mrpPaise`, `unitsPerPack`, quantity, `labelBarcode` (`null` until that batch is printed). Read-only — opening the screen does not assign codes |
+| POST | `/v1/products/label-batches` | `products.view` | Body `{ batchIds: uuid[] }` (`assignLabelBarcodesSchema`, 1–500). Assigns an `NXB` + 6-digit code only to those batches, and only when `label_barcode` is still null (retried on collision with `product_batches.label_barcode`, `product_barcodes`, or `product_qrcodes`). A batch that already has a code is returned unchanged. Every id must belong to the caller's shop — `404` otherwise. Returns `{ batchId, labelBarcode }[]` |
 | GET | `/v1/products/:id` | `products.view` | Single product |
 | POST | `/v1/products` | `products.create` | See `createProductSchema` below. `201` |
 | PATCH | `/v1/products/:id` | `products.update` | Partial update (`updateProductSchema` = `createProductSchema.partial()`) — only `name`, `sku`, `categoryId`, `sellingPricePaise`, `gstRatePercent` are currently wired to the repository patch |
 | GET | `/v1/products/:productId/batches` | `products.view` | List batches for a product |
 | POST | `/v1/products/:productId/batches` | `products.create` | See `createBatchSchema` below. `201` |
+| PATCH | `/v1/products/:productId/batches/:batchId` | `products.update` | Partial update of a batch's descriptive/pricing fields (`updateBatchSchema`): `batchNumber`, `expiryDate`, `purchasePricePaise`, `sellingPricePaise`, `mrpPaise`, `unitsPerPack`, `unitSellingPricePaise`. `sellingPricePaise` is validated against `mrpPaise` (resolving against the existing stored value when only one is sent) — `422 VALIDATION_ERROR` if it would exceed MRP. **Never accepts `quantity`** — correct a batch's quantity via `POST /v1/inventory/adjustments` instead, so the change is audit-tracked through `recordStockMovement` |
 
 `createProductSchema`:
 
@@ -150,6 +176,24 @@ returns the resolved terminal as `terminal: { id, name } | null`.
 ```
 
 Expiry date is validated against "today" by `validateBatchExpiryDate` (from `domain-pharmacy`) at batch creation — past dates rejected with `400 VALIDATION_ERROR`.
+
+`updateBatchSchema` (all fields optional, PATCH semantics):
+
+```typescript
+{
+  batchNumber?: string,
+  expiryDate?: string,             // YYYY-MM-DD
+  purchasePricePaise?: number,
+  sellingPricePaise?: number,
+  mrpPaise?: number,
+  unitsPerPack?: number | null,    // tablets per strip
+  unitSellingPricePaise?: number | null, // per-tablet price
+  // no `quantity` field — see the route table above
+}
+// refine: sellingPricePaise <= mrpPaise when both are given in the same request;
+// the route additionally re-checks against the batch's existing stored value when
+// only one of the two is sent
+```
 
 **Not documented in the old per-module docs but present in code:** `GET /v1/products` (list all), `PATCH` field-level whitelist, `gstRatePercent` on products/batches.
 
@@ -216,6 +260,7 @@ Both `createdBy` on the movement come from the authenticated user (`request.auth
 |--------|------|------------|-------|
 | GET | `/v1/sales` | `sales.view` | Paginated bill list for the Sales screen. Query per `saleSearchSchema` below |
 | POST | `/v1/sales` | `sales.create` | See `createSaleSchema` below. `201` |
+| GET | `/v1/sales/:id` | `sales.view` | One bill as JSON for the read-only detail view: `{ id, invoiceNumber, status, createdAt, subtotalPaise, discountPaise, taxPaise, totalPaise, patient/doctor fields, items[{ productName, batchNumber, expiryDate, quantity, unitPricePaise, lineTotalPaise, cgst/sgst rate+paise, … }], payments[{ method, amountPaise }] }`. Shop-scoped (`findSaleDetail`): unknown **or another pharmacy's** id → `404`. |
 | GET | `/v1/sales/:id/invoice.pdf` | `sales.view` | Streams a GST-compliant A4 PDF invoice (`application/pdf`). `Content-Disposition: inline` by default; `?download=1` switches it to `attachment` |
 | GET | `/v1/sales/:id/invoice.html` | `sales.view` | The same A4 invoice as a standalone HTML document (`text/html`) — what the POS/Sales **Print** button prints. Does **not** print itself — the caller triggers `print()` |
 | GET | `/v1/sales/:id/receipt.html` | `sales.view` | The same invoice as a standalone 80mm thermal-roll HTML document (`text/html`), for roll printers. Does **not** print itself. No UI button points at it since Print moved to `invoice.html` |
@@ -230,6 +275,7 @@ Both `createdBy` on the movement come from the authenticated user (`request.auth
   from?: string,     // 'YYYY-MM-DD', inclusive lower bound on created_at
   to?: string,       // 'YYYY-MM-DD', inclusive — padded to T23:59:59.999Z server-side
   status?: 'COMPLETED' | 'CANCELLED' | 'VOID',
+  customerId?: string, // uuid — only bills linked to this customer (s.customer_id); used by Customers → History
   page?: number,     // default 1
   pageSize?: number, // default 25, max 200
 }
@@ -262,12 +308,13 @@ Rows are ordered `created_at DESC, id DESC` and every clause is anchored on `sho
 ```typescript
 {
   clientTransactionId: string,   // uuid, idempotency key
-  customerId?: string,           // uuid — accepted but currently IGNORED by SalesService (no customer linking wired)
+  customerId?: string,           // uuid — written to sales.customer_id; must be an ACTIVE customer of the caller's shop, else 404 "Customer not found" (checked inside the sale transaction)
   items: [{
     productId: string,           // uuid
     quantity: number,            // integer, > 0
-    unitPricePaise?: number,     // integer, >= 0 — override, requires appropriate permission in principle (see BUSINESS_RULES.md)
+    unitPricePaise?: number,     // integer, >= 0 — the web POS sends this only for products with strip/tablet pricing set (quantity is always the base tablet count regardless). Server re-resolves permitted prices from the FEFO-allocated batch/product at commit time and rejects any value that isn't one of them — see BUSINESS_RULES.md § Strip/tablet pricing.
     discountPaise?: number,      // integer, >= 0
+    batchId?: string,            // uuid — pin this line to one batch (a shelf sticker). Omitted lines stay on FEFO. See docs/screens/barcode-labels.md
   }],                             // min 1 item
   payments: [{ method: 'CASH'|'CARD'|'UPI', amountPaise: number }],  // min 1
   notes?: string,                 // max 500
@@ -291,7 +338,7 @@ Idempotency behavior:
 
 Invoice format: `{prefix}-{YYYYMMDD}-{NNN}` (e.g. `INV-20260830-001`) — `prefix` from `shops.invoice_prefix` (default `INV`), `NNN` a daily counter per shop per date, zero-padded to 3 digits, assigned atomically in the same transaction as the sale insert.
 
-**Not implemented:** `GET /v1/sales/:id` (fetch one sale as JSON — the two receipt routes are still the only per-sale reads, so the Sales screen can list and reprint a bill but cannot show its line items in the UI). No UI exists yet for returns/void (API only — see `tasks/task-013.md`).
+`GET /v1/sales/:id` now exists (see the sales table). No UI exists yet for returns/void (API only — see `tasks/task-013.md`).
 
 **Present in code but absent from the old docs:** `GET /v1/sales/:id/invoice.pdf` — a full GST invoice PDF generator (`buildInvoicePdf`, `apps/local-server/src/infrastructure/pdf/invoice-pdf.ts`) using shop GST/address/phone/drug-license settings, patient/doctor fields, and per-line MRP/CGST/SGST breakdown.
 
@@ -343,8 +390,12 @@ Both endpoints require a manager-level permission (`sales.return` / `sales.void`
 |--------|------|------------|-------|-------|
 | GET | `/v1/reports/daily-sales` | `reports.view` | `{ date: YYYY-MM-DD }` | Daily sales report |
 | GET | `/v1/reports/sales-summary` | `reports.view` | `{ from: YYYY-MM-DD, to: YYYY-MM-DD }` | Sales summary over a range |
+| GET | `/v1/reports/gst-summary` | `reports.view` | `{ from: YYYY-MM-DD, to: YYYY-MM-DD }` | GST by rate slab over a range: `{ from, to, slabs: [{ ratePercent, billCount, grossPaise, taxableValuePaise, cgstPaise, sgstPaise, totalTaxPaise }], totals }`. `COMPLETED` bills only, shop-local days, tax-inclusive (`taxable = gross − cgst − sgst`); `totals.billCount` is distinct bills. `from > to` → `400`. Partial returns are not netted. |
 | GET | `/v1/reports/inventory` | `reports.view` | — | Inventory report |
-| GET | `/v1/reports/dashboard` | `reports.view` | `{ days?: 1–90, lowStockThreshold?: 0–1000 }` | Dashboard analytics; `days` defaults to 14, threshold to 5 |
+| GET | `/v1/reports/product-sales` | `reports.view` | `{ from, to, q?, format? }` | Product-wise sales. `COMPLETED` bills only, shop-local days via `dayWindow()`. Rows: `{ productName, quantity, amountPaise }` (`SUM(line_total_paise)`). `q` is a contains match on `products.name` (`%`, `_`, `\` escaped). `from > to` → `400`. At most 2,000 rows; `truncated: true` when more matched. `format=csv` or `format=pdf` returns the same rows as a file (`Content-Disposition: attachment`); omitted format is the JSON envelope. |
+| GET | `/v1/reports/purchase-lines` | `reports.view` | `{ from, to, q?, format? }` | Confirmed purchase lines. `bill_date` (stored `YYYY-MM-DD`) is inclusive. Rows: `{ billDate, billNo, supplierName, productName, batchNo, quantity, amountPaise }`. Product name is `product_catalog_name`, else the vendor `product_name`. Same `q`, cap, and `format` rules as product-sales. |
+| GET | `/v1/reports/stock` | `reports.view` | `{ q?, format? }` | Current stock: batches with `quantity > 0`, including expired. Rows: `{ productName, batchNumber, expiryDate, quantity }`. No date range. Same `q`, cap, and `format` rules. |
+| GET | `/v1/reports/dashboard` | `reports.view` | `{ days?: 1–90, from?: YYYY-MM-DD, to?: YYYY-MM-DD, lowStockThreshold?: 0–1000 }` | Dashboard analytics; `days` defaults to 14, threshold to 5. `from`/`to` are given together (else `400`), inclusive shop-local days, at most 90, `from <= to`; they override `days`, may end in the past, and `trend[]` has one point per day in the range. |
 
 > **All three sales-report endpoints bucket by shop-local calendar days** (`Asia/Kolkata` — see
 > `SHOP_TIME_ZONE` in `reports.repository.ts`), not UTC days. A bill rung at 01:00 IST now belongs
@@ -384,15 +435,27 @@ over the same window would be a second source of truth for the same number.
 
 ## Backup (`backup.routes.ts`)
 
-| Method | Path | Permission | Notes |
-|--------|------|------------|-------|
-| GET | `/v1/backups` | `backups.create` | Lists backups for the shop (`toPublicBackup` shape — omits internal fields) |
-| POST | `/v1/backups` | `backups.create` | Creates a backup (`PRAGMA wal_checkpoint(TRUNCATE)` → copy → SHA-256 checksum). `201` |
+**These are vendor-operated routes, not pharmacy ones (SEC-04).** `createBackup()` runs
+`mysqldump` over the **entire database**, which holds every tenant — the `shop_id` in the
+filename and in the `backups` row never scoped the dump itself. They are gated with
+`authorizeExact('backups.create')`, which does **not** honour SUPER_ADMIN's `'*'`, and
+migration `034` revokes `backups.create` / `backups.restore` from `role-super-admin` and
+grants them to `role-vendor-admin`. Before that, every tenant admin — including anyone who
+self-signed-up for a trial — could dump the platform.
+
+They also run `authenticate` **without** the license guard, like `/v1/admin/*`: the vendor
+tenant is `SYSTEM` and holds no license, so the guard would answer `NO_LICENSE` for the only
+account allowed to call them.
+
+| Method | Path | Permission (exact) | Notes |
+|--------|------|--------------------|-------|
+| GET | `/v1/backups` | `backups.create` | Lists backups recorded for the caller's shop (`toPublicBackup` shape — omits internal fields) |
+| POST | `/v1/backups` | `backups.create` | Creates a backup: `mysqldump --single-transaction` of the whole database → SHA-256 checksum. `201`. A failure returns a generic message; the mysqldump stderr (which echoes host/port/user) goes to the server log only |
 | POST | `/v1/backups/:id/verify` | `backups.create` | Verifies checksum + readability; updates `verified_at` |
 
 Public backup shape: `{ id, filename, fileSizeBytes, checksumSha256, status, verifiedAt, createdBy, createdAt }`.
 
-**Not implemented:** `POST /v1/backups/:id/restore` (`backups.restore` permission is seeded and reserved for it).
+**Not implemented:** `POST /v1/backups/:id/restore` (`backups.restore` is catalogued, granted to VENDOR_ADMIN, and reserved for it).
 
 ## QR (`qr.routes.ts`)
 
@@ -405,21 +468,32 @@ Not present in the original docs set at all — discovered directly from route c
 
 The `qr-view` page is intended for scanning a printed QR code (e.g. on a shelf label) to check live stock without authenticating — the token is shop/product-scoped and time-limited.
 
+## Phone Scanner (`phone-scan.routes.ts`)
+
+Pairs a desktop POS Checkout session with a phone via a QR code, then relays every barcode/QR the phone decodes into the desktop's bill. See migration `037_phone_scan_sessions.sql` and [docs/screens/phone-scan.md](screens/phone-scan.md). Token model mirrors POS terminal pairing (`terminals.routes.ts`): a raw token is returned once and only its SHA-256 is stored, but this token is not a standing device credential — it authenticates one 10-minute session and can never create a sale itself.
+
+| Method | Path | Permission | Notes |
+|--------|------|------------|-------|
+| POST | `/v1/scanner/sessions` | `sales.create` | Creates a `PENDING` session (10-minute TTL). Returns `{ id, expiresAt, phoneUrl, qrDataUrl }`; `phoneUrl` is built from `PUBLIC_BASE_URL` (never `config.host` — same SEC-05 rule as `qr.routes.ts`'s `qrBaseUrl()`). `201`. |
+| GET | `/v1/scanner/sessions/:id/phone-info` | Public + `t` query token | The phone's first call on loading `/scan/:id`. Flips `PENDING → ACTIVE`. Returns `{ shopId, shopName, status, expiresAt }`. Wrong id/token/expired/closed are all the same `404`. Rate-limited 30/min per `ip:sessionId`. |
+| POST | `/v1/scanner/sessions/:id/scan` | Public + `t` query token | Body `{ code }`. Resolves the code against the session's own shop via the same `searchProducts({ barcode })` every scan path uses (matches `product_barcodes` and `product_qrcodes`), records a `phone_scan_events` row, and returns `{ accepted: true, matched, productName }`. Rate-limited 60/min per `ip:sessionId`. |
+| GET | `/v1/scanner/sessions/:id/events` | `sales.create`, shop-scoped | Desktop poll, `?afterId=` cursor. Returns `{ status, paired, events[] }`. Polled every ~1.5s while the modal is open — this codebase has no websocket/SSE. |
+| POST | `/v1/scanner/sessions/:id/close` | `sales.create`, shop-scoped | Sets the session `CLOSED`. |
+
 ## Purchases (`purchases.routes.ts`)
 
-Credence Pharma PDF import. Permission: `purchases.create` on every route. Uploaded PDFs are stored under `PURCHASE_INVOICE_DIR` (default `./data/purchase-invoices`). Stock is not changed until confirm.
+Credence Pharma PDF import. Permission: `purchases.create` on every route. A new upload is parse-only: no invoice row and no PDF on disk until confirm. Confirm stores the PDF under `PURCHASE_INVOICE_DIR` (default `./data/purchase-invoices`) in the same transaction as the invoice, its lines, products, batches, and stock. Leaving the review screen discards the parsed bill.
 
 | Method | Path | Notes |
 |--------|------|-------|
-| POST | `/v1/purchases/import/upload` | `multipart/form-data` field `file` (PDF ≤ 10MB). Parses the invoice, exact-name matches products, inserts status `REVIEW`. `201`. Duplicate `(supplier_name, bill_no)` → `409 CONFLICT`. |
-| GET | `/v1/purchases/import` | Paginated history of imported invoices for the shop, newest first. Query `page` (default `1`), `pageSize` (default `10`, capped at `100`). Returns `{ items: PurchaseInvoiceSummary[], page, pageSize, total }`, where each summary is `id`, `billNo`, `billDate`, `supplierName`, `fileName`, `status`, `totalItems`, `grandTotalPaise`, `createdAt`, `confirmedAt`, `failedReason` — no line items. |
+| POST | `/v1/purchases/import/upload` | `multipart/form-data` field `file` (PDF ≤ 10MB). Parses the invoice and exact-name matches products. Returns a `PurchaseInvoiceView` (`invoice`, `items`, `matchSummary`). Writes nothing. `201`. Duplicate `(supplier_name, bill_no)` already in the database → `409 CONFLICT`. A PDF that cannot be parsed → `400`, and no `FAILED` row is stored. |
+| POST | `/v1/purchases/import/confirm` | `multipart/form-data` fields `file` (the same PDF) and `payload` (JSON `confirmPurchaseUploadSchema`: reviewed `invoice` header + `items`). Re-reads the PDF and rejects it when the bill number, supplier, or line serials do not match the payload. Then one MySQL transaction inserts the invoice, its lines, NEW products, batches, and `stock_movements` type `PURCHASE`, and sets status `CONFIRMED`. A failed confirm leaves no invoice row and deletes the PDF. `201` data: `{ importId, productsCreated, batchesCreated, batchesUpdated }`. |
+| GET | `/v1/purchases/import` | Paginated history of invoices already stored for the shop, newest first. Query `page` (default `1`), `pageSize` (default `10`, capped at `100`). Returns `{ items: PurchaseInvoiceSummary[], page, pageSize, total }`, where each summary is `id`, `billNo`, `billDate`, `supplierName`, `fileName`, `status`, `totalItems`, `grandTotalPaise`, `createdAt`, `confirmedAt`, `failedReason` — no line items. A bill that was only parsed and not confirmed is absent. |
 | GET | `/v1/purchases/import/:id` | Invoice + line items + match candidates. Each item also carries a read-only catalog snapshot: `productSku`, `productCategoryId`, `productSellingPricePaise`, `productIsActive`, `productIsPharmacy`, `productGstRatePercent`, `productHsnCode`, `productPackLabel`, `productCatalogName` (all `null` while the row is `UNMATCHED`/`SKIPPED`), plus `barcodeId` / `qrcodeId` — live FK ids into `product_barcodes` / `product_qrcodes`, not value snapshots (`qrcodeId` is always `null` today; nothing writes QR codes yet). |
-| PUT | `/v1/purchases/import/:id/items` | Bulk edit while status is `REVIEW`. Body `{ items: updatePurchaseInvoiceItemSchema[] }`. The `product*` snapshot fields are **server-derived and rejected as input** — they are re-derived from `productId` on every write, and cleared when a row stops being matched. |
-| POST | `/v1/purchases/import/:id/confirm` | One MySQL transaction: create NEW products, dedupe batches, `stock_movements` type `PURCHASE`, status `CONFIRMED`. Rejects if any item is still `UNMATCHED` or `REVIEW_REQUIRED`, or missing pack/unit/cost. |
+| PUT | `/v1/purchases/import/:id/items` | Bulk edit while status is `REVIEW`. Used for invoices already stored (older drafts). Body `{ items: updatePurchaseInvoiceItemSchema[] }`, which now includes `unitSellingPricePaise?: number \| null` — the "Tablet Price" set on the Review Import screen; `null`/omitted means the screen's `saleRatePaise / packSize` default is still in effect, not that a value of `0` was entered. The `product*` snapshot fields are **server-derived and rejected as input** — they are re-derived from `productId` on every write, and cleared when a row stops being matched. |
+| POST | `/v1/purchases/import/:id/confirm` | Confirms an invoice already stored in `REVIEW`. One MySQL transaction: create NEW products, dedupe batches, `stock_movements` type `PURCHASE`, status `CONFIRMED`. Rejects if any item is still `UNMATCHED` or `REVIEW_REQUIRED`, or missing pack/unit/cost. Data: `{ productsCreated, batchesCreated, batchesUpdated }`. |
 
-Upload success data: `{ importId, billNo, billDate, supplierName, itemCount, validationWarnings, matchSummary }`.
-
-Confirm success data: `{ productsCreated, batchesCreated, batchesUpdated, unitsAdded }`.
+Upload success data is the review view: `{ invoice, items, matchSummary }`. `invoice.status` is `REVIEW` only in that response — the row does not exist yet.
 
 Product matching is exact after case-insensitive whitespace collapse. Zero matches stay `UNMATCHED`; multiple matches stay `UNMATCHED` with `matchCandidates` — never auto-created.
 
@@ -432,7 +506,7 @@ Multi-tenancy and licensing). Only accounts on the `SYSTEM` tenant hold this per
 | Method | Path | Notes |
 |--------|------|-------|
 | GET | `/v1/admin/tenants` | List all tenants with their current license. |
-| POST | `/v1/admin/tenants` | Create a tenant + its first shop/terminal/admin user. The first license is always the `TRIAL` plan, computed server-side (`now + 14 days`) — there is no `licenseExpiresAt` field in the request body. |
+| POST | `/v1/admin/tenants` | Create a tenant + its first shop/admin user (no terminal row; the first POS device registers itself). The first license is always the `TRIAL` plan, computed server-side (`now + 14 days`) — there is no `licenseExpiresAt` field in the request body. |
 | GET | `/v1/admin/tenants/:tenantId` | Tenant detail with current license. `404` if not found. |
 | PATCH | `/v1/admin/tenants/:tenantId` | Body `{ isActive: boolean }`. Enable/disable a tenant. `409` on the SYSTEM tenant. |
 | GET | `/v1/admin/plans` | List the license plan catalogue (`license_plans`, active only). Each entry carries a server-authoritative `renewable` flag — `false` only for `TRIAL`. |
@@ -440,11 +514,16 @@ Multi-tenancy and licensing). Only accounts on the `SYSTEM` tenant hold this per
 | POST | `/v1/admin/tenants/:tenantId/license` | Body `{ expiresAt: ISO-8601, notes?: string }`. **Manual override** — raw expiry date, no plan, no price recorded. Support use only; predates the plan catalogue. `201`. |
 | POST | `/v1/admin/tenants/:tenantId/licenses/:licenseId/revoke` | Sets the given license row's status to `REVOKED`. |
 | GET | `/v1/admin/tenants/:tenantId/users` | Lists every user across every shop belonging to this tenant (joins `shops.tenant_id`). |
-| POST | `/v1/admin/tenants/:tenantId/users` | Body `{ shopId, username, displayName, password, roleId, email?, phone? }`. Creates an additional login for one of the tenant's shops. `roleId` must be one of `ALLOWED_TENANT_USER_ROLE_IDS` (`role-cashier`, `role-inventory-manager`) — `role-super-admin`/`role-vendor-admin` are rejected with `400 VALIDATION_ERROR`. `shopId` must belong to `tenantId` or `404`. Duplicate `(shop_id, username)` returns `409 CONFLICT`. `201`. |
-| POST | `/v1/admin/tenants/:tenantId/users/:userId/reset-password` | Body `{ newPassword }`. Sets the user's password directly (no email/token flow — there is no email/SMS transport in this codebase) and revokes every active session for that user. Returns `{ newPassword }` **once** — never logged, never re-servable. `404` if the user doesn't belong to `tenantId`. |
+| POST | `/v1/admin/tenants/:tenantId/users` | Body `{ shopId, username, displayName, password, roleId, email?, phone? }`. Creates an additional login for one of the tenant's shops. `roleId` must be one of `ASSIGNABLE_SHOP_ROLE_IDS` (`role-cashier`, `role-inventory-manager`) — `role-super-admin`/`role-vendor-admin` are rejected with `400 VALIDATION_ERROR`. `shopId` must belong to `tenantId` or `404`. Duplicate `(shop_id, username)` returns `409 CONFLICT`. Enforces the tenant's user-seat entitlement (see `/user-seats` below) — `409 USER_SEAT_LIMIT_REACHED` when full. `201`. |
+| POST | `/v1/admin/tenants/:tenantId/users/:userId/reset-password` | Body `{ newPassword }` (`newPasswordSchema`, min 8 chars). Sets the user's password directly (no email/token flow — there is no email/SMS transport in this codebase) and revokes every active session for that user. Returns `{ newPassword }` **once** — never logged, never re-servable. `404` if the user doesn't belong to `tenantId`. |
 | GET | `/v1/admin/tenants/:tenantId/sales?page=&pageSize=` | Tenant-wide sales, paginated (`pageSize` capped at 50), joined through `shops.tenant_id`. Response carries a top-level `meta: { page, pageSize, total }` alongside `data`. |
 | GET | `/v1/admin/tenants/:tenantId/purchase-invoices?page=&pageSize=` | Same shape as `/sales`, over `purchase_invoices`. |
 | GET | `/v1/admin/tenants/:tenantId/activity?page=&pageSize=` | Tenant-wide `audit_logs`, paginated, newest first. See `DATABASE.md` §14 for what's written and when. |
+| GET | `/v1/admin/tenants/:tenantId/terminals` | POS terminal overview: `{ entitlement: { included, extra, total }, used, terminals[] }`. |
+| PATCH | `/v1/admin/tenants/:tenantId/terminal-entitlement` | Body `{ extraTerminals: int >= 0 }`. Sets paid add-on terminals. `409 TERMINAL_ENTITLEMENT_BELOW_USAGE` if the new total is below terminals in use; `409` on the SYSTEM tenant. |
+| POST | `/v1/admin/tenants/:tenantId/terminals/:terminalId/revoke` | Revokes a terminal of *this* tenant (`404` otherwise); frees its slot at once. |
+| GET | `/v1/admin/tenants/:tenantId/user-seats` | User-seat overview across every shop of the tenant: `{ entitlement: { included, extra, total }, used, users[] }`. |
+| PATCH | `/v1/admin/tenants/:tenantId/user-seats` | Body `{ extraUserSeats: int >= 0 }`. Sets paid add-on user seats — independent of POS terminals. `409 USER_SEAT_ENTITLEMENT_BELOW_USAGE` if the new total is below users currently active; `409` on the SYSTEM tenant. |
 
 `TenantSummary.currentLicense` (returned by every tenant/license route above) is
 `{ id, expiresAt, status, planCode, pricePaise, paymentNote } | null` — `planCode`/`pricePaise`/
@@ -465,13 +544,15 @@ The shop is always taken from the access token via `requireShopId(request)`. The
 `:shopId` parameter and **no** `shopId` body field, and every request body is validated by a
 `.strict()` Zod schema, so an attempt to address another pharmacy is a `400`, not a silent ignore.
 
-`:group` is `whatsapp` or `notifications`; anything else is `400 UNKNOWN_SETTING_GROUP`.
+`:group` is `whatsapp`, `notifications`, or `email`; anything else is `400 UNKNOWN_SETTING_GROUP`.
 
 | Method | Path | Permission | Notes |
 |--------|------|-----------|-------|
 | GET | `/v1/settings/integrations/:group` | role + `settings.integrations` | Masked. A secret returns `{ key, isSecret: true, isSet, hint }` — never a value |
 | PUT | `/v1/settings/integrations/:group` | role + `settings.integrations` | Partial patch. An omitted key is untouched; an explicit `null` clears it |
 | POST | `/v1/settings/integrations/whatsapp/test` | role + `settings.integrations` | Rate-limited 5 per 15 min, keyed `wa-test:<shopId>:<userId>` |
+| GET | `/v1/settings/integrations/email/report` | role + `settings.integrations` | Latest `email_report_runs` row for this shop, or `null` |
+| POST | `/v1/settings/integrations/email/test-connection` | role + `settings.integrations` | Logs in, then sends one message from the saved From address to the saved MD address. Rate-limited 5 per 15 min, keyed `email-test:<shopId>:<userId>` |
 
 ### `GET /v1/settings/integrations/whatsapp`
 
@@ -519,6 +600,57 @@ a synthetic one-line PDF so the send exercises the same template contract as a r
 `sandbox_mode` (the server-wide `NOTIFY_MODE` kill switch), `channel_disabled`, or `send_failed`
 with a `detail`. Errors that are the caller's fault are status codes instead: `400` for an
 unusable recipient or an unknown field, `422 INCOMPLETE_CONFIG` for missing credentials.
+
+### `PUT /v1/settings/integrations/email`
+
+Body fields, all optional: `report_enabled`, `report_hour` (0–23), `smtp_host`, `smtp_port`,
+`smtp_secure`, `smtp_user`, `smtp_password`, `from_address`, `from_name`, `md_recipient`.
+`smtp_verified` and `md_verified` are rejected if a client sends them. Changing the SMTP
+identity or from address clears both flags; changing `md_recipient` clears `md_verified` only.
+
+### `POST /v1/settings/integrations/email/test-connection`
+
+Empty body. Uses the saved From address and the saved MD address. It does not accept a recipient
+in the body. `422 INCOMPLETE_CONFIG` when host, username, password, from email, or the MD address
+is missing, or when login or the test send fails. Success returns `{ "ok": true, "detail": "…" }`
+and sets both `smtp_verified` and `md_verified`. Success and failure are written to `audit_logs`
+as `EMAIL_CONNECTION_TESTED` with the two addresses and the error text, never the password.
+
+## POS terminals (`terminals.routes.ts`)
+
+Per-pharmacy terminal licensing. Guard: `authenticate` + license guard, then `terminals.manage`
+(SUPER_ADMIN only) unless noted. None needs `X-Terminal-Key`. Everything is scoped to the token's shop.
+
+| Method | Path | Notes |
+|--------|------|-------|
+| GET | `/v1/terminals` | `{ entitlement, used, terminals[] }` for the caller's shop. Expired pairings are hidden. |
+| POST | `/v1/terminals/register` | Body `{ name?, pairingCode? }`. Without a code: takes a free slot (needs `terminals.manage`) and creates an `ACTIVE` terminal. With a code (any authenticated user): claims the PENDING row. Returns `{ terminal, deviceKey }`; **`deviceKey` is shown once**, only its SHA-256 is stored. `409 TERMINAL_LIMIT_REACHED`, `400 INVALID_PAIRING_CODE` (wrong, used, expired, or another pharmacy's). Rate-limited 10/15 min per `ip:userId`. `201`. |
+| POST | `/v1/terminals/pairing` | Reserves a slot as `PENDING` with a single-use code valid 15 minutes. `409 TERMINAL_LIMIT_REACHED` when full. `201`. |
+| POST | `/v1/terminals/:id/revoke` | Revokes a terminal of the caller's shop (`404` otherwise). |
+
+**`X-Terminal-Key` header:** `POST /v1/sales`, `POST /v1/sales/:id/returns` and `POST /v1/sales/:id/void`
+require it. Missing/unknown/revoked/other-shop key gives `403 TERMINAL_NOT_REGISTERED`. The sale's
+`terminal_id` is derived from the key; the request body never names a terminal.
+
+## Users (`users.routes.ts`)
+
+Self-service login management for a pharmacy's own SUPER_ADMIN, capped by the tenant's paid
+**user-seat** entitlement (`user-seats.service.ts`) — a separate, independent entitlement from POS
+terminals above. Guard: `authenticate` + license guard, then `users.manage` (SUPER_ADMIN only).
+Everything is scoped to the token's shop — there is no `shopId` field in any request body.
+
+| Method | Path | Notes |
+|--------|------|-------|
+| GET | `/v1/users` | `{ entitlement: { included, extra, total }, used, users[] }` for the caller's shop. |
+| POST | `/v1/users` | Body `{ username, displayName, password, roleId, email?, phone? }` (`createShopUserSchema`). `roleId` must be `role-cashier` or `role-inventory-manager` (`ASSIGNABLE_SHOP_ROLE_IDS`) — `400` otherwise. `409 USER_SEAT_LIMIT_REACHED` when the shop's plan seats are full; `409 CONFLICT` on a duplicate username. `201`. |
+| POST | `/v1/users/:userId/reset-password` | Body `{ newPassword }`. `404` if the user isn't in the caller's shop. Revokes the user's active sessions. Returns `{ newPassword }` once. |
+
+Vendor-side (`admin.routes.ts`, `tenant.manage`): `GET`/`PATCH /v1/admin/tenants/:tenantId/user-seats`
+(body `{ extraUserSeats: int >= 0 }`) read/raise the entitlement across every shop of the tenant,
+mirroring `.../terminal-entitlement` above — `409 USER_SEAT_ENTITLEMENT_BELOW_USAGE` if the new
+total is below users currently active. The existing `POST /v1/admin/tenants/:tenantId/users`
+(vendor-created users) now also enforces this entitlement before inserting — `409
+USER_SEAT_LIMIT_REACHED` if the tenant's seats are already full.
 
 ## Permission reference
 

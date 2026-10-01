@@ -278,6 +278,12 @@ CREATE TABLE products (
 
 Tax rate as basis points (`18% = 1800`) avoids floating-point tax rates in the locked contract; the as-built GST implementation additionally uses `gst_rate_percent REAL` on `products` for the pharmacy GST slab (5/12/18%) — see §12. Reconciling `tax_rate_basis_points` (contract) vs `gst_rate_percent` (as-built) is **TBD — needs confirmation** on which is authoritative going forward.
 
+**Strip/tablet pricing (migration `035`)**: `products` also has `units_per_pack INT NULL` (numeric
+tablets-per-strip — distinct from the human-label `pack_size VARCHAR(64)` used elsewhere) and
+`unit_selling_price_paise BIGINT NULL` (per-tablet price). `selling_price_paise` keeps meaning the
+whole-strip/pack price. Both new columns are `NULL` by default; a product that never sets strip
+pricing behaves exactly as before. See §20a and `docs/BUSINESS_RULES.md` § Strip/tablet pricing.
+
 ### `product_barcodes`
 
 ```sql
@@ -320,6 +326,8 @@ CREATE TABLE product_batches (
     mrp_paise INTEGER NOT NULL DEFAULT 0 CHECK (mrp_paise >= 0),
     CHECK(purchase_price_paise >= 0), CHECK(selling_price_paise >= 0), CHECK(quantity >= 0),
     UNIQUE(shop_id, product_id, batch_number),
+    -- added by 041_batch_label_barcodes.sql (nullable; many NULLs allowed):
+    label_barcode VARCHAR(32) NULL UNIQUE,
     FOREIGN KEY(shop_id) REFERENCES shops(id) ON DELETE RESTRICT,
     FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE RESTRICT
 );
@@ -327,6 +335,14 @@ CREATE INDEX idx_product_batches_product_expiry ON product_batches(shop_id, prod
 ```
 
 Zod validation (`createBatchSchema`) enforces `sellingPricePaise <= mrpPaise`.
+
+**Strip/tablet pricing (migration `035`)**: `product_batches` also has `units_per_pack INT NULL`
+and `unit_selling_price_paise BIGINT NULL`, batch-level for the same reason `selling_price_paise`/
+`mrp_paise` already vary per batch/invoice. Read paths only trust a batch's strip/tablet pricing
+when it has the **complete coherent set** (`units_per_pack` + `selling_price_paise` +
+`unit_selling_price_paise` all present) — never mixing a batch's price with the product's pack
+size, or vice versa; otherwise callers fall back to the product-level set as a whole. See
+`docs/BUSINESS_RULES.md` § Strip/tablet pricing for the full resolution and server-validation rule.
 
 ## 9. Schema — Inventory
 
@@ -393,7 +409,8 @@ CREATE TABLE sales (
     FOREIGN KEY(customer_id) REFERENCES customers(id) ON DELETE RESTRICT
 );
 CREATE INDEX idx_sales_created ON sales(shop_id, created_at);
-CREATE INDEX idx_sales_customer ON sales(customer_id, created_at);
+-- 033_sales_customer_index.sql (no earlier migration indexed customer_id):
+CREATE INDEX idx_sales_shop_customer ON sales(shop_id, customer_id, created_at);
 ```
 
 `doctor_name`/`patient_*` are per-bill fields (walk-in patients don't require a `customers` record); `mrp_total_paise` drives the "Total MRP / savings" block on the GST invoice PDF.
@@ -533,7 +550,7 @@ CREATE INDEX idx_customers_shop_phone ON customers(shop_id, phone);
 
 `gender` ("sex code") is nullable and is only ever written by the Add/Edit customer form (`docs/screens/customers.md`) — the POS Checkout bill-time quick-add (`docs/screens/pos-checkout.md`) creates customers with name + phone only, so `gender` stays `NULL` there until someone edits the customer later.
 
-Customer association is optional during billing (`customerId` is currently accepted by the sale schema but **ignored** by `SalesService` — see `API.md`). The customers CRUD API and directory screen are live (`docs/screens/customers.md`); POS Checkout also quick-creates a customer row from name + phone at bill time, but does not link it to the sale — linking a customer to a sale via `customer_id` is still not implemented.
+Customer association is optional during billing. When POS Checkout is given a name + phone it finds-or-creates the customer and sends `customerId` on `POST /v1/sales`; `createSaleAtomic()` verifies it is an active customer of the same shop (inside the sale transaction) and writes `sales.customer_id`. That column is the customer's purchase history (`GET /v1/sales?customerId=`, Customers → History), served by `idx_sales_shop_customer (shop_id, customer_id, created_at)` from migration `033_sales_customer_index.sql`. Sales created before this change have `customer_id = NULL` and no patient name/phone, so they cannot be backfilled.
 
 ### `audit_logs`
 
@@ -674,7 +691,7 @@ CREATE INDEX idx_product_batches_product_expiry ON product_batches(shop_id, prod
 CREATE INDEX idx_stock_movements_product ON stock_movements(shop_id, product_id, created_at);
 CREATE INDEX idx_stock_movements_batch ON stock_movements(batch_id, created_at);
 CREATE INDEX idx_sales_created ON sales(shop_id, created_at);
-CREATE INDEX idx_sales_customer ON sales(customer_id, created_at);
+CREATE INDEX idx_sales_shop_customer ON sales(shop_id, customer_id, created_at);  -- 033
 CREATE INDEX idx_sale_items_sale ON sale_items(sale_id);
 CREATE INDEX idx_payments_sale ON payments(sale_id);
 CREATE INDEX idx_sessions_user ON sessions(user_id);
@@ -709,6 +726,15 @@ Migrations live in `apps/local-server/src/infrastructure/database/migrations/`, 
 | `029_app_settings_and_integrations_permission.sql` | `app_settings` (per-shop integration config, AES-GCM secrets bound by AAD to `(shop_id, setting_group, setting_key)`), `settings.integrations` permission |
 | `030_notification_outbox.sql` | `notification_outbox` (transactional outbox for customer notifications: `shop_id`-scoped, `UNIQUE (event_key, channel, recipient)`, claim/retry/backoff columns) |
 | `031_rbac_base_roles_and_privilege_fix.sql` | **Documented but NOT PRESENT in the tree** — `migrations/` ends at `030`. The bug it describes is real and was fixed in code instead: `seedRbac()` (`seed.ts`) now inserts every permission, role and grant row by row behind its own existence check, and `runSeed()` runs on every boot from `buildApp()`, so a database whose RBAC rows are missing repairs itself at the next start. **One thing the seed does not do is delete:** a database seeded by an older build may still carry the SUPER_ADMIN → `tenant.manage` grant, which `provisionTenant()` then hands to every tenant admin. Removing that still needs a migration. `TBD — needs confirmation` whether this row describes a migration that once existed and was lost |
+| `033_sales_customer_index.sql` | `idx_sales_shop_customer (shop_id, customer_id, created_at)` — backs per-customer purchase history now that POS writes `sales.customer_id` |
+| `034_backup_permissions_vendor_only.sql` | RBAC only, no schema change: grants `backups.create` / `backups.restore` to `role-vendor-admin` and **deletes both from `role-super-admin`**. `BackupService` dumps the whole multi-tenant database, so backing up is a vendor operation; the routes gate with `authorizeExact()` so SUPER_ADMIN's `'*'` cannot re-open them. Idempotent, same shape as `031` § 4 |
+| `035_strip_tablet_pricing.sql` | `products.units_per_pack`/`unit_selling_price_paise`, `product_batches.units_per_pack`/`unit_selling_price_paise`, `purchase_invoice_items.unit_selling_price_paise` — all nullable. See §8 `products`/`product_batches` and `docs/BUSINESS_RULES.md` § Strip/tablet pricing |
+| `036_email_report_runs.sql` | `email_report_runs` — daily MD sales email idempotency/retry tracking. See §20b |
+| `037_phone_scan_sessions.sql` | `phone_scan_sessions`, `phone_scan_events` — Phone Scanner QR pairing + relay. See §25 |
+| `038_user_seats.sql` | `license_plans.included_user_seats` (default 1), `tenants.extra_user_seats` (default 0) — paid user-seat entitlement, independent of `included_terminals`/`extra_terminals`. New permission `users.manage`, granted to `SUPER_ADMIN`. See §26 |
+| `039_purchase_manual_lines.sql` | `purchase_invoice_items.free_qty`/`scheme`/`scheme_percent`/`discount_percent`/`barcode_value` (all nullable) and `is_manual` (`TINYINT(1) NOT NULL DEFAULT 0`) — manual line-item entry on the Review import screen. See §20a |
+| `040_purchase_invoice_bill_discount.sql` | `purchase_invoices.bill_discount_paise`/`net_amount_paise` (both `BIGINT NOT NULL DEFAULT 0`) — whole-invoice discount and the editable "Total printed on the bill" override. See §20a |
+| `041_batch_label_barcodes.sql` | `product_batches.label_barcode VARCHAR(32) NULL` with a global unique key. A shelf sticker's own code; a scan of it pins that batch. Null until Print Labels assigns one for that batch. See `docs/screens/barcode-labels.md` |
 
 \*Original names from `005`; renamed by `007`.
 
@@ -734,9 +760,23 @@ No plaintext passwords (Argon2id only)
 No plaintext refresh tokens (SHA-256 hash only)
 ```
 
-## 20a. Purchase invoice import (as-built, migrations `015`–`016`, `022`–`023`)
+## 20a. Purchase invoice import (as-built, migrations `015`–`016`, `022`–`023`, `039`–`040`)
 
 `purchase_invoices` and `purchase_invoice_items` store a supplier PDF import until a human confirms it. IDs are UUID `VARCHAR(36)` like the rest of the schema. Unique key is `(shop_id, supplier_name, bill_no)`. Status: `REVIEW` | `CONFIRMED` | `FAILED`.
+
+**Manual line entry (`039`) and the bill-discount footer (`040`).** `purchase_invoice_items.is_manual`
+marks a row the reviewer added by hand on the Review import screen rather than one parsed from the
+PDF; `free_qty`/`scheme`/`scheme_percent`/`discount_percent` are recorded on any row but never fed
+into `purchase_cost_paise`/`selling_price_paise` arithmetic — see `docs/BUSINESS_RULES.md` § Purchase
+Invoice Import for the "recorded, not computed" rule. `barcode_value` is a reviewer-typed override
+for a `NEW`-match row's auto-generated barcode, consumed once at Confirm (`confirmWithin()` in
+`purchases.repository.ts`, uniqueness-checked against every barcode already in the shop) and left in
+place afterwards as a record of what was typed — it must be a real column, not a request-only field,
+because Save (`PUT .../items`) and Confirm (`POST .../confirm`) are two separate requests on the
+saved-draft path. `purchase_invoices.bill_discount_paise`/`net_amount_paise` back the footer's Bill
+Discount and "Total printed on the bill" fields; `net_amount_paise` defaults to
+`grand_total_paise − bill_discount_paise` rounded to the nearest rupee but the reviewer can override
+it directly — round-off is always derived for display, never stored separately.
 
 Confirm writes `stock_movements.movement_type = 'PURCHASE'` (no separate `inventory_movements` table) and increments `product_batches` / `inventory_balances` in the same transaction via `recordStockMovement`. Batch dedup uses the existing unique key `(shop_id, product_id, batch_number)`.
 
@@ -878,6 +918,14 @@ the claim query), `INDEX (shop_id, status)`.
   can re-send once. A *bookkeeping* failure after a successful send is not in that category and is
   handled — the dispatcher never re-enters the retry path once the provider has accepted.
 
+### `email_report_runs` — daily MD sales email (migration `036`)
+
+`UNIQUE (shop_id, report_date)` where `report_date` is a shop-local `YYYY-MM-DD` (`Asia/Kolkata`).
+One row per pharmacy per day. Status `pending` → `sending` → `sent` or `failed`. A `sending` row
+whose lock is older than 10 minutes can be claimed again (at-least-once). SMTP credentials are not
+stored here; they stay in `app_settings` under the `email` group (`email.smtp_password` encrypted).
+`email.smtp_verified` and `email.md_verified` are written only by the test routes.
+
 ## 21. Forbidden patterns
 
 - Floating-point numbers for financial calculations
@@ -910,3 +958,37 @@ Foreign key violation rejected · negative stock rejected (`CHECK`) · duplicate
 | Inter-state GST (IGST) handling | TBD — needs confirmation, not addressed in source material |
 
 **This document is the database contract for the implementation. Code that violates rules in §2, §14–§17, §20–§21 should be treated as a defect, not an architectural variation.**
+
+## 24. POS terminal licensing (as-built, migration `032_pos_terminals.sql`)
+
+- `terminals` += `status` (`PENDING`|`ACTIVE`|`REVOKED`, default `REVOKED`), `device_key_hash` (SHA-256, unique), `key_prefix`, `pairing_code` (unique), `pairing_expires_at`, `registered_at`, `last_seen_at`. `ACTIVE` always has a key hash; `PENDING` exists only for pairing and expires after 15 minutes (ignored by counts, deleted on the next write).
+- `license_plans.included_terminals` (default 1) and `tenants.extra_terminals` (default 0, vendor-set). Entitlement = their sum and is computed, never stored.
+- The migration keeps every pre-existing terminal row (sales/idempotency FKs) and marks it `REVOKED`. No key exists for them, so each device registers once.
+- New permission `terminals.manage`, granted to `SUPER_ADMIN` (not vendor-only).
+
+## 25. Phone Scanner (as-built, migration `037_phone_scan_sessions.sql`)
+
+- `phone_scan_sessions`: one row per QR pairing shown by POS Checkout's "📷 Phone Scanner" button. `id` CHAR(36), `shop_id`, `terminal_id` (nullable — the desktop's active terminal at creation time), `created_by_user_id`, `token_hash` CHAR(64) UNIQUE (SHA-256 of a random token embedded in the QR's URL — the raw token itself is never stored, same convention as `terminals.device_key_hash`), `status` (`PENDING`→`ACTIVE`→`CLOSED`|`EXPIRED`), `expires_at` (10-minute TTL — shorter than the 15-minute terminal pairing TTL, since this QR is shown on a screen a customer can also see or photograph), `paired_at` (set once, on the phone's first successful call), `last_scan_at`.
+- `phone_scan_events`: one row per code the phone decoded or typed manually, FK to `phone_scan_sessions` (`ON DELETE CASCADE`). `matched` records whether a product resolved *at scan time*, purely for the phone's own feedback banner — the desktop never trusts this flag and re-resolves the code itself (`searchProducts({ barcode })`) when adding it to the cart, exactly like every other scan input path.
+- No new permission: session creation reuses `sales.create` (the same gate as barcode search in `catalog.routes.ts`), since this is part of building a bill, not a standing feature. The phone-facing routes (`phone-info`, `scan`) are public — the URL's `t` token is the credential, not a JWT — and are rate-limited per session id.
+- Expired/stale rows are swept lazily on the next `POST /v1/scanner/sessions` for the shop (`DELETE ... WHERE expires_at < now`), same pattern as `sweepExpiredPairings()` for terminal pairing codes — no separate cron.
+- See `docs/screens/phone-scan.md` and `docs/screens/pos-checkout.md` for the full desktop↔phone flow, and `docs/API.md` § Phone Scanner for the routes.
+
+## 26. Paid user-seat licensing (as-built, migration `038_user_seats.sql`)
+
+- `license_plans.included_user_seats` (default 1) and `tenants.extra_user_seats` (default 0,
+  vendor-set). Entitlement = their sum, computed the same way as POS terminal entitlement (§24)
+  and never stored — independent of it, so buying a seat never affects terminal count or vice
+  versa.
+- No new table: "used" is `COUNT(*) FROM users u JOIN shops s ON s.id = u.shop_id WHERE
+  s.tenant_id = ? AND u.is_active = 1` — every active user row for the tenant, with no per-role
+  carve-out. The subscription's included seat is simply consumed by whichever user occupies it
+  first (in practice the SUPER_ADMIN created at signup).
+- New permission `users.manage`, granted to `SUPER_ADMIN` (not vendor-only) — same idempotent
+  `NOT EXISTS` pattern as `terminals.manage` in `032`.
+- Logic in `application/user-seats.service.ts`, a function-for-function mirror of
+  `terminal.service.ts` against `users` instead of `terminals`. Both the pharmacy self-service
+  path (`users.routes.ts`) and the vendor path (`tenant-admin-ops.service.ts`'s
+  `createTenantUser`) enforce the same entitlement under a `FOR UPDATE` lock on the tenant row;
+  only the vendor's `setExtraUserSeats()` (`PATCH /v1/admin/tenants/:id/user-seats`) can raise it.
+  See `docs/BUSINESS_RULES.md` § Multi-tenancy and licensing and `docs/API.md` § Users.

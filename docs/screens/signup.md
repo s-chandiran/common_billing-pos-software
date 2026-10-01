@@ -37,6 +37,7 @@ header and is the only route in the API that can create a tenant without being l
 `POST /v1/auth/signup` → `signup()` in
 [pos-api.ts](../../apps/web/src/api/pos-api.ts). Request body:
 `{ tenantCode, displayName, adminUsername, adminPassword, contactPhone?, contactEmail? }`.
+`adminPassword` must be at least 8 characters (`newPasswordSchema`, SEC-05).
 
 Server-side (`apps/local-server/src/routes/auth.routes.ts`):
 1. Validates the body with `signupTenantSchema` (`packages/shared-validation`).
@@ -82,7 +83,9 @@ The page persists the session via `saveSession()`, same as [Login](login.md).
 
 ## Known gaps
 
-- No CAPTCHA or other bot-detection beyond the IP+tenantCode rate limit.
+- No CAPTCHA or other bot-detection beyond the rate limit, which is now keyed on the client IP
+  alone — it previously included the caller-supplied `tenantCode`, so rotating that value gave
+  unlimited signups from one address (SEC-02).
 - No email/OTP verification (see Business rules above) — contact fields are trusted, unconfirmed
   bookkeeping only.
 - No terms-of-service or acceptance checkbox on the form.

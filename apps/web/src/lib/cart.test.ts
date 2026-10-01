@@ -3,10 +3,18 @@ import {
   addProduct,
   canAddUnit,
   cartGstTotals,
+  cartNetTotalPaise,
   cartTotalPaise,
   clearCart,
   createCart,
+  distributeBillDiscount,
+  lineDiscountPaise,
   lineGst,
+  lineTotalPaise,
+  pendingAddQuantity,
+  setLineDiscountPaise,
+  setLineDiscountPercent,
+  setUnitMode,
   updateQuantity,
 } from './cart.js';
 
@@ -41,6 +49,59 @@ describe('cart', () => {
     const withOne = addProduct(empty, { ...product, availableQuantity: 1 });
     expect(canAddUnit(withOne, 'p1', 1)).toBe(false);
   });
+
+  it('respects a larger increment when checking stock room', () => {
+    const cart = createCart();
+    expect(canAddUnit(cart, 'p1', 9, 10)).toBe(false);
+    expect(canAddUnit(cart, 'p1', 10, 10)).toBe(true);
+  });
+
+  const stripProduct = {
+    id: 'p2',
+    name: 'Strip Item',
+    sellingPricePaise: 1000,
+    unitsPerPack: 10,
+    unitSellingPricePaise: 100,
+  };
+
+  it('defaults a strip-priced product to Strip mode, one full strip at a time', () => {
+    let cart = addProduct(createCart(), stripProduct);
+    expect(cart.lines[0]?.unitMode).toBe('STRIP');
+    expect(cart.lines[0]?.quantity).toBe(10);
+    expect(cart.lines[0]?.unitPricePaise).toBe(100);
+
+    cart = addProduct(cart, stripProduct);
+    expect(cart.lines[0]?.quantity).toBe(20);
+    expect(pendingAddQuantity(cart, stripProduct)).toBe(10);
+  });
+
+  it('still defaults a plain product (no strip pricing) to Tablet mode, quantity 1', () => {
+    const cart = addProduct(createCart(), product);
+    expect(cart.lines[0]?.unitMode).toBe('TABLET');
+    expect(cart.lines[0]?.quantity).toBe(1);
+    expect(pendingAddQuantity(createCart(), product)).toBe(1);
+  });
+
+  it('prices Tablet mode from the current pack, not a stale per-tablet price', () => {
+    // ₹5.90 strip. Stored tablet price ₹0.59 is the old ÷10 figure; pack is now 12.
+    const cart = addProduct(createCart(), {
+      id: 'p12',
+      name: 'Twelve',
+      sellingPricePaise: 590,
+      unitsPerPack: 12,
+      unitSellingPricePaise: 59,
+    });
+    expect(cart.lines[0]?.unitMode).toBe('STRIP');
+    expect(cart.lines[0]?.unitPricePaise).toBe(49);
+
+    const asTablet = setUnitMode(cart, 'p12', 'TABLET');
+    expect(asTablet.lines[0]?.unitMode).toBe('TABLET');
+    expect(asTablet.lines[0]?.quantity).toBe(12);
+    expect(asTablet.lines[0]?.unitPricePaise).toBe(49);
+
+    const backToStrip = setUnitMode(asTablet, 'p12', 'STRIP');
+    expect(backToStrip.lines[0]?.unitPricePaise).toBe(49);
+  });
 });
 
 describe('cartGstTotals', () => {
@@ -71,5 +132,65 @@ describe('cartGstTotals', () => {
 
     const zeroRated = addProduct(createCart(), { ...product, gstRatePercent: 0 });
     expect(cartGstTotals(zeroRated)).toEqual({ cgstPaise: 0, sgstPaise: 0 });
+  });
+});
+
+describe('line and bill discounts', () => {
+  const product = { id: 'p1', name: 'Item', sellingPricePaise: 1000 };
+
+  it('applies a line-level percent discount to the line total', () => {
+    let cart = addProduct(createCart(), product);
+    cart = updateQuantity(cart, 'p1', 4); // gross 4000
+    cart = setLineDiscountPercent(cart, 'p1', 10);
+    expect(lineDiscountPaise(cart.lines[0]!)).toBe(400);
+    expect(lineTotalPaise(cart.lines[0]!)).toBe(3600);
+  });
+
+  it('back-solves the percent when a rupee discount is set directly', () => {
+    let cart = addProduct(createCart(), product); // gross 1000
+    cart = setLineDiscountPaise(cart, 'p1', 250);
+    expect(cart.lines[0]?.discountPercent).toBeCloseTo(25);
+    expect(lineDiscountPaise(cart.lines[0]!)).toBe(250);
+  });
+
+  it('clamps a rupee discount to the line gross', () => {
+    let cart = addProduct(createCart(), product); // gross 1000
+    cart = setLineDiscountPaise(cart, 'p1', 5000);
+    expect(lineDiscountPaise(cart.lines[0]!)).toBe(1000);
+    expect(lineTotalPaise(cart.lines[0]!)).toBe(0);
+  });
+
+  it('distributes a bill-level discount proportionally across lines', () => {
+    let cart = addProduct(createCart(), product); // 1000
+    cart = addProduct(cart, { id: 'p2', name: 'Other', sellingPricePaise: 3000 }); // 3000, total 4000
+    const shares = distributeBillDiscount(cart, 400);
+    expect(shares.map((s) => s.totalDiscountPaise).reduce((a, b) => a + b, 0)).toBe(400);
+    expect(shares[0]!.totalDiscountPaise).toBe(100); // 1000/4000 * 400
+    expect(shares[1]!.totalDiscountPaise).toBe(300);
+    expect(cartNetTotalPaise(cart, 400)).toBe(3600);
+  });
+
+  it('clamps a bill discount to the cart total instead of going negative', () => {
+    const cart = addProduct(createCart(), product); // 1000
+    expect(cartNetTotalPaise(cart, 5000)).toBe(0);
+  });
+
+  it('keeps two pinned batches of one product, and a normal add, as separate lines', () => {
+    const batchA = { ...product, pinnedBatchId: 'batch-a', batchNumber: 'A', expiryDate: '2027-09-01' };
+    const batchB = { ...product, pinnedBatchId: 'batch-b', batchNumber: 'B', expiryDate: '2028-02-01' };
+    let cart = addProduct(createCart(), batchA);
+    cart = addProduct(cart, batchB);
+    cart = addProduct(cart, product);
+    expect(cart.lines).toHaveLength(3);
+    expect(cart.lines.map((line) => line.pinnedBatchId ?? null)).toEqual(['batch-a', 'batch-b', null]);
+
+    cart = addProduct(cart, batchA);
+    expect(cart.lines).toHaveLength(3);
+    expect(cart.lines[0]?.quantity).toBe(2);
+    expect(cart.lines[1]?.quantity).toBe(1);
+    expect(cart.lines[2]?.quantity).toBe(1);
+
+    cart = updateQuantity(cart, 'batch-b', 0);
+    expect(cart.lines.map((line) => line.pinnedBatchId ?? null)).toEqual(['batch-a', null]);
   });
 });

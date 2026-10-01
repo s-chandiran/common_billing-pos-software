@@ -4,6 +4,7 @@ import { evaluateLicense } from '../licensing/license-policy.js';
 import type {
   AccessTokenPayload,
   AuthUser,
+  LicenseSummary,
   LoginResult,
   RefreshResult,
   SessionRepository,
@@ -29,6 +30,10 @@ export interface AuthServiceDeps {
   now?: () => Date;
   generateId?: () => string;
   generateRefreshToken?: () => string;
+  /** Self-hosted/dev escape hatch — see LICENSE_ENFORCEMENT_DISABLED in the local-server
+   *  config. When true, resolveActiveTenant() skips evaluateLicense() entirely, the same
+   *  way it already does for the SYSTEM tenant. */
+  licenseEnforcementDisabled?: boolean;
 }
 
 export class AuthService {
@@ -128,7 +133,7 @@ export class AuthService {
   private async resolveActiveTenant(
     identifier: string,
     opts: { byId: boolean } = { byId: false },
-  ): Promise<TenantRecord & { licenseWarning?: { daysRemaining: number; message: string } }> {
+  ): Promise<TenantRecord & { licenseWarning?: { daysRemaining: number; message: string }; license?: LicenseSummary }> {
     const tenant = opts.byId
       ? await this.deps.tenantRepo.resolveTenantById(identifier)
       : await this.deps.tenantRepo.resolveTenantByCode(identifier);
@@ -142,9 +147,15 @@ export class AuthService {
     if (tenant.isSystemTenant) {
       return tenant;
     }
+    if (this.deps.licenseEnforcementDisabled) {
+      return tenant;
+    }
 
     const license = await this.deps.tenantRepo.getCurrentLicense(tenant.id);
     const state = evaluateLicense(license, this.now());
+    const licenseSummary: LicenseSummary | undefined = license
+      ? { planCode: license.planCode, planName: license.planName, expiresAt: license.expiresAt }
+      : undefined;
 
     if (state.status === 'BLOCKED') {
       const messages: Record<typeof state.reason, string> = {
@@ -159,6 +170,7 @@ export class AuthService {
     if (state.status === 'GRACE') {
       return {
         ...tenant,
+        ...(licenseSummary ? { license: licenseSummary } : {}),
         licenseWarning: {
           daysRemaining: state.daysRemaining,
           message: `Your license has expired. Renew within ${state.daysRemaining} day(s) to avoid service interruption.`,
@@ -166,12 +178,12 @@ export class AuthService {
       };
     }
 
-    return tenant;
+    return { ...tenant, ...(licenseSummary ? { license: licenseSummary } : {}) };
   }
 
   private async createSessionForUser(
     user: AuthUser,
-    tenant: TenantRecord & { licenseWarning?: { daysRemaining: number; message: string } },
+    tenant: TenantRecord & { licenseWarning?: { daysRemaining: number; message: string }; license?: LicenseSummary },
     terminal: TerminalRecord | null,
   ): Promise<LoginResult> {
     const now = this.now();
@@ -220,6 +232,7 @@ export class AuthService {
       },
       terminal,
       ...(tenant.licenseWarning ? { licenseWarning: tenant.licenseWarning } : {}),
+      ...(tenant.license ? { license: tenant.license } : {}),
     };
   }
 }

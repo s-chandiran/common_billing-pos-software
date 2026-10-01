@@ -24,17 +24,52 @@ Consequences that apply to every screen doc below:
 - Both bundles are built by Vite from the two `input` entries in
   [vite.config.ts](../../apps/web/vite.config.ts).
 
-**Sidebar grouping (`AppShell.tsx`).** Existing screens are grouped under collapsible section
-headers — Sales (POS Checkout, Sales), Inventory, Purchases, CRM (Customers), Settings; Dashboard sits
-on top. A section renders only if at least one of its items is permitted (same permission gates as
-before). Collapsed sections persist in `localStorage` key `pos.sidebar.collapsed` (failures ignored).
-Theme colours are CSS variables on `:root` in `styles.css` (`--primary` teal `#0f766e`, etc.).
+**Top nav (`AppShell.tsx`, desktop ≥900px).** Permitted screens sit in a horizontal `.app-topnav`
+bar (brand, grouped nav, plan badge, live clock, signed-in user name, Log out) — not a left sidebar,
+and the nav does not scroll horizontally. Top-level items: Dashboard, POS Checkout, Sales, Inventory, Reports,
+Customers, Settings. **Sales** opens Sales and GST Summary. **Inventory** opens Inventory, Barcode
+Labels, and Purchase. **Reports** is its own screen (product-wise sales, purchase lines, current stock),
+shown only with `reports.view`. A group the user has no permission for is omitted. A group with only one
+permitted screen renders as that screen's own button (no one-item menu). The group button stays
+highlighted while any of its screens is open, including Purchase review. Click opens a menu; Escape,
+a click outside, or picking an item closes it, and only one menu is open at a time. POS Checkout is
+shown to every signed-in user. The mobile hamburger list below stays flat (every permitted screen,
+not grouped). Theme colours are CSS variables on `:root` in `styles.css` (`--primary` teal
+`#0f766e`, etc.).
+- **Plan badge** (`.app-topnav-plan-badge`) reads `getStoredLicense()` (`pos.license`, set at
+  login/signup from `LoginResult.license` — omitted entirely for a system tenant or when
+  `LICENSE_ENFORCEMENT_DISABLED` skips the license lookup, so the badge silently doesn't render
+  there). Label is `TRIAL` for the trial plan, else the plan's `license_plans.display_name`
+  uppercased (`planBadgeLabel()` in `AppShell.tsx`); hovering shows the expiry date. It is **not**
+  refreshed on `POST /v1/auth/refresh` — a renewal mid-session updates the badge only on the next
+  login, same as the stored tenant/user info.
+- **Clock** (`.app-topnav-clock`) is `new Date()` re-rendered every second via `setInterval`,
+  formatted with the browser's own locale/timezone (`toLocaleDateString`/`toLocaleTimeString`) —
+  deliberately **not** forced to `Asia/Kolkata` like the printed-receipt timestamps, since this is
+  the live wall clock for whoever is at the terminal, not a record of a past sale. At `≥1280px` it
+  shows the weekday and date plus the time with seconds (`.app-topnav-clock-full`). Below `1280px`
+  (and still above the `900px` hamburger) the bar compacts so the labels still fit on one row:
+  hours and minutes only (`.app-topnav-clock-short`), the signed-in name is hidden, the shop name
+  ellipsizes, and the icons on the top-level buttons are hidden. Dropdown rows keep their icons.
+- Both are desktop-only (`.app-topnav` only) — the mobile `<900px` menu below does not show them.
+
+**Mobile (<900px width).** `.app-topnav` is hidden; a `.app-topbar` (hamburger + brand name) takes
+over. Tapping the hamburger toggles `.mobile-menu` — the same nav list plus user name and Log out —
+open in flow directly below the bar, pushing the page content down. There is no backdrop/overlay;
+it closes by tapping the hamburger again or by picking a nav item (the `view`-change effect closes
+it automatically), and Escape also closes it. Data tables across both bundles switch from their
+desktop grid to a stacked-card layout (one bordered card per row, each field shown as a label/value
+pair) instead of horizontal scroll — see the `table-card-mobile` gotcha in `.claude/CLAUDE.md` for
+which class drives this and which screens have it. Applies to every screen below; not repeated
+per-screen doc.
 
 ## Shared session and API behaviour
 
 - **POS session** — `sessionStorage` keys `pos.accessToken`, `pos.refreshToken`, `pos.user`,
-  `pos.tenant` ([session.ts](../../apps/web/src/lib/session.ts)). Cleared on logout and lost when
-  the tab closes.
+  `pos.tenant`, `pos.license` ([session.ts](../../apps/web/src/lib/session.ts)). `pos.license`
+  (`{ planCode, planName, expiresAt }`) backs the top-nav plan badge and is only ever written at
+  login/signup — there is no key for it when `LoginResult.license` was omitted. Cleared on logout
+  and lost when the tab closes.
 - **Admin session** — separate `sessionStorage` keys `admin.accessToken`, `admin.user`
   ([admin-session.ts](../../apps/web/src/admin/lib/admin-session.ts)). The two sessions are
   independent; signing out of one does not affect the other.
@@ -82,15 +117,20 @@ Theme colours are CSS variables on `:root` in `styles.css` (`--primary` teal `#0
 | --- | --- | --- |
 | Login | *(pre-auth)* | [login.md](login.md) |
 | Signup (self-service, 14-day trial) | *(pre-auth)* | [signup.md](signup.md) |
+| Phone Scanner (phone-side page, opened by QR from POS Checkout) | *(pre-auth, token in URL)* | [phone-scan.md](phone-scan.md) |
 | Dashboard | `dashboard` | [dashboard.md](dashboard.md) — KPIs, quick actions, stock/expiry alerts |
 | POS Checkout | `pos` | [pos-checkout.md](pos-checkout.md) |
 | Inventory / Products | `inventory` | [inventory-products.md](inventory-products.md) |
-| Purchases → Import invoice | `purchases` | [purchase-import.md](purchase-import.md) |
+| Barcode Labels | `barcode-labels` | [barcode-labels.md](barcode-labels.md) |
+| Purchases → Purchase | `purchases` | [purchase-import.md](purchase-import.md) |
 | Purchases → Review import | `purchase-review` | [purchase-import-review.md](purchase-import-review.md) |
 | Shop Settings | `settings` | [shop-settings.md](shop-settings.md) |
 | Shop Settings → WhatsApp notifications | `settings` (section) | [shop-settings-whatsapp.md](shop-settings-whatsapp.md) — SUPER_ADMIN only |
+| Shop Settings → Email report | `settings` (section) | [shop-settings-email.md](shop-settings-email.md) — SUPER_ADMIN only |
 | Customers | `customers` | [customers.md](customers.md) |
 | Sales | `sales` | [sales.md](sales.md) |
+| GST Summary | `gst-summary` | [gst-summary.md](gst-summary.md) |
+| Reports | `reports` | [reports.md](reports.md) |
 
 ## Vendor admin portal screens
 

@@ -121,9 +121,18 @@ export async function apiRequest<T>(
   return json.data as T;
 }
 
-export async function apiUpload<T>(path: string, token: string, file: File, fieldName = 'file'): Promise<T> {
+export async function apiUpload<T>(
+  path: string,
+  token: string,
+  file: File,
+  fieldName = 'file',
+  fields?: Record<string, string>,
+): Promise<T> {
   const body = new FormData();
   body.append(fieldName, file);
+  if (fields) {
+    for (const [key, value] of Object.entries(fields)) body.append(key, value);
+  }
 
   const res = await fetchWithAuthRetry(
     path,

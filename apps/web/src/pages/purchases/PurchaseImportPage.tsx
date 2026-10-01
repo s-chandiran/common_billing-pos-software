@@ -1,12 +1,19 @@
-import { useCallback, useEffect, useState } from 'react';
-import { listPurchaseInvoices, uploadPurchaseInvoice, type PurchaseInvoiceSummary } from '../../api/pos-api.js';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { formatPaise } from '@retail-pos/shared-utils';
+import {
+  listPurchaseInvoices,
+  uploadPurchaseInvoice,
+  type PurchaseInvoiceSummary,
+  type PurchaseInvoiceView,
+} from '../../api/pos-api.js';
 import { ApiError } from '../../api/client.js';
 import { getAccessToken } from '../../lib/session.js';
 
 const HISTORY_PAGE_SIZE = 10;
 
 interface PurchaseImportPageProps {
-  onImported: (importId: string) => void;
+  onReviewPending: (file: File, view: PurchaseInvoiceView) => void;
+  onOpenSaved: (importId: string) => void;
 }
 
 function rupees(paise: number): string {
@@ -20,7 +27,13 @@ function statusLabel(status: string): string {
   return status;
 }
 
-export function PurchaseImportPage({ onImported }: PurchaseImportPageProps) {
+const STATUS_BADGE_CLASS: Record<string, string> = {
+  CONFIRMED: 'badge-success',
+  REVIEW: 'badge-warning',
+  FAILED: 'badge-danger',
+};
+
+export function PurchaseImportPage({ onReviewPending, onOpenSaved }: PurchaseImportPageProps) {
   const token = getAccessToken();
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -31,6 +44,11 @@ export function PurchaseImportPage({ onImported }: PurchaseImportPageProps) {
   const [historyTotal, setHistoryTotal] = useState(0);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
+
+  const [search, setSearch] = useState('');
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
 
   const loadHistory = useCallback(
     async (page: number) => {
@@ -62,7 +80,7 @@ export function PurchaseImportPage({ onImported }: PurchaseImportPageProps) {
       setUploading(true);
       try {
         const result = await uploadPurchaseInvoice(token, file);
-        onImported(result.importId);
+        onReviewPending(file, result);
       } catch (err) {
         setError(err instanceof ApiError || err instanceof Error ? err.message : 'Upload failed');
       } finally {
@@ -70,7 +88,7 @@ export function PurchaseImportPage({ onImported }: PurchaseImportPageProps) {
         void loadHistory(1);
       }
     },
-    [token, onImported, loadHistory],
+    [token, onReviewPending, loadHistory],
   );
 
   function onFile(file: File | undefined) {
@@ -82,14 +100,96 @@ export function PurchaseImportPage({ onImported }: PurchaseImportPageProps) {
     void upload(file);
   }
 
+  const hasFilters = Boolean(search.trim() || from || to || statusFilter);
+
+  // Filters run over the currently loaded page only — there is no server-side
+  // filter param on this endpoint, and adding one is out of scope here.
+  const filteredHistory = useMemo(() => {
+    const term = search.trim().toLowerCase();
+    return history.filter((invoice) => {
+      if (term && !invoice.billNo.toLowerCase().includes(term) && !invoice.supplierName.toLowerCase().includes(term)) {
+        return false;
+      }
+      if (from && invoice.billDate < from) return false;
+      if (to && invoice.billDate > to) return false;
+      if (statusFilter && invoice.status !== statusFilter) return false;
+      return true;
+    });
+  }, [history, search, from, to, statusFilter]);
+
+  const filteredTotalPaise = useMemo(
+    () => filteredHistory.reduce((sum, invoice) => sum + invoice.grandTotalPaise, 0),
+    [filteredHistory],
+  );
+
   return (
     <div className="dashboard-page">
       <div className="dashboard-header">
         <div>
-          <h2>Import invoice</h2>
-          <p className="muted">Upload a Credence Pharma PDF. Stock is not changed until you review and confirm.</p>
+          <h2>Purchase</h2>
+          <p className="muted">
+            Upload a Credence Pharma PDF. Nothing is stored until you click Confirm import.
+          </p>
         </div>
       </div>
+
+      <div className="stat-grid">
+        <article className="stat-card">
+          <p className="stat-label">Purchases</p>
+          <p className="stat-value">{filteredHistory.length}</p>
+          {hasFilters ? <p className="stat-note">Matching current filters</p> : null}
+        </article>
+        <article className="stat-card">
+          <p className="stat-label">Total Purchases</p>
+          <p className="stat-value">{formatPaise(filteredTotalPaise)}</p>
+          {hasFilters ? <p className="stat-note">Matching current filters</p> : null}
+        </article>
+      </div>
+
+      <section className="panel purchases-toolbar">
+        <div className="filter-row">
+          <label>
+            Search
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Bill no or supplier"
+              autoComplete="off"
+            />
+          </label>
+          <label>
+            From
+            <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
+          </label>
+          <label>
+            To
+            <input type="date" value={to} onChange={(e) => setTo(e.target.value)} />
+          </label>
+          <label>
+            Status
+            <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+              <option value="">All</option>
+              <option value="REVIEW">In review</option>
+              <option value="CONFIRMED">Confirmed</option>
+              <option value="FAILED">Failed</option>
+            </select>
+          </label>
+          {hasFilters ? (
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => {
+                setSearch('');
+                setFrom('');
+                setTo('');
+                setStatusFilter('');
+              }}
+            >
+              Clear filters
+            </button>
+          ) : null}
+        </div>
+      </section>
 
       <section className="panel">
         <label
@@ -133,10 +233,12 @@ export function PurchaseImportPage({ onImported }: PurchaseImportPageProps) {
           <p className="muted">Loading…</p>
         ) : history.length === 0 ? (
           <p className="muted">No invoices imported yet.</p>
+        ) : filteredHistory.length === 0 ? (
+          <p className="muted list-empty">No invoices match these filters.</p>
         ) : (
           <>
             <div className="table-wrap">
-              <table className="dashboard-table">
+              <table className="dashboard-table table-card-mobile">
                 <thead>
                   <tr>
                     <th>Bill no</th>
@@ -150,21 +252,25 @@ export function PurchaseImportPage({ onImported }: PurchaseImportPageProps) {
                   </tr>
                 </thead>
                 <tbody>
-                  {history.map((invoice) => (
+                  {filteredHistory.map((invoice) => (
                     <tr
                       key={invoice.id}
                       className="row-clickable"
-                      onClick={() => onImported(invoice.id)}
+                      onClick={() => onOpenSaved(invoice.id)}
                       title={invoice.status === 'FAILED' ? (invoice.failedReason ?? undefined) : undefined}
                     >
-                      <td>{invoice.billNo}</td>
-                      <td>{invoice.billDate}</td>
-                      <td>{invoice.supplierName}</td>
-                      <td>{invoice.fileName}</td>
-                      <td>{invoice.totalItems}</td>
-                      <td>₹{rupees(invoice.grandTotalPaise)}</td>
-                      <td>{statusLabel(invoice.status)}</td>
-                      <td>{invoice.createdAt.slice(0, 10)}</td>
+                      <td data-label="Bill no">{invoice.billNo}</td>
+                      <td data-label="Bill date">{invoice.billDate}</td>
+                      <td data-label="Supplier">{invoice.supplierName}</td>
+                      <td data-label="File">{invoice.fileName}</td>
+                      <td data-label="Items">{invoice.totalItems}</td>
+                      <td data-label="Total">₹{rupees(invoice.grandTotalPaise)}</td>
+                      <td data-label="Status">
+                        <span className={`badge ${STATUS_BADGE_CLASS[invoice.status] ?? ''}`}>
+                          {statusLabel(invoice.status)}
+                        </span>
+                      </td>
+                      <td data-label="Imported on">{invoice.createdAt.slice(0, 10)}</td>
                     </tr>
                   ))}
                 </tbody>

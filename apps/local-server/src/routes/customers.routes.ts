@@ -27,6 +27,7 @@ export async function registerCustomersRoutes(
   app: FastifyInstance,
   db: DatabaseConnection,
   jwtSecret: string,
+  licenseEnforcementDisabled = false,
 ): Promise<void> {
   const customersRepo = new MysqlCustomersRepository(db.db);
   const customersService = new CustomersService({ customersRepo });
@@ -36,6 +37,7 @@ export async function registerCustomersRoutes(
     (token) => tokenSigner.verifyAccessToken(token),
     (sessionId) => isSessionRevoked(db.db, sessionId),
     new SqlTenantRepository(db.db),
+    licenseEnforcementDisabled,
   );
 
   const shopId = requireShopId;

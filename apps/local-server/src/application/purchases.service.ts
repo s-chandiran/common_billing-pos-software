@@ -1,7 +1,7 @@
 import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { DomainError } from '@retail-pos/domain-core';
-import type { UpdatePurchaseInvoiceItemsInput } from '@retail-pos/shared-validation';
+import type { ConfirmPurchaseUploadInput, UpdatePurchaseInvoiceItemsInput } from '@retail-pos/shared-validation';
 import { PurchaseInvoicePdfParser } from '../infrastructure/pdf/pdf-to-text-parser.js';
 import { extractPdfText } from '../infrastructure/pdf/extract-pdf-text.js';
 import { PurchasesRepository } from '../infrastructure/database/repositories/purchases.repository.js';
@@ -14,6 +14,7 @@ import type {
   PurchaseInvoiceItemRecord,
   PurchaseInvoiceRecord,
   PurchaseMatchStatus,
+  PurchaseParseStatus,
 } from './purchases.types.js';
 
 const PLACEHOLDER_BATCH = /^unknown$/i;
@@ -71,16 +72,6 @@ export interface PurchaseInvoiceListResult {
   total: number;
 }
 
-export interface UploadResult {
-  importId: string;
-  billNo: string;
-  billDate: string;
-  supplierName: string;
-  itemCount: number;
-  validationWarnings: string[];
-  matchSummary: PurchaseInvoiceView['matchSummary'];
-}
-
 function safeFileName(original: string): string {
   const base = basename(original.replace(/\\/g, '/')) || 'invoice.pdf';
   return base.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 180);
@@ -114,11 +105,341 @@ export class PurchasesService {
 
   async upload(input: {
     shopId: string;
+    fileName: string;
+    mimeType: string;
+    buffer: Buffer;
+  }): Promise<PurchaseInvoiceView> {
+    const parsed = await this.readPdf(input);
+    const supplierName = (parsed.supplierName || 'Credence Pharma').trim();
+    const billNo = parsed.billNo.trim();
+    if (!billNo || !parsed.billDate || parsed.items.length === 0) {
+      throw new DomainError(
+        'VALIDATION_ERROR',
+        parsed.validationWarnings.join(' ') || 'Invoice could not be parsed',
+      );
+    }
+
+    const existing = await this.repo.findBySupplierAndBill(input.shopId, supplierName, billNo);
+    if (existing) {
+      throw new DomainError(
+        'CONFLICT',
+        `Invoice ${billNo} was already imported on ${formatImportedOn(existing.createdAt)}.`,
+      );
+    }
+
+    const now = new Date().toISOString();
+    const invoiceId = crypto.randomUUID();
+    const catalogNames = await this.repo.listProductNames(input.shopId);
+    const catalog = groupProductsByNormalizedName(catalogNames);
+    const byId = new Map(catalogNames.map((product) => [product.id, product]));
+    const items: PurchaseItemView[] = parsed.items.map((item) => {
+      const matches = catalog.get(normalizeProductName(item.productName)) ?? [];
+      const uniqueMatch = matches.length === 1 ? matches[0] : null;
+      const productId = uniqueMatch?.id ?? null;
+      const record: PurchaseInvoiceItemRecord = {
+        id: crypto.randomUUID(),
+        invoiceId,
+        sNo: item.sNo,
+        hsnCode: item.hsnCode || null,
+        productName: item.productName,
+        batchNo: item.batchNo.trim(),
+        expDate: item.expDate.trim(),
+        mrpPaise: item.mrpPaise,
+        saleRatePaise: item.saleRatePaise,
+        purchaseCostPaise: item.purchaseCostPaise,
+        costPerBaseUnitPaise: null,
+        sellingPricePaise: null,
+        unitSellingPricePaise: null,
+        quantity: item.quantity,
+        purchaseUnit: null,
+        packSize: null,
+        baseUnit: null,
+        baseQuantity: null,
+        amountPaise: item.amountPaise,
+        taxablePaise: item.taxablePaise,
+        cgstPercent: item.cgstPercent,
+        cgstPaise: item.cgstPaise,
+        sgstPercent: item.sgstPercent,
+        sgstPaise: item.sgstPaise,
+        totalPaise: item.totalPaise,
+        productId,
+        matchStatus: uniqueMatch ? 'MATCHED' : 'UNMATCHED',
+        parseStatus:
+          item.parseStatus === 'OK' && isUsableBatchNo(item.batchNo) && isUsableExpiryDate(item.expDate)
+            ? 'OK'
+            : 'REVIEW_REQUIRED',
+        freeQty: null,
+        scheme: null,
+        schemePercent: null,
+        discountPercent: null,
+        barcodeValue: null,
+        isManual: false,
+        ...EMPTY_PRODUCT_SNAPSHOT,
+      };
+      return {
+        ...record,
+        matchedProduct: productId ? (byId.get(productId) ?? null) : null,
+        matchCandidates: uniqueMatch ? [] : matches,
+      };
+    });
+
+    return {
+      invoice: {
+        id: invoiceId,
+        shopId: input.shopId,
+        billNo,
+        billDate: parsed.billDate,
+        supplierName,
+        supplierGst: parsed.supplierGst || null,
+        buyerGst: parsed.buyerGst || null,
+        fileName: input.fileName,
+        filePath: '',
+        status: 'REVIEW',
+        totalItems: items.length,
+        subtotalPaise: items.reduce((sum, item) => sum + item.amountPaise, 0),
+        cgstPaise: items.reduce((sum, item) => sum + item.cgstPaise, 0),
+        sgstPaise: items.reduce((sum, item) => sum + item.sgstPaise, 0),
+        grandTotalPaise: parsed.grandTotalPaise,
+        billDiscountPaise: 0,
+        netAmountPaise: parsed.grandTotalPaise,
+        validationWarnings: parsed.validationWarnings,
+        createdAt: now,
+        createdBy: '',
+        confirmedAt: null,
+        confirmedBy: null,
+        failedReason: null,
+      },
+      items,
+      matchSummary: matchSummary(items),
+    };
+  }
+
+  /**
+   * The only write for a newly uploaded bill. The PDF and every table row
+   * (invoice, lines, products, batches, stock) land in one transaction.
+   */
+  async confirmUpload(input: {
+    shopId: string;
     userId: string;
     fileName: string;
     mimeType: string;
     buffer: Buffer;
-  }): Promise<UploadResult> {
+    body: ConfirmPurchaseUploadInput;
+  }): Promise<ConfirmSummary & { importId: string }> {
+    const parsed = await this.readPdf(input);
+    const supplierName = (parsed.supplierName || 'Credence Pharma').trim();
+    const submitted = input.body.invoice;
+    if (!parsed.billNo.trim() || parsed.billNo.trim() !== submitted.billNo || supplierName !== submitted.supplierName) {
+      throw new DomainError('VALIDATION_ERROR', 'This PDF is not the invoice you reviewed.');
+    }
+    // Every parsed line must still be present (no silently dropped row), but extra sNo values
+    // are allowed — those are manually-added lines with no PDF counterpart (migration 039).
+    const parsedSnos = new Set(parsed.items.map((item) => item.sNo));
+    const submittedSnos = input.body.items.map((item) => item.sNo);
+    const submittedSnoSet = new Set(submittedSnos);
+    if (
+      submittedSnos.length !== submittedSnoSet.size ||
+      !Array.from(parsedSnos).every((sNo) => submittedSnoSet.has(sNo))
+    ) {
+      throw new DomainError('VALIDATION_ERROR', 'Reviewed lines do not match the PDF.');
+    }
+
+    const existing = await this.repo.findBySupplierAndBill(input.shopId, supplierName, submitted.billNo);
+    if (existing) {
+      throw new DomainError(
+        'CONFLICT',
+        `Invoice ${submitted.billNo} was already imported on ${formatImportedOn(existing.createdAt)}.`,
+      );
+    }
+
+    const now = new Date().toISOString();
+    const invoiceId = crypto.randomUUID();
+
+    // Re-check the catalog right before writing, instead of trusting the matchStatus decided
+    // back at upload()'s parse time. That snapshot goes stale whenever a second invoice for the
+    // same product is confirmed in between — e.g. invoice A creates "Paracetamol X" while invoice
+    // B, parsed a minute earlier, still thinks it's NEW. Without this, B mints a duplicate product
+    // (its own product/batch/inventory_balances row) instead of adding stock to the one A just
+    // created, which is exactly the "only the newly imported quantity shows" symptom: two separate
+    // products with the same name, each holding only its own import's quantity. This still can't
+    // catch two invoices confirmed concurrently (the two DB writes aren't serialized against each
+    // other), only the far more common back-to-back case.
+    const currentCatalog = groupProductsByNormalizedName(await this.repo.listProductNames(input.shopId));
+    // The client chooses which existing product an ambiguous name resolves to
+    // (matchStatus 'MATCHED' + an explicit productId) — never trust that id
+    // without checking it's actually one of this shop's products first. Every
+    // write further down (product_batches, inventory_balances, the
+    // `UPDATE products ... WHERE id = ?` in confirmWithin()) keys off this
+    // productId, and some of those writes don't repeat the shop_id filter.
+    const catalogIds = new Set(Array.from(currentCatalog.values()).flat().map((product) => product.id));
+
+    const stamped = input.body.items.map((item) => {
+      const id = crypto.randomUUID();
+      const packSize = item.packSize ?? null;
+      const requestedParse: PurchaseParseStatus = item.parseStatus ?? 'REVIEW_REQUIRED';
+      const parseStatus: PurchaseParseStatus =
+        requestedParse === 'OK' && isUsableBatchNo(item.batchNo) && isUsableExpiryDate(item.expDate)
+          ? 'OK'
+          : requestedParse === 'OK'
+            ? 'REVIEW_REQUIRED'
+            : requestedParse;
+
+      let matchStatus = item.matchStatus;
+      let productId = matchStatus === 'MATCHED' ? (item.productId ?? null) : null;
+      if (matchStatus === 'MATCHED' && (!productId || !catalogIds.has(productId))) {
+        throw new DomainError(
+          'VALIDATION_ERROR',
+          `Item ${item.sNo}: the matched product does not belong to this shop's catalog`,
+        );
+      }
+      if (matchStatus === 'NEW') {
+        const freshMatches = currentCatalog.get(normalizeProductName(item.productName)) ?? [];
+        if (freshMatches.length === 1 && freshMatches[0]) {
+          matchStatus = 'MATCHED';
+          productId = freshMatches[0].id;
+        }
+      }
+
+      return {
+        id,
+        invoiceId,
+        sNo: item.sNo,
+        hsnCode: item.hsnCode?.trim() || null,
+        productName: item.productName.trim(),
+        batchNo: item.batchNo.trim(),
+        expDate: item.expDate,
+        mrpPaise: item.mrpPaise,
+        saleRatePaise: item.saleRatePaise,
+        purchaseCostPaise: item.purchaseCostPaise ?? null,
+        quantity: item.quantity,
+        amountPaise: item.amountPaise,
+        taxablePaise: item.taxablePaise,
+        cgstPercent: item.cgstPercent,
+        cgstPaise: item.cgstPaise,
+        sgstPercent: item.sgstPercent,
+        sgstPaise: item.sgstPaise,
+        totalPaise: item.totalPaise,
+        productId,
+        matchStatus,
+        parseStatus,
+        purchaseUnit: item.purchaseUnit ?? null,
+        packSize,
+        baseUnit: item.baseUnit ?? null,
+        baseQuantity: packSize != null ? item.quantity * packSize : null,
+        sellingPricePaise: item.sellingPricePaise ?? null,
+        unitSellingPricePaise: item.unitSellingPricePaise ?? null,
+        freeQty: item.freeQty ?? null,
+        scheme: item.scheme ?? null,
+        schemePercent: item.schemePercent ?? null,
+        discountPercent: item.discountPercent ?? null,
+        barcodeValue: item.barcodeValue?.trim() || null,
+        isManual: !parsedSnos.has(item.sNo),
+      };
+    });
+
+    const confirmItems = buildConfirmItems(stamped);
+    const filePath = this.allocateFilePath(input.fileName);
+    writeFileSync(filePath, input.buffer);
+    try {
+      const summary = await this.repo.insertAndConfirm(
+        {
+          id: invoiceId,
+          shopId: input.shopId,
+          billNo: submitted.billNo,
+          billDate: submitted.billDate,
+          supplierName,
+          supplierGst: submitted.supplierGst ?? '',
+          buyerGst: submitted.buyerGst ?? '',
+          fileName: input.fileName,
+          filePath,
+          status: 'REVIEW',
+          totalItems: stamped.length,
+          subtotalPaise: stamped.reduce((sum, item) => sum + item.amountPaise, 0),
+          cgstPaise: stamped.reduce((sum, item) => sum + item.cgstPaise, 0),
+          sgstPaise: stamped.reduce((sum, item) => sum + item.sgstPaise, 0),
+          grandTotalPaise: submitted.grandTotalPaise,
+          billDiscountPaise: submitted.billDiscountPaise ?? 0,
+          netAmountPaise: submitted.netAmountPaise ?? (submitted.grandTotalPaise - (submitted.billDiscountPaise ?? 0)),
+          validationWarnings: submitted.validationWarnings ?? [],
+          createdAt: now,
+          createdBy: input.userId,
+          failedReason: null,
+        },
+        stamped.map((item) => ({
+          id: item.id,
+          invoiceId,
+          sNo: item.sNo,
+          hsnCode: item.hsnCode ?? '',
+          productName: item.productName,
+          batchNo: item.batchNo,
+          expDate: item.expDate,
+          mrpPaise: item.mrpPaise,
+          saleRatePaise: item.saleRatePaise,
+          purchaseCostPaise: item.purchaseCostPaise,
+          quantity: item.quantity,
+          amountPaise: item.amountPaise,
+          taxablePaise: item.taxablePaise,
+          cgstPercent: item.cgstPercent,
+          cgstPaise: item.cgstPaise,
+          sgstPercent: item.sgstPercent,
+          sgstPaise: item.sgstPaise,
+          totalPaise: item.totalPaise,
+          productId: item.productId,
+          matchStatus: item.matchStatus,
+          parseStatus: item.parseStatus,
+          freeQty: item.freeQty,
+          scheme: item.scheme,
+          schemePercent: item.schemePercent,
+          discountPercent: item.discountPercent,
+          barcodeValue: item.barcodeValue,
+          isManual: item.isManual,
+        })),
+        stamped.map((item) => ({
+          id: item.id,
+          productId: item.productId,
+          matchStatus: item.matchStatus,
+          productName: item.productName,
+          hsnCode: item.hsnCode,
+          batchNo: item.batchNo,
+          expDate: item.expDate,
+          mrpPaise: item.mrpPaise,
+          saleRatePaise: item.saleRatePaise,
+          cgstPercent: item.cgstPercent,
+          sgstPercent: item.sgstPercent,
+          purchaseCostPaise: item.purchaseCostPaise,
+          quantity: item.quantity,
+          purchaseUnit: item.purchaseUnit,
+          packSize: item.packSize,
+          baseUnit: item.baseUnit,
+          baseQuantity: item.baseQuantity,
+          sellingPricePaise: item.sellingPricePaise,
+          unitSellingPricePaise: item.unitSellingPricePaise,
+          parseStatus: item.parseStatus,
+          freeQty: item.freeQty,
+          scheme: item.scheme,
+          schemePercent: item.schemePercent,
+          discountPercent: item.discountPercent,
+          barcodeValue: item.barcodeValue,
+        })),
+        input.userId,
+        now,
+        confirmItems,
+      );
+      return { ...summary, importId: invoiceId };
+    } catch (err: unknown) {
+      unlinkQuietly(filePath);
+      const message = String(err);
+      if (message.includes('CONFLICT:')) {
+        throw new DomainError('CONFLICT', 'Invoice was already imported');
+      }
+      if (message.includes('VALIDATION_ERROR:')) {
+        throw new DomainError('VALIDATION_ERROR', message.replace('VALIDATION_ERROR:', '').trim());
+      }
+      throw err;
+    }
+  }
+
+  private async readPdf(input: { fileName: string; mimeType: string; buffer: Buffer }) {
     if (!isPdf(input.fileName, input.mimeType)) {
       throw new DomainError('VALIDATION_ERROR', 'Only PDF invoices can be imported');
     }
@@ -128,117 +449,22 @@ export class PurchasesService {
     if (input.buffer.length > MAX_PDF_BYTES) {
       throw new DomainError('VALIDATION_ERROR', 'PDF must be 10MB or smaller');
     }
-
     let text: string;
     try {
       text = await extractPdfText(input.buffer);
     } catch {
       throw new DomainError('VALIDATION_ERROR', 'Could not read PDF text. Use a text-based invoice, not a scanned image.');
     }
+    return PurchaseInvoicePdfParser.parse(text);
+  }
 
-    const parsed = PurchaseInvoicePdfParser.parse(text);
-    const now = new Date().toISOString();
-    const invoiceId = crypto.randomUUID();
-    const storedName = `${Date.now()}_${safeFileName(input.fileName)}`;
+  private allocateFilePath(fileName: string): string {
+    const storedName = `${Date.now()}_${safeFileName(fileName)}`;
     const filePath = resolve(join(this.uploadDir, storedName));
     if (!filePath.startsWith(resolve(this.uploadDir))) {
       throw new DomainError('VALIDATION_ERROR', 'Invalid file name');
     }
-
-    const supplierName = parsed.supplierName || 'Credence Pharma';
-    const billNo = parsed.billNo;
-
-    if (billNo) {
-      const existing = await this.repo.findBySupplierAndBill(input.shopId, supplierName, billNo);
-      if (existing) {
-        throw new DomainError(
-          'CONFLICT',
-          `Invoice ${billNo} was already imported on ${formatImportedOn(existing.createdAt)}.`,
-        );
-      }
-    }
-
-    const failed =
-      !billNo || !parsed.billDate || parsed.items.length === 0
-        ? parsed.validationWarnings.join(' ') || 'Invoice could not be parsed'
-        : null;
-
-    const catalog = groupProductsByNormalizedName(await this.repo.listProductNames(input.shopId));
-    const itemInputs: InsertInvoiceItemInput[] = parsed.items.map((item) => {
-      const matches = catalog.get(normalizeProductName(item.productName)) ?? [];
-      const uniqueMatch = matches.length === 1 ? matches[0] : null;
-      return {
-        id: crypto.randomUUID(),
-        invoiceId,
-        sNo: item.sNo,
-        hsnCode: item.hsnCode,
-        productName: item.productName,
-        batchNo: item.batchNo.trim(),
-        expDate: item.expDate.trim(),
-        mrpPaise: item.mrpPaise,
-        saleRatePaise: item.saleRatePaise,
-        purchaseCostPaise: item.purchaseCostPaise,
-        quantity: item.quantity,
-        amountPaise: item.amountPaise,
-        taxablePaise: item.taxablePaise,
-        cgstPercent: item.cgstPercent,
-        cgstPaise: item.cgstPaise,
-        sgstPercent: item.sgstPercent,
-        sgstPaise: item.sgstPaise,
-        totalPaise: item.totalPaise,
-        productId: uniqueMatch?.id ?? null,
-        matchStatus: uniqueMatch ? 'MATCHED' : 'UNMATCHED',
-        parseStatus:
-          item.parseStatus === 'OK' && isUsableBatchNo(item.batchNo) && isUsableExpiryDate(item.expDate)
-            ? 'OK'
-            : 'REVIEW_REQUIRED',
-      };
-    });
-
-    writeFileSync(filePath, input.buffer);
-    try {
-      await this.repo.insertDraft(
-        {
-          id: invoiceId,
-          shopId: input.shopId,
-          billNo: billNo || `UNKNOWN-${invoiceId.slice(0, 8)}`,
-          billDate: parsed.billDate || now.slice(0, 10),
-          supplierName,
-          supplierGst: parsed.supplierGst,
-          buyerGst: parsed.buyerGst,
-          fileName: input.fileName,
-          filePath,
-          status: failed ? 'FAILED' : 'REVIEW',
-          totalItems: itemInputs.length,
-          subtotalPaise: itemInputs.reduce((sum, item) => sum + item.amountPaise, 0),
-          cgstPaise: itemInputs.reduce((sum, item) => sum + item.cgstPaise, 0),
-          sgstPaise: itemInputs.reduce((sum, item) => sum + item.sgstPaise, 0),
-          grandTotalPaise: parsed.grandTotalPaise,
-          validationWarnings: parsed.validationWarnings,
-          createdAt: now,
-          createdBy: input.userId,
-          failedReason: failed,
-        },
-        itemInputs,
-      );
-    } catch (err) {
-      unlinkQuietly(filePath);
-      throw err;
-    }
-
-    if (failed) {
-      throw new DomainError('VALIDATION_ERROR', failed);
-    }
-
-    return {
-      importId: invoiceId,
-      billNo,
-      billDate: parsed.billDate,
-      supplierName,
-      itemCount: itemInputs.length,
-      validationWarnings: parsed.validationWarnings,
-      matchSummary: matchSummary(itemInputs),
-    };
+    return filePath;
   }
 
   async listInvoices(shopId: string, page: number, pageSize: number): Promise<PurchaseInvoiceListResult> {
@@ -309,9 +535,28 @@ export class PurchasesService {
 
     const existing = await this.repo.listItems(invoice.id);
     const existingIds = new Set(existing.map((item) => item.id));
-    const patches: ItemPatch[] = body.items.map((item) => {
-      if (!existingIds.has(item.id)) {
-        throw new DomainError('VALIDATION_ERROR', `Unknown item ${item.id}`);
+    // Same reasoning as confirmUpload(): a client picking an existing product
+    // for an ambiguous name sends matchStatus 'MATCHED' + productId, and
+    // that id must actually belong to this shop before it's persisted.
+    const catalogIds = new Set(
+      Array.from(groupProductsByNormalizedName(await this.repo.listProductNames(shopId)).values())
+        .flat()
+        .map((product) => product.id),
+    );
+    // A submitted id not already on the invoice is a line the reviewer added by hand
+    // (migration 039) — insert it (with a server-assigned sNo) instead of rejecting it.
+    let nextSno = existing.reduce((max, row) => Math.max(max, row.sNo), 0);
+
+    const patches: ItemPatch[] = [];
+    const inserts: InsertInvoiceItemInput[] = [];
+
+    for (const item of body.items) {
+      const isNew = !existingIds.has(item.id);
+      if (item.matchStatus === 'MATCHED' && (!item.productId || !catalogIds.has(item.productId))) {
+        throw new DomainError(
+          'VALIDATION_ERROR',
+          `Item ${item.id}: the matched product does not belong to this shop's catalog`,
+        );
       }
       const packSize = item.packSize ?? null;
       const quantity = item.quantity;
@@ -325,31 +570,93 @@ export class PurchasesService {
           : requestedParse === 'OK'
             ? 'REVIEW_REQUIRED'
             : requestedParse;
+      const productId = item.matchStatus === 'MATCHED' ? (item.productId ?? null) : null;
+      const productName = item.productName.trim();
+      const hsnCode = item.hsnCode?.trim() || null;
+      const batchNo = item.batchNo.trim();
+      const purchaseCostPaise = item.purchaseCostPaise ?? null;
+      const baseUnit = item.baseUnit ?? null;
+      const baseQuantity = packSize != null ? quantity * packSize : null;
+      const sellingPricePaise = item.sellingPricePaise ?? null;
+      const unitSellingPricePaise = item.unitSellingPricePaise ?? null;
+      const freeQty = item.freeQty ?? null;
+      const scheme = item.scheme ?? null;
+      const schemePercent = item.schemePercent ?? null;
+      const discountPercent = item.discountPercent ?? null;
+      const barcodeValue = item.barcodeValue?.trim() || null;
 
-      return {
+      const patch: ItemPatch = {
         id: item.id,
-        productId: item.matchStatus === 'MATCHED' ? (item.productId ?? null) : null,
+        productId,
         matchStatus: item.matchStatus,
-        productName: item.productName.trim(),
-        hsnCode: item.hsnCode?.trim() || null,
-        batchNo: item.batchNo.trim(),
+        productName,
+        hsnCode,
+        batchNo,
         expDate: item.expDate,
         mrpPaise: item.mrpPaise,
         saleRatePaise: item.saleRatePaise,
         cgstPercent: item.cgstPercent,
         sgstPercent: item.sgstPercent,
-        purchaseCostPaise: item.purchaseCostPaise ?? null,
+        purchaseCostPaise,
         quantity,
         purchaseUnit: item.purchaseUnit ?? null,
         packSize,
-        baseUnit: item.baseUnit ?? null,
-        baseQuantity: packSize != null ? quantity * packSize : null,
-        sellingPricePaise: item.sellingPricePaise ?? null,
+        baseUnit,
+        baseQuantity,
+        sellingPricePaise,
+        unitSellingPricePaise,
         parseStatus,
+        freeQty,
+        scheme,
+        schemePercent,
+        discountPercent,
+        barcodeValue,
       };
-    });
+      patches.push(patch);
 
-    await this.repo.updateItems(invoice.id, patches);
+      if (isNew) {
+        nextSno += 1;
+        inserts.push({
+          id: item.id,
+          invoiceId: invoice.id,
+          sNo: nextSno,
+          hsnCode: hsnCode ?? '',
+          productName,
+          batchNo,
+          expDate: item.expDate,
+          mrpPaise: item.mrpPaise,
+          saleRatePaise: item.saleRatePaise,
+          purchaseCostPaise,
+          quantity,
+          amountPaise: 0,
+          taxablePaise: 0,
+          cgstPercent: item.cgstPercent,
+          cgstPaise: 0,
+          sgstPercent: item.sgstPercent,
+          sgstPaise: 0,
+          totalPaise: 0,
+          productId,
+          matchStatus: item.matchStatus,
+          parseStatus,
+          freeQty,
+          scheme,
+          schemePercent,
+          discountPercent,
+          barcodeValue,
+          isManual: true,
+        });
+      }
+    }
+
+    const totals =
+      body.billDiscountPaise != null || body.netAmountPaise != null
+        ? {
+            billDiscountPaise: body.billDiscountPaise ?? invoice.billDiscountPaise,
+            netAmountPaise: body.netAmountPaise ?? invoice.netAmountPaise,
+          }
+        : undefined;
+
+    await this.repo.addAndUpdateItems(invoice.id, inserts, patches, totals);
     return this.getInvoice(shopId, id);
   }
 
@@ -359,65 +666,32 @@ export class PurchasesService {
       throw new DomainError('VALIDATION_ERROR', 'Only invoices in REVIEW can be confirmed');
     }
 
-    const confirmItems: ConfirmItemInput[] = [];
-    for (const item of view.items) {
-      if (item.matchStatus === 'SKIPPED') continue;
-      if (item.matchStatus === 'UNMATCHED') {
-        throw new DomainError('VALIDATION_ERROR', `Item ${item.sNo} is still unmatched`);
-      }
-      const matchStatus = item.matchStatus;
-      if (matchStatus !== 'MATCHED' && matchStatus !== 'NEW') continue;
-      if (item.parseStatus === 'REVIEW_REQUIRED') {
+    // Same staleness guard as confirmUpload(): an item can sit in REVIEW marked NEW for a while,
+    // during which another invoice may confirm and create that exact product. Re-check right
+    // before writing so this invoice adds stock to it instead of minting a duplicate product.
+    const currentCatalog = groupProductsByNormalizedName(await this.repo.listProductNames(shopId));
+    const catalogIds = new Set(Array.from(currentCatalog.values()).flat().map((product) => product.id));
+    const items = view.items.map((item) => {
+      if (item.matchStatus !== 'NEW') return item;
+      const freshMatches = currentCatalog.get(normalizeProductName(item.productName)) ?? [];
+      const match = freshMatches.length === 1 ? freshMatches[0] : undefined;
+      if (!match) return item;
+      return { ...item, matchStatus: 'MATCHED' as const, productId: match.id };
+    });
+    // Belt-and-suspenders: updateItems() already rejects a foreign productId at
+    // save time, but confirm() is also reachable for an older REVIEW draft
+    // saved before that check existed — never write a product id this shop
+    // doesn't own.
+    for (const item of items) {
+      if (item.matchStatus === 'MATCHED' && (!item.productId || !catalogIds.has(item.productId))) {
         throw new DomainError(
           'VALIDATION_ERROR',
-          `Item ${item.sNo} still needs review. Mark it accepted after checking the values.`,
+          `Item ${item.sNo}: the matched product does not belong to this shop's catalog`,
         );
       }
-
-      if (
-        !isUsableBatchNo(item.batchNo) ||
-        !isUsableExpiryDate(item.expDate) ||
-        !item.purchaseUnit ||
-        !item.packSize ||
-        item.packSize <= 0 ||
-        !item.baseUnit ||
-        item.purchaseCostPaise == null ||
-        item.sellingPricePaise == null ||
-        item.quantity <= 0
-      ) {
-        throw new DomainError(
-          'VALIDATION_ERROR',
-          `Item ${item.sNo} is missing a valid batch/expiry, pack size, units, purchase cost, or selling price`,
-        );
-      }
-
-      const mrpPerBase = Math.round(item.mrpPaise / item.packSize);
-      if (item.sellingPricePaise > mrpPerBase) {
-        throw new DomainError(
-          'VALIDATION_ERROR',
-          `Item ${item.sNo}: selling price cannot exceed MRP per ${item.baseUnit.toLowerCase()}`,
-        );
-      }
-
-      confirmItems.push({
-        id: item.id,
-        productId: matchStatus === 'MATCHED' ? item.productId : null,
-        matchStatus,
-        productName: item.productName,
-        hsnCode: item.hsnCode,
-        batchNo: item.batchNo,
-        expDate: item.expDate,
-        mrpPaise: item.mrpPaise,
-        purchaseCostPaise: item.purchaseCostPaise,
-        sellingPricePaise: item.sellingPricePaise,
-        quantity: item.quantity,
-        purchaseUnit: item.purchaseUnit,
-        packSize: item.packSize,
-        baseUnit: item.baseUnit,
-        cgstPercent: item.cgstPercent,
-        sgstPercent: item.sgstPercent,
-      });
     }
+
+    const confirmItems = buildConfirmItems(items);
 
     try {
       return await this.repo.confirm(shopId, id, userId, new Date().toISOString(), confirmItems);
@@ -431,4 +705,137 @@ export class PurchasesService {
       throw err;
     }
   }
+}
+
+const EMPTY_PRODUCT_SNAPSHOT = {
+  productSku: null,
+  productCategoryId: null,
+  productSellingPricePaise: null,
+  productIsActive: null,
+  productIsPharmacy: null,
+  productGstRatePercent: null,
+  productHsnCode: null,
+  productPackLabel: null,
+  productCatalogName: null,
+  barcodeId: null,
+  qrcodeId: null,
+} satisfies Pick<
+  PurchaseInvoiceItemRecord,
+  | 'productSku'
+  | 'productCategoryId'
+  | 'productSellingPricePaise'
+  | 'productIsActive'
+  | 'productIsPharmacy'
+  | 'productGstRatePercent'
+  | 'productHsnCode'
+  | 'productPackLabel'
+  | 'productCatalogName'
+  | 'barcodeId'
+  | 'qrcodeId'
+>;
+
+interface ConfirmSource {
+  id: string;
+  sNo: number;
+  matchStatus: PurchaseMatchStatus;
+  parseStatus: PurchaseParseStatus;
+  purchaseUnit: string | null;
+  baseUnit: string | null;
+  packSize: number | null;
+  batchNo: string;
+  expDate: string;
+  purchaseCostPaise: number | null;
+  sellingPricePaise: number | null;
+  unitSellingPricePaise: number | null;
+  saleRatePaise: number;
+  mrpPaise: number;
+  quantity: number;
+  productId: string | null;
+  productName: string;
+  hsnCode: string | null;
+  amountPaise: number;
+  cgstPercent: number;
+  sgstPercent: number;
+  barcodeValue: string | null;
+}
+
+function buildConfirmItems(items: ConfirmSource[]): ConfirmItemInput[] {
+  const confirmItems: ConfirmItemInput[] = [];
+  for (const item of items) {
+    if (item.matchStatus === 'SKIPPED') continue;
+    if (item.matchStatus === 'UNMATCHED') {
+      throw new DomainError('VALIDATION_ERROR', `Item ${item.sNo} is still unmatched`);
+    }
+    const matchStatus = item.matchStatus;
+    if (matchStatus !== 'MATCHED' && matchStatus !== 'NEW') continue;
+    if (item.parseStatus === 'REVIEW_REQUIRED') {
+      throw new DomainError(
+        'VALIDATION_ERROR',
+        `Item ${item.sNo} still needs review. Mark it accepted after checking the values.`,
+      );
+    }
+
+    const stripToTablet = item.purchaseUnit === 'STRIP' && item.baseUnit === 'TABLET';
+    if (stripToTablet && (item.packSize == null || item.packSize <= 0)) {
+      throw new DomainError(
+        'VALIDATION_ERROR',
+        `Item ${item.sNo}: enter how many tablets are in one strip`,
+      );
+    }
+
+    if (
+      !isUsableBatchNo(item.batchNo) ||
+      !isUsableExpiryDate(item.expDate) ||
+      !item.purchaseUnit ||
+      !item.packSize ||
+      item.packSize <= 0 ||
+      !item.baseUnit ||
+      item.purchaseCostPaise == null ||
+      item.sellingPricePaise == null ||
+      item.quantity <= 0
+    ) {
+      throw new DomainError(
+        'VALIDATION_ERROR',
+        `Item ${item.sNo} is missing a valid batch/expiry, pack size, units, purchase cost, or selling price`,
+      );
+    }
+
+    // Strip rows: the sale price that was set is the price of one tablet.
+    // Whole-strip price is that tablet price times tablets per strip.
+    // MRP is compared per tablet, not against the strip total.
+    const tabletPricePaise = stripToTablet ? (item.unitSellingPricePaise ?? item.saleRatePaise) : null;
+    const sellingPricePaise =
+      stripToTablet && tabletPricePaise != null ? tabletPricePaise * item.packSize : item.sellingPricePaise;
+    const mrpPerBase = Math.round(item.mrpPaise / item.packSize);
+    const priceToCheck = stripToTablet && tabletPricePaise != null ? tabletPricePaise : sellingPricePaise;
+    if (priceToCheck > mrpPerBase) {
+      throw new DomainError(
+        'VALIDATION_ERROR',
+        `Item ${item.sNo}: selling price cannot exceed MRP per ${item.baseUnit.toLowerCase()}`,
+      );
+    }
+
+    confirmItems.push({
+      id: item.id,
+      productId: matchStatus === 'MATCHED' ? item.productId : null,
+      matchStatus,
+      productName: item.productName,
+      hsnCode: item.hsnCode,
+      batchNo: item.batchNo,
+      expDate: item.expDate,
+      mrpPaise: item.mrpPaise,
+      purchaseCostPaise: item.purchaseCostPaise,
+      sellingPricePaise,
+      unitSellingPricePaise: stripToTablet ? tabletPricePaise : item.unitSellingPricePaise,
+      quantity: item.quantity,
+      purchaseUnit: item.purchaseUnit,
+      packSize: item.packSize,
+      baseUnit: item.baseUnit,
+      amountPaise: item.amountPaise,
+      cgstPercent: item.cgstPercent,
+      sgstPercent: item.sgstPercent,
+      barcodeValue: matchStatus === 'NEW' ? item.barcodeValue : null,
+    });
+  }
+  return confirmItems;
 }

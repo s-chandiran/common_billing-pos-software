@@ -43,8 +43,12 @@ export function createProtectedPreHandlers(
   verifyAccessToken: (token: string) => AccessTokenPayload | null,
   isSessionRevoked: (sessionId: string) => Promise<boolean>,
   tenantRepo: TenantRepository,
+  licenseEnforcementDisabled = false,
 ) {
-  return [createAuthenticateMiddleware(verifyAccessToken, isSessionRevoked), createLicenseGuardMiddleware(tenantRepo)];
+  return [
+    createAuthenticateMiddleware(verifyAccessToken, isSessionRevoked),
+    createLicenseGuardMiddleware(tenantRepo, licenseEnforcementDisabled),
+  ];
 }
 
 /** The caller's shop, or a hard 401. Never fall back to a literal shop id here:

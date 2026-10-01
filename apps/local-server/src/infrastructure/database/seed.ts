@@ -1,13 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { hash } from '@node-rs/argon2';
 import {
+  DEV_DEFAULT_SEED_ADMIN_PASSWORD,
+  DEV_DEFAULT_SEED_VENDOR_ADMIN_PASSWORD,
+  resolveSeedPassword,
+} from '../../config/index.js';
+import {
   createDatabaseConnection,
   type DbClient,
   type MysqlConnectionConfig,
 } from './connection.js';
 
 const DEFAULT_SHOP_ID = 'default';
-const DEFAULT_TERMINAL_ID = 'counter-1';
 const DEFAULT_ADMIN_USERNAME = 'admin';
 const DEFAULT_TENANT_ID = 'tenant-0';
 const SYSTEM_SHOP_ID = 'shop-system';
@@ -45,7 +49,9 @@ const ROLES: SeedRole[] = [
   {
     id: 'role-vendor-admin',
     name: 'VENDOR_ADMIN',
-    permissions: ['tenant.manage'],
+    // Backups dump the whole multi-tenant database (see VENDOR_ONLY_PERMISSIONS below),
+    // so they belong to the platform operator, not to a pharmacy.
+    permissions: ['tenant.manage', 'backups.create', 'backups.restore'],
   },
 ];
 
@@ -69,8 +75,13 @@ const ALL_PERMISSIONS = [
     code: 'settings.integrations',
     description: 'View and edit integration configuration (WhatsApp)',
   },
-  { code: 'backups.create', description: 'Create backups' },
-  { code: 'backups.restore', description: 'Restore backups' },
+  { code: 'terminals.manage', description: 'Register, pair and revoke POS terminals' },
+  {
+    code: 'users.manage',
+    description: 'Create and manage additional logins for this shop, within the paid seat limit',
+  },
+  { code: 'backups.create', description: 'Create backups (vendor only)' },
+  { code: 'backups.restore', description: 'Restore backups (vendor only)' },
   { code: 'tenant.manage', description: 'Create/manage tenants and licenses (vendor only)' },
 ];
 
@@ -86,7 +97,18 @@ const ALL_PERMISSIONS = [
  * the `'*'` wildcard. Removing the permission from the catalogue would break the vendor
  * portal; excluding it from SUPER_ADMIN's expansion is the fix.
  */
-const VENDOR_ONLY_PERMISSIONS = new Set(['tenant.manage']);
+const VENDOR_ONLY_PERMISSIONS = new Set([
+  'tenant.manage',
+  // BackupService.createBackup() runs `mysqldump <database>` — the whole database, which
+  // holds every pharmacy on the platform. The per-shop `backups` rows and the shop id in
+  // the filename made it look scoped; the dump never was. Since provisionTenant() gives
+  // role-super-admin to every tenant admin, and public signup mints those freely, leaving
+  // these on SUPER_ADMIN let any trial account dump the platform. Migration 034 revokes
+  // the existing grants; the backup routes gate with authorizeExact() so '*' does not
+  // re-open them.
+  'backups.create',
+  'backups.restore',
+]);
 
 /** What `'*'` expands to: everything a pharmacy may hold, and nothing vendor-only. */
 const SUPER_ADMIN_PERMISSIONS = ALL_PERMISSIONS.filter(
@@ -175,6 +197,20 @@ async function seedRbac(db: DbClient, now: string): Promise<void> {
  * above can be unit-tested — mirrors `provisionTenant(db, input)`.
  */
 export async function seedWithDb(db: DbClient): Promise<void> {
+  // Resolved first, before this function writes anything at all, and regardless of
+  // whether the accounts already exist: in production a missing or still-default
+  // SEED_*_PASSWORD must abort the boot rather than leave a publicly known credential
+  // on the platform-wide vendor-admin account. See resolveSeedPassword() in
+  // config/index.ts — it cannot fix an account an earlier boot already created.
+  const adminPassword = resolveSeedPassword(
+    'SEED_ADMIN_PASSWORD',
+    DEV_DEFAULT_SEED_ADMIN_PASSWORD,
+  );
+  const vendorPassword = resolveSeedPassword(
+    'SEED_VENDOR_ADMIN_PASSWORD',
+    DEV_DEFAULT_SEED_VENDOR_ADMIN_PASSWORD,
+  );
+
   const now = new Date().toISOString();
 
   const shopExists = await db.get<{ id: string }>(
@@ -195,15 +231,6 @@ export async function seedWithDb(db: DbClient): Promise<void> {
       now,
       now,
     );
-
-    await db.run(
-      `INSERT INTO terminals (id, shop_id, name, is_active, created_at)
-       VALUES (?, ?, ?, 1, ?)`,
-      DEFAULT_TERMINAL_ID,
-      DEFAULT_SHOP_ID,
-      'Counter 1',
-      now,
-    );
   }
 
   await seedRbac(db, now);
@@ -215,8 +242,7 @@ export async function seedWithDb(db: DbClient): Promise<void> {
   );
 
   if (!adminExists) {
-    const password = process.env.SEED_ADMIN_PASSWORD ?? 'admin123';
-    const passwordHash = await hash(password, {
+    const passwordHash = await hash(adminPassword, {
       memoryCost: 19456,
       timeCost: 2,
       parallelism: 1,
@@ -246,7 +272,6 @@ export async function seedWithDb(db: DbClient): Promise<void> {
   );
 
   if (!vendorAdminExists) {
-    const vendorPassword = process.env.SEED_VENDOR_ADMIN_PASSWORD ?? 'vendor123';
     const vendorPasswordHash = await hash(vendorPassword, {
       memoryCost: 19456,
       timeCost: 2,

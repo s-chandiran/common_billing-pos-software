@@ -125,7 +125,7 @@ export async function getGroupMasked(
 /**
  * Plaintext, SERVER-ONLY. Never call this from a route handler — integration-settings
  * routes return getGroupMasked() instead, and a test asserts no file under routes/
- * imports this function. The dispatcher and the test-send path are the only callers.
+ * imports this function. The dispatcher and the email test path are the only callers.
  *
  * Cached per (shopId, group) for 30s. The cache key includes the shop precisely so one
  * pharmacy's resolved credentials can never be served for another.
@@ -179,6 +179,65 @@ export async function getWhatsappConfig(db: DbClient, shopId: string): Promise<W
     attach_pdf: resolved.attach_pdf === true,
     graph_version: (resolved.graph_version as string | null) ?? null,
   };
+}
+
+/** Plaintext email configuration. SERVER-ONLY — same rule as getWhatsappConfig. */
+export interface EmailConfig {
+  reportEnabled: boolean;
+  reportHour: number;
+  smtpHost: string | null;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUser: string | null;
+  smtpPassword: string | null;
+  fromAddress: string | null;
+  fromName: string | null;
+  mdRecipient: string | null;
+  smtpVerified: boolean;
+  mdVerified: boolean;
+}
+
+export async function getEmailConfig(db: DbClient, shopId: string): Promise<EmailConfig> {
+  const resolved = await getGroupResolved(db, shopId, 'email');
+  const hour = Number(resolved.report_hour);
+  return {
+    reportEnabled: resolved.report_enabled === true,
+    reportHour: Number.isInteger(hour) && hour >= 0 && hour <= 23 ? hour : 21,
+    smtpHost: (resolved.smtp_host as string | null) ?? null,
+    smtpPort: Number(resolved.smtp_port) || 587,
+    smtpSecure: resolved.smtp_secure === true,
+    smtpUser: (resolved.smtp_user as string | null) ?? null,
+    smtpPassword: (resolved.smtp_password as string | null) ?? null,
+    fromAddress: (resolved.from_address as string | null) ?? null,
+    fromName: (resolved.from_name as string | null) ?? null,
+    mdRecipient: (resolved.md_recipient as string | null) ?? null,
+    smtpVerified: resolved.smtp_verified === true,
+    mdVerified: resolved.md_verified === true,
+  };
+}
+
+/** Fields whose change means the last SMTP login no longer applies. */
+const SMTP_IDENTITY = ['smtp_host', 'smtp_port', 'smtp_secure', 'smtp_user', 'from_address'] as const;
+
+/** A saved password or a changed mailbox invalidates verification. The caller writes the flags. */
+export function emailVerificationClears(
+  current: EmailConfig,
+  patch: SettingsPatch,
+): { smtp_verified?: false; md_verified?: false } {
+  const currentValues: Record<(typeof SMTP_IDENTITY)[number], unknown> = {
+    smtp_host: current.smtpHost,
+    smtp_port: current.smtpPort,
+    smtp_secure: current.smtpSecure,
+    smtp_user: current.smtpUser,
+    from_address: current.fromAddress,
+  };
+  const smtpChanged =
+    'smtp_password' in patch ||
+    SMTP_IDENTITY.some((key) => key in patch && patch[key] !== currentValues[key]);
+  const mdChanged = 'md_recipient' in patch && patch.md_recipient !== current.mdRecipient;
+  if (smtpChanged) return { smtp_verified: false, md_verified: false };
+  if (mdChanged) return { md_verified: false };
+  return {};
 }
 
 export type SettingsPatch = Record<string, unknown>;

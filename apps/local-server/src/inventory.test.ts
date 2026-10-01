@@ -121,6 +121,7 @@ describe('inventory vertical slice', () => {
         expiryDate: '2027-06-01',
         purchasePricePaise: 300,
         sellingPricePaise: 500,
+        mrpPaise: 500,
         quantity: 0,
       },
     });
