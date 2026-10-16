@@ -735,6 +735,13 @@ Migrations live in `apps/local-server/src/infrastructure/database/migrations/`, 
 | `039_purchase_manual_lines.sql` | `purchase_invoice_items.free_qty`/`scheme`/`scheme_percent`/`discount_percent`/`barcode_value` (all nullable) and `is_manual` (`TINYINT(1) NOT NULL DEFAULT 0`) — manual line-item entry on the Review import screen. See §20a |
 | `040_purchase_invoice_bill_discount.sql` | `purchase_invoices.bill_discount_paise`/`net_amount_paise` (both `BIGINT NOT NULL DEFAULT 0`) — whole-invoice discount and the editable "Total printed on the bill" override. See §20a |
 | `041_batch_label_barcodes.sql` | `product_batches.label_barcode VARCHAR(32) NULL` with a global unique key. A shelf sticker's own code; a scan of it pins that batch. Null until Print Labels assigns one for that batch. See `docs/screens/barcode-labels.md` |
+| `047_users_phone_not_unique.sql` | Drops `uq_users_phone` (from `027`) and adds a plain `idx_users_phone`. With `SIGNUP_VERIFY_PHONE=false` (default) the mobile number is stored **unverified**, and a unique key would let anyone claim a stranger's number and block them. Nothing signs in by phone (login = pharmacy code + username + password), so the key was never needed for identity. When `SIGNUP_VERIFY_PHONE=true`, `signupPharmacy()` keeps a verified number exclusive in code, inside the signup transaction. `users.email` stays globally unique |
+| `048_signup_verification_sent_at.sql` | `signup_verifications.sent_at VARCHAR(32) NULL` — when the provider accepted the code message. Send caps now count only delivered codes, so closed-gate or failed sends cannot drain an owner's quota. Existing rows are backfilled `sent_at = created_at` (they were counted before). See §27 |
+| `046_document_numbers_unique_per_shop.sql` | `sales.invoice_number`, `sale_returns.return_number` and `sale_voids.void_number` were unique **database-wide** (`005`/`018`) although the numbers are generated per shop per day (`invoice_sequences` / `return_sequences` are keyed by `shop_id`), so every pharmacy's first bill of a day is `INV-<date>-001` and the second pharmacy to sell that day got `ER_DUP_ENTRY` → HTTP 500. Uniqueness is now `(shop_id, number)` (`uq_sales_shop_invoice_number`, `uq_sale_returns_shop_return_number`, `uq_sale_voids_shop_void_number`); the new key is added before the old one is dropped. Two pharmacies may therefore hold the same invoice number — never look a sale up by number alone. `sales.client_transaction_id` stays globally unique (client-generated UUID) |
+| `045_shop_logo_history.sql` | `shop_logo_history` — one row per shop-logo upload (`shop_id`, `file_name`, `original_name`, `uploaded_by`, `uploaded_at`, `is_current`); exactly one `is_current = 1` row per shop, maintained in one transaction with `shops.logo_path` by `updateShopLogo()`. Backfills each existing logo as a current row. Old files stay on disk |
+| `044_platform_notification_credentials.sql` | `platform_notification_credentials` - runtime provider connection details (SMTP, Meta WhatsApp) for platform notifications. Plain values in `value_plain`, secrets AES-256-GCM in `value_encrypted`; the master key stays in the environment. See § 29 |
+| `043_platform_notification_settings.sql` | `platform_notification_settings` — platform-wide email/WhatsApp enable + sandbox/live mode and per-event toggles (8 allow-listed keys, all seeded off/sandbox). State only; no credentials; no shop/tenant scope. See § 28 |
+| `042_signup_otp.sql` | `signup_verifications` — hashed one-time codes bound to channel + normalized email/phone target, 10 min expiry, 5-attempt limit, `suppressed` rows for registered targets. See § 27 and `docs/screens/signup.md` |
 
 \*Original names from `005`; renamed by `007`.
 
@@ -992,3 +999,39 @@ Foreign key violation rejected · negative stock rejected (`CHECK`) · duplicate
   `createTenantUser`) enforce the same entitlement under a `FOR UPDATE` lock on the tenant row;
   only the vendor's `setExtraUserSeats()` (`PATCH /v1/admin/tenants/:id/user-seats`) can raise it.
   See `docs/BUSINESS_RULES.md` § Multi-tenancy and licensing and `docs/API.md` § Users.
+
+## 27. Signup verification codes (as-built, migration `042_signup_otp.sql`)
+
+- Table `signup_verifications` — one row per issued code: `channel` (`email`|`phone`), `target`
+  (lower-cased email or E.164 phone, the key a code is bound to), `code_hash` (SHA-256 only),
+  `attempts`, `suppressed`, `expires_at` (+10 min), `verified_at`, `consumed_at`, `ip`,
+  `created_at`. Index `(channel, target, created_at)`. ISO-8601 UTC strings in `VARCHAR(32)`.
+- No `shop_id`/`tenant_id`: it is written before the pharmacy exists. It is not shop-scoped data.
+- `suppressed` is always `0` now. It was used for a no-enumeration design that was replaced by an up-front
+  `409` for registered targets (no row is written for those); the column is kept, unused.
+- A newer send sets `consumed_at` on older unconsumed rows for the same target (supersede).
+  `consumeVerifiedContacts()` locks the newest row per channel `FOR UPDATE` inside the signup
+  transaction and sets `consumed_at`; rollback restores it.
+- Rows are never deleted by the app (no cleanup job yet).
+- `sent_at` (migration `048`): set after the provider **accepted** the message; `NULL` when the
+  gate was closed or delivery failed. The hourly/daily send caps count only rows with `sent_at`;
+  the 60 s cooldown counts every row. Issuance (cap checks + supersede + insert) runs in one
+  transaction under a MySQL named lock `GET_LOCK(SHA2('signup-code:<channel>:<target>'))`
+  (`withNamedLock()` in `connection.ts`), because the first request for a target has no row for
+  `FOR UPDATE` to lock. Delivery happens after the lock is released.
+
+## 28. Platform notification settings (as-built, migration `043_platform_notification_settings.sql`)
+
+- Table `platform_notification_settings`: `setting_key` (PK), `setting_value` (`'true'`/`'false'` or `'sandbox'`/`'live'`), `updated_by` (the vendor admin's user id), `updated_at`.
+- **No `shop_id` / `tenant_id`, on purpose**: these switches belong to the platform, not to a pharmacy. (`app_settings` is per-shop and holds encrypted per-shop secrets, so it is not reused.)
+- **Never holds credentials.** SMTP and WhatsApp secrets stay in the server environment (`SMTP_*`, `WA_PLATFORM_*`).
+- Allowed keys are enforced in `application/platform-notification-settings.service.ts`, not by the schema: `email.enabled`, `email.mode`, `whatsapp.enabled`, `whatsapp.mode`, `event.signup_otp.email`, `event.signup_otp.whatsapp`, `event.welcome.email`, `event.welcome.whatsapp`. The migration seeds all of them off / sandbox with `INSERT IGNORE`; a missing row is read as the same default.
+- Changes are audited in `audit_logs` (`PLATFORM_NOTIFICATION_SETTING_SET`, `metadata_json = {key, value}`).
+
+## 29. Platform notification credentials (as-built, migration `044_platform_notification_credentials.sql`)
+
+- Table `platform_notification_credentials`, PK `(provider, credential_key)`: `provider` (`email`|`whatsapp`), `credential_key`, `value_plain` (host, port, username, template names...), `value_encrypted` BLOB (SMTP `password`, WhatsApp `access_token`), `updated_by`, `updated_at`. A row holds one or the other, never both.
+- **Separate from `platform_notification_settings` (§ 28) on purpose:** that table says *what is allowed* (on/off, sandbox/live, events); this one says *how to connect*.
+- Secrets are encrypted by `infrastructure/security/secret-box.ts` (AES-256-GCM) with the master key `SETTINGS_ENCRYPTION_KEY` from the **server environment - never in the database**. The AAD is `platform:notification-credentials:<provider>.<key>`, so a ciphertext copied into another row fails to decrypt. A copy of this table alone does not reveal a credential.
+- No `shop_id`/`tenant_id` (platform-wide). Nothing is seeded; with no rows the platform uses the `SMTP_*` / `WA_PLATFORM_*` environment. Legal `(provider, key)` pairs are enforced in `application/platform-notification-credentials.service.ts`, not by the schema.
+- Saved details win only when **every required field** is present; otherwise the environment is used.

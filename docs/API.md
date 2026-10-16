@@ -38,8 +38,12 @@ pharmacy is therefore indistinguishable from one that does not exist: those rout
 
 | Method | Path | Auth | Body / Query | Notes |
 |--------|------|------|---------------|-------|
-| POST | `/v1/auth/login` | Public | `{ tenantCode?, username, password }` (`loginSchema`) | Returns `{ accessToken, refreshToken, expiresInSeconds, user, tenant, shop, terminal, licenseWarning?, license? }` via `AuthService.login`. `license` (`{ planCode, planName, expiresAt }`) is present for a VALID or GRACE license alike — it backs the web app's top-nav plan badge — and is omitted for the SYSTEM tenant or when `LICENSE_ENFORCEMENT_DISABLED` skips the license lookup entirely. `licenseWarning` only exists in the GRACE state. |
-| POST | `/v1/auth/signup` | Public | `{ tenantCode, displayName, adminUsername, adminPassword, contactName?, contactPhone?, contactEmail? }` (`signupTenantSchema`) | Self-service pharmacy signup — provisions a new tenant + shop + terminal + admin user + 14-day `TRIAL` license via `createTenant()`, then logs the new admin straight in. Returns the same shape as `/v1/auth/login`. `409 CONFLICT` if `tenantCode` is taken. Rate-limited 5/15min, keyed by **client IP alone** — `tenantCode` is caller-chosen, and including it let one script rotate it for unlimited buckets and therefore unlimited tenant creation. Unverified — no email/OTP check; `contactPhone`/`contactEmail` are stored on `tenants` only, never on `users`. See `docs/screens/signup.md`. |
+| POST | `/v1/auth/login` | Public | `{ tenantCode?, username, password }` (`loginSchema`) | Returns `{ accessToken, refreshToken, expiresInSeconds, user, tenant, shop, terminal, licenseWarning?, license? }` via `AuthService.login`. `license` (`{ planCode, planName, expiresAt }`) is present for a VALID license — it backs the web app's top-nav plan badge — and is omitted for the SYSTEM tenant or when `LICENSE_ENFORCEMENT_DISABLED` skips the license lookup entirely. The first instant after `expiresAt` is rejected with `403 LICENSE_EXPIRED`; there is no grace window, so an expired pharmacy does not receive `licenseWarning`. `409 ALREADY_LOGGED_IN` ("Already logged in on another device. Please log out there first.") when the account has a session active within the last 15 min (the vendor SYSTEM tenant is exempt); sessions idle longer are revoked and the login proceeds. |
+| GET | `/v1/auth/signup/config` | Public | — | `200 { verifyPhone }` — whether signup also requires a WhatsApp code for the mobile number (`SIGNUP_VERIFY_PHONE`, default `false`). The form uses it to show or hide the mobile Verify button; the server enforces it regardless. Rate-limited 30 / 15 min per IP. |
+| POST | `/v1/auth/signup/send-code` | Public | `{ channel: 'email'\|'phone', target }` (`sendSignupCodeSchema`) | Issues a 6-digit one-time code (10 min expiry) to the email (platform SMTP) or WhatsApp number (platform Meta Cloud number). If the email/phone already belongs to a user: `409 CONFLICT` ("…already used by another account. Sign in instead, or use password reset.") and **no code is sent**. Otherwise `200 { sent: true, message }`. This deliberately reveals that an address is registered (product decision, matches the reference signup); the brakes are the IP limit and the per-target limits. Per-target limits: 60 s resend cooldown, 5/hour, 10/day (`429 TOO_MANY_ATTEMPTS`). Nothing leaves the server unless `NOTIFY_MODE=live`; in sandbox the code is logged. With `SIGNUP_VERIFY_PHONE=false`, `channel: 'phone'` is refused with `400` ("Mobile number verification is not enabled."). |
+| POST | `/v1/auth/signup/check-availability` | Public | `{ email, phone }` (`checkSignupAvailabilitySchema`) | Used when the sign-up Account step is submitted, before the Shop step. Returns `{ emailTaken, phoneTaken }` using the same normalization as send-code (lower-cased email, E.164 phone); malformed values are `400`. Reveals registered addresses on purpose. With `SIGNUP_VERIFY_PHONE=false`, `phoneTaken` is always `false` (an unverified number must not block anyone). Rate-limited 20 / 15 min per IP. |
+| POST | `/v1/auth/signup/verify-code` | Public | `{ channel, target, code }` (`verifySignupCodeSchema`) | Checks the code against the newest live row for exactly that target. `400 INVALID_CODE` for wrong/expired/superseded/exhausted (5 wrong attempts kill the code). Returns `{ verified: true }`. |
+| POST | `/v1/auth/signup` | Public | `{ displayName, adminUsername, adminPassword, contactName, contactEmail, contactPhone }` (`signupTenantSchema`) | Self-service pharmacy signup. **No `tenantCode` — the server generates the Pharmacy Code** (`PH` + 6 chars; returned as `tenant.code`). Email and phone must both have been verified (`400 VERIFICATION_REQUIRED` otherwise); verification is consumed in the same transaction as tenant + shop + admin user + 14-day `TRIAL` license, so a failed signup keeps the codes valid. Writes verified values to `users.email`/`users.phone` and `tenants.contact_*`. `409 CONFLICT` if the contact was registered meanwhile (generic wording). Logs the admin straight in (same shape as `/v1/auth/login`), then sends a best-effort welcome email/WhatsApp with the code. Rate-limited by **client IP alone**. See `docs/screens/signup.md`. |
 | POST | `/v1/auth/refresh` | Public | `{ refreshToken }` | Looks up session by hashed token, rejects if revoked/expired, issues new access token. Rate-limited 60/15min per IP. |
 | POST | `/v1/auth/logout` | Public (requires refresh token) | `{ refreshToken }` | Revokes the session; returns `{ loggedOut: true }`. Rate-limited 60/15min per IP. |
 
@@ -50,12 +54,31 @@ pharmacy is therefore indistinguishable from one that does not exist: those rout
 
 | Route | Limit | Key |
 |-------|-------|-----|
-| `POST /v1/auth/login` | 5 / 15 min | `ip:tenantCode:username` |
+| `POST /v1/auth/login` | 5 **failed** attempts / 15 min (not `@fastify/rate-limit` — `LoginFailureLimiter`, see below) | SHA-256 of `ip:tenantCode:username` |
 | `POST /v1/auth/signup` | 5 / 15 min | `ip` |
+| `POST /v1/auth/signup/send-code` | 10 / 15 min | `ip` (plus per-target limits in the service) |
+| `POST /v1/auth/signup/verify-code` | 30 / 15 min | `ip` |
+| `POST /v1/auth/signup/check-availability` | 20 / 15 min | `ip` |
+| `GET /v1/auth/signup/config` | 30 / 15 min | `ip` |
 | `POST /v1/auth/refresh` | 60 / 15 min | `ip` |
 | `POST /v1/auth/logout` | 60 / 15 min | `ip` |
 
-All four exceed with `429` and `{ code: 'TOO_MANY_ATTEMPTS' }`.
+All of these exceed with `429` and `{ code: 'TOO_MANY_ATTEMPTS' }`.
+
+**Login counts failures only** (`shared/security/login-failure-limiter.ts`). Each attempt
+reserves a slot synchronously before the password check (so a parallel burst cannot slip past
+the cap); a `UNAUTHORIZED` result keeps it, any other outcome (`ALREADY_LOGGED_IN`, licence,
+disabled tenant) refunds it, and a successful login clears the key. The 429 carries
+`Retry-After`. State is per API process — a multi-instance deployment needs a shared store
+(DB table or Redis) behind the same class; compose runs one instance.
+
+**Send-code** additionally serializes per channel + target with a MySQL named lock
+(`withNamedLock`), and its hourly/daily caps count only codes a provider accepted
+(`signup_verifications.sent_at`, migration `048`). The 60 s cooldown counts every issued code.
+
+nginx in front of the API adds two per-IP zones: `api_per_ip` 50 r/s (burst 100) for `/api/`
+and `/v1/`, and `public_per_ip` 10 r/s (burst 20) for `/v1/auth/*` and `/v1/scanner/*` (with
+or without the `/api` prefix).
 
 **Every one of these depends on `request.ip` being the real client.** Fastify only reads
 `X-Forwarded-For` when `trustProxy` is set, which comes from the `TRUST_PROXY` env var
@@ -67,7 +90,9 @@ skip the limits entirely. It must match the deployment's real topology — `dock
 sets `TRUST_PROXY=true` because nginx fronts the API there.
 | GET | `/v1/settings` | Bearer + `settings.view` | — | Returns shop settings for the authenticated user's shop (includes `logoPath` and the complete `receiptHeader` print config) |
 | PUT | `/v1/settings` | Bearer + `settings.update` | `updateShopSettingsSchema` (see below) | Updates shop settings; `404` if shop not found |
-| POST | `/v1/settings/logo` | Bearer + `settings.update` | Multipart field `file` (PNG/JPEG/WEBP/SVG, ≤10MB) | Stores the shop logo to disk, replaces any previous logo file, returns updated shop settings |
+| POST | `/v1/settings/logo` | Bearer + `settings.update` | Multipart field `file` (PNG/JPEG/WEBP/SVG, ≤10MB) | Stores the shop logo to disk, records it in `shop_logo_history` (previous file is **kept**, previous row demoted to non-current), returns updated shop settings. PNG/JPEG/WEBP only (SVG answers `400`) |
+| GET | `/v1/settings/logo/history` | Bearer + `settings.view` | — | Up to 50 logo changes for the caller's shop, newest first: `id, fileName, originalName, uploadedBy, uploadedByName, uploadedAt, isCurrent` |
+| GET | `/v1/settings/logo/history/:id` | Bearer + `settings.view` | — | Streams one past logo's bytes; `404` for an id that belongs to another shop |
 | GET | `/v1/settings/logo` | Bearer + `settings.view` | — | Streams the raw logo image bytes with the correct `Content-Type`; `404` if no logo is set |
 | GET | `/v1/auth/me` | Bearer (any authenticated user) | — | Debug/probe route — returns `request.auth` (decoded JWT claims) |
 
@@ -533,6 +558,19 @@ The Users/Sales/Purchase-Invoices/Activity routes above reuse `tenant.manage` ra
 permission — see this file's opening note and `028_rbac_vendor_admin_backfill.sql`'s comments on why
 `tenant.manage` is deliberately not granted via `role-super-admin`'s `*` wildcard.
 
+### Platform notification settings (`admin.routes.ts`, `tenant.manage`)
+
+Settings are state only. Provider connection details are the separate `notification-credentials` routes below: secrets are encrypted and never returned. See `docs/screens/admin-notifications.md`.
+
+| Method | Path | Notes |
+|--------|------|-------|
+| GET | `/v1/admin/notification-settings` | `{ settings, status }`. `settings` maps the 8 allowed keys to booleans / `'sandbox'\|'live'` (defaults: all off, sandbox). `status` = `{ globalMode, email, whatsapp }`, each channel `{ configured, enabled, mode, state }`; `state` is `not_configured\|disabled\|sandbox\|live`. `configured` is a boolean — no credential is ever returned. |
+| PATCH | `/v1/admin/notification-settings` | Body `{ settings: { <key>: value } }`. Keys: `email.enabled`, `whatsapp.enabled`, `email.mode`, `whatsapp.mode`, `event.signup_otp.email`, `event.signup_otp.whatsapp`, `event.welcome.email`, `event.welcome.whatsapp`. Unknown key → `400 INVALID_NOTIFICATION_SETTING`; wrong type / value → `400`. The whole patch is validated first and applied in one transaction. Audited as `PLATFORM_NOTIFICATION_SETTING_SET`. Returns `{ settings, status }`. |
+| GET | `/v1/admin/notification-credentials` | `{ encryptionConfigured, email, whatsapp }`. Per provider `{ source, databaseComplete, fields }`; per field `{ secret, required, value, configured }`. **`value` is always `null` for a secret** (SMTP `password`, WhatsApp `access_token`) - only `configured` is reported. `source` = where the notifier reads from now: `database` (complete saved details) -> `environment` (`SMTP_*` / `WA_PLATFORM_*`) -> `none`. |
+| PUT | `/v1/admin/notification-credentials/:provider` | `provider` = `email` or `whatsapp`. Body `{ fields: { <key>: string, number, boolean or null } }`. Secrets are AES-256-GCM encrypted before storage; an empty/omitted secret is kept, an empty plain field is cleared. Unknown field -> `400 INVALID_NOTIFICATION_SETTING`; secret with no `SETTINGS_ENCRYPTION_KEY` -> `503 ENCRYPTION_NOT_CONFIGURED`. One transaction; audited without values. Returns the same view as GET. |
+| DELETE | `/v1/admin/notification-credentials/:provider` | Removes every saved value for the provider so it falls back to the environment. Returns the view. |
+| POST | `/v1/admin/notification-settings/test` | Body `{ channel: 'email'\|'whatsapp', target }`. Sends one message through the same gate and provider path as a real signup (skips only the per-event toggle). Returns `{ sent, reason }`; `reason` is `global_mode_sandbox`, `channel_disabled`, `channel_mode_sandbox`, `not_configured`, or `delivery_failed: …`. Rate-limited 10 / 15 min per IP; the target is not stored. |
+
 ## Integration settings (`integration-settings.routes.ts`)
 
 WhatsApp credentials and notification policy, **per shop**. A separate route module from
@@ -644,6 +682,7 @@ Everything is scoped to the token's shop — there is no `shopId` field in any r
 | GET | `/v1/users` | `{ entitlement: { included, extra, total }, used, users[] }` for the caller's shop. |
 | POST | `/v1/users` | Body `{ username, displayName, password, roleId, email?, phone? }` (`createShopUserSchema`). `roleId` must be `role-cashier` or `role-inventory-manager` (`ASSIGNABLE_SHOP_ROLE_IDS`) — `400` otherwise. `409 USER_SEAT_LIMIT_REACHED` when the shop's plan seats are full; `409 CONFLICT` on a duplicate username. `201`. |
 | POST | `/v1/users/:userId/reset-password` | Body `{ newPassword }`. `404` if the user isn't in the caller's shop. Revokes the user's active sessions. Returns `{ newPassword }` once. |
+| POST | `/v1/users/:userId/force-logout` | No body. `users.manage` (POS-protected, licence-guarded like the rest of `/v1/users`). Revokes every live session of a user **in the caller's own shop** — the recovery for `409 ALREADY_LOGGED_IN` after a crashed till or a tab closed without Log out. Returns `200 { revokedSessions: number }` (0 when the user had none). Errors: `404 NOT_FOUND` user not in the caller's shop (a foreign id, including another pharmacy's); `409 CONFLICT` the target is the caller (use Log out); `403` without `users.manage`; `401` unauthenticated. Revocation and an `audit_logs` row (`USER_FORCE_LOGOUT`, actor = caller, entity = target, metadata `{ revokedSessions, at }`) commit in one transaction. |
 
 Vendor-side (`admin.routes.ts`, `tenant.manage`): `GET`/`PATCH /v1/admin/tenants/:tenantId/user-seats`
 (body `{ extraUserSeats: int >= 0 }`) read/raise the entitlement across every shop of the tenant,

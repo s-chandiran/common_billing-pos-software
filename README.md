@@ -24,11 +24,25 @@ npx pnpm@9.15.0 test
 
 ### Docker
 
-Web UI + API + MySQL:
+Web UI + API + MySQL. Compose reads a **root** `.env` next to `docker-compose.yml` (gitignored). `apps/local-server/.env` is only for `npm run dev` and is not enough for Compose. A missing or blank secret aborts `docker compose up` with a named error — there is no shipped default.
 
 ```bash
+cp .env.example .env
+# Fill every blank secret below, then:
 docker compose up --build -d
 ```
+
+Generate each secret separately (`node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`). Compose runs `NODE_ENV=production`, so these five must be set and must not be the old public defaults:
+
+| Variable | Rule |
+|----------|------|
+| `DB_PASSWORD` | Any strong secret. Same value for everyone sharing one MySQL volume. |
+| `MYSQL_ROOT_PASSWORD` | Any strong secret. Applied only when the volume is first created. |
+| `JWT_SECRET` | 32+ random characters. The shipped `dev-secret-change-in-production-min-16-chars` is rejected. |
+| `SEED_ADMIN_PASSWORD` | Must not be `admin123`. Password for the seeded `admin` account. |
+| `SEED_VENDOR_ADMIN_PASSWORD` | Must not be `vendor123`. Password for `vendor-admin`, which administers every tenant. |
+
+Do not commit `.env`. Share it only through a private channel. Everyone who uses the same `retail_pos_mysql_data` volume must keep the same `DB_PASSWORD` and `MYSQL_ROOT_PASSWORD`; changing them in `.env` later does not update an existing volume. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) § Environment per deployment.
 
 | Service | URL |
 |---------|-----|
@@ -36,9 +50,7 @@ docker compose up --build -d
 | API | http://127.0.0.1:3005 |
 | MySQL | 127.0.0.1:3311 (`pos_hospital` / `pos_app`) |
 
-Login: `admin` / `admin123`. Stop with `docker compose down`. Data is kept in Docker volumes (`retail_pos_mysql_data`, `retail_pos_backups`).
-
-Override secrets with env vars `JWT_SECRET`, `DB_PASSWORD`, `MYSQL_ROOT_PASSWORD`, and `SEED_ADMIN_PASSWORD` before `up`.
+Login after a fresh volume: `admin` / the `SEED_ADMIN_PASSWORD` you set (pharmacy code `DEFAULT`). Vendor portal: `vendor-admin` / `SEED_VENDOR_ADMIN_PASSWORD` (tenant `SYSTEM`). Stop with `docker compose down`. Data is kept in Docker volumes (`retail_pos_mysql_data`, `retail_pos_backups`).
 
 ### Catalog API (Day 3)
 
@@ -93,7 +105,7 @@ Browser app at `apps/web` — login, barcode scan, cart, cash checkout.
 npx pnpm@9.15.0 dev:web
 ```
 
-Or with Docker: http://localhost:3080. Login: `admin` / `admin123`.
+Or with Docker: http://localhost:3080. Login is `admin` and the `SEED_ADMIN_PASSWORD` from the root `.env` (see Docker above).
 
 | Method | Path | Auth |
 |--------|------|------|

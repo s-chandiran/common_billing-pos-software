@@ -1,0 +1,45 @@
+# Production overlay. Use together with the base file:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml --env-file .env up -d --build
+#
+# What it changes versus the dev-shaped base file:
+#   - web: only 80/443 are published; real nginx config (HTTPS, HSTS, admin allow-list) and
+#     Let's Encrypt certs replace the dev self-signed cert and the 3080/3443 ports.
+#   - api / mysql: nothing published at all (reachable only on the compose network).
+#   - adminer: moved behind the `tools` profile — it does NOT start unless you ask for it.
+#   - FRONTEND_ORIGIN / PUBLIC_BASE_URL are required and must be the real https origin.
+#
+# `!override` / `!reset` need Docker Compose >= 2.24.
+
+services:
+  mysql:
+    ports: !reset []
+
+  api:
+    ports: !reset []
+    environment:
+      NODE_ENV: production
+      FRONTEND_ORIGIN: "${FRONTEND_ORIGIN:?FRONTEND_ORIGIN must be the public https origin, e.g. https://pos.example.com}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:?PUBLIC_BASE_URL must be the public https origin, e.g. https://pos.example.com}"
+      TRUST_PROXY: "true"
+      LICENSE_ENFORCEMENT_DISABLED: "false"
+      SETTINGS_ENCRYPTION_KEY: "${SETTINGS_ENCRYPTION_KEY:?SETTINGS_ENCRYPTION_KEY is required in production (64 hex chars) — back it up with the database}"
+
+  web:
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/healthz >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    ports: !override
+      - "80:80"
+      - "443:443"
+    volumes: !override
+      - ./deploy/nginx.prod.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/admin-allow.conf:/etc/nginx/admin-allow.conf:ro
+      - /etc/letsencrypt:/etc/nginx/certs:ro
+      - /var/www/certbot:/var/www/certbot:ro
+
+  adminer:
+    profiles: ["tools"]
+    ports: !override
+      - "127.0.0.1:8088:8080"
