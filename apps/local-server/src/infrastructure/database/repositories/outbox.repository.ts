@@ -92,7 +92,7 @@ export async function claimBatch(db: DbClient, limit = 10): Promise<ClaimedRow[]
   );
   if (changes === 0) return [];
 
-  return db.all<ClaimedRow>(
+  const rows = await db.all<ClaimedRow>(
     `SELECT id, shop_id, channel, event_key, template, recipient, payload, status, attempts,
             sale_id, invoice_number
        FROM notification_outbox
@@ -100,6 +100,14 @@ export async function claimBatch(db: DbClient, limit = 10): Promise<ClaimedRow[]
       ORDER BY id`,
     claimToken,
   );
+  // `payload` is a MySQL JSON column, which mysql2 returns already parsed (an object), not
+  // the string ClaimedRow promises — the dispatcher's JSON.parse() then threw
+  // `"[object Object]" is not valid JSON` and no invoice message was ever delivered.
+  // Re-serialise here so the contract holds for every caller.
+  return rows.map((row) => ({
+    ...row,
+    payload: typeof row.payload === 'string' ? row.payload : JSON.stringify(row.payload),
+  }));
 }
 
 export async function markSent(

@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { Pool } from 'mysql2/promise';
 import { runInTransaction, isDuplicateKeyError, type DbClient } from '../infrastructure/database/connection.js';
 import { hashPassword } from '../infrastructure/auth/password.js';
+import { writeAuditLog } from '../infrastructure/database/audit-log.js';
+import { forgetSessionTouch } from '../infrastructure/database/repositories/auth.repository.js';
 import { AppError } from '../shared/errors/app-error.js';
 import { ASSIGNABLE_SHOP_ROLE_IDS } from './assignable-roles.js';
 
@@ -252,6 +254,54 @@ export async function resetShopUserPassword(
   const now = new Date().toISOString();
   await db.run('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', newPasswordHash, now, userId);
   await db.run('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL', now, userId);
+}
+
+/**
+ * Ends every live session of one user in the caller's own shop — the recovery path when a
+ * till crashed or a tab was closed without Log out and the one-active-login rule (409
+ * ALREADY_LOGGED_IN) now refuses that user. The target must belong to `shopId` (a foreign id
+ * is 404, never another pharmacy's user). An admin cannot force-logout themselves here: that
+ * would end the very session making the request; they use the normal Log out.
+ * Revocation and the audit row commit together.
+ */
+export async function forceLogoutShopUser(
+  pool: Pool,
+  shopId: string,
+  actorUserId: string,
+  targetUserId: string,
+): Promise<{ revokedSessions: number }> {
+  if (actorUserId === targetUserId) {
+    throw AppError.conflict('You cannot force-logout your own account. Use Log out instead.');
+  }
+  const revokedIds: string[] = [];
+  const result = await runInTransaction(pool, async (db) => {
+    const user = await db.get<{ id: string }>(
+      'SELECT id FROM users WHERE id = ? AND shop_id = ? FOR UPDATE',
+      targetUserId,
+      shopId,
+    );
+    if (!user) throw AppError.notFound('User not found for this shop');
+
+    const now = new Date().toISOString();
+    const live = await db.all<{ id: string }>(
+      'SELECT id FROM sessions WHERE user_id = ? AND revoked_at IS NULL',
+      targetUserId,
+    );
+    await db.run('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL', now, targetUserId);
+    revokedIds.push(...live.map((s) => s.id));
+
+    await writeAuditLog(db, {
+      shopId,
+      userId: actorUserId,
+      action: 'USER_FORCE_LOGOUT',
+      entityType: 'user',
+      entityId: targetUserId,
+      metadata: { revokedSessions: live.length, at: now },
+    });
+    return { revokedSessions: live.length };
+  });
+  for (const id of revokedIds) forgetSessionTouch(id);
+  return result;
 }
 
 /** Vendor-only. Raises or lowers the tenant's extra_user_seats, refusing to drop the

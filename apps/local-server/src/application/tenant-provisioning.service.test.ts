@@ -118,6 +118,28 @@ describe('provisionTenant', () => {
     expect(userInsert?.[5]).toBeNull();
   });
 
+  it('writes an ACTIVE TRIAL license that expires 14 days after it is issued', async () => {
+    const db = createRecordingDb();
+    const runSpy = db.run as ReturnType<typeof vi.fn>;
+    const before = Date.now();
+
+    await provisionTenant(db, VALID_INPUT);
+
+    const licenseInsert = runSpy.mock.calls.find((call) =>
+      String(call[0]).includes('INSERT INTO licenses'),
+    );
+    expect(licenseInsert).toBeTruthy();
+    expect(String(licenseInsert?.[0])).toContain("'ACTIVE'");
+    // (sql, id, tenantId, licenseKey, issuedAt, expiresAt, planCode, pricePaise, ...)
+    const issuedAt = Date.parse(String(licenseInsert?.[4]));
+    const expiresAt = Date.parse(String(licenseInsert?.[5]));
+    expect(issuedAt).toBeGreaterThanOrEqual(before);
+    expect(expiresAt - issuedAt).toBeGreaterThanOrEqual(14 * 24 * 60 * 60 * 1000);
+    expect(expiresAt - issuedAt).toBeLessThan(14 * 24 * 60 * 60 * 1000 + 5_000);
+    expect(licenseInsert?.[6]).toBe('TRIAL');
+    expect(licenseInsert?.[7]).toBe(0);
+  });
+
   it('writes the admin email and phone when signup supplies them', async () => {
     const db = createRecordingDb();
     const runSpy = db.run as ReturnType<typeof vi.fn>;

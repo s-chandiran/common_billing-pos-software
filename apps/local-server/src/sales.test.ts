@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { buildApp } from './app.js';
+import { provisionTenant } from './application/tenant-provisioning.service.js';
+import { hashPassword } from './infrastructure/auth/password.js';
 
 describe('sales vertical slice', () => {
   let app: Awaited<ReturnType<typeof buildApp>>['app'];
@@ -356,13 +358,21 @@ describe('sales vertical slice', () => {
       const saleId = saleRes.json().data.id;
 
       const code = `ISO${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`.toUpperCase();
-      const signup = await app.inject({
-        method: 'POST',
-        url: '/v1/auth/signup',
-        payload: { tenantCode: code, displayName: 'Isolation Pharmacy', adminUsername: 'owner', adminPassword: 'secret123' },
+      // Public signup now needs verified email + WhatsApp codes, so provision the second
+      // pharmacy directly (the same function signup and the vendor portal call) and log in.
+      await provisionTenant(db.db, {
+        tenantCode: code,
+        displayName: 'Isolation Pharmacy',
+        adminUsername: 'owner',
+        passwordHash: await hashPassword('secret123'),
       });
-      expect(signup.statusCode).toBe(201);
-      const otherToken = signup.json().data.accessToken;
+      const otherLogin = await app.inject({
+        method: 'POST',
+        url: '/v1/auth/login',
+        payload: { tenantCode: code, username: 'owner', password: 'secret123' },
+      });
+      expect(otherLogin.statusCode).toBe(200);
+      const otherToken = otherLogin.json().data.accessToken;
 
       const res = await app.inject({
         method: 'GET',

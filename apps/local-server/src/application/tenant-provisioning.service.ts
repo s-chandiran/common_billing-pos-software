@@ -31,6 +31,8 @@ export interface ProvisionTenantInput {
   contactPhone?: string | null | undefined;
   contactEmail?: string | null | undefined;
   adminUsername: string;
+  /** Display name of the admin user. Defaults to "<displayName> Admin" when omitted. */
+  adminDisplayName?: string | null | undefined;
   /** Login identifiers for the admin user. Globally unique when set; the
    *  vendor-admin path leaves them null, self-service signup sets both. */
   adminEmail?: string | null | undefined;
@@ -124,7 +126,7 @@ export async function provisionTenant(
     input.adminEmail ?? null,
     input.adminPhone ?? null,
     input.passwordHash,
-    `${input.displayName} Admin`,
+    input.adminDisplayName?.trim() || `${input.displayName} Admin`,
     TENANT_ADMIN_ROLE_ID,
     now,
     now,

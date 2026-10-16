@@ -1,5 +1,6 @@
 import { DomainError } from '@retail-pos/domain-core';
-import type { DbClient } from '../connection.js';
+import type { Pool } from 'mysql2/promise';
+import { runInTransaction, type DbClient } from '../connection.js';
 import type { AuthUser, SessionRecord, SessionRepository, UserRepository } from '@retail-pos/domain-core';
 
 export class SqliteUserRepository implements UserRepository {
@@ -107,7 +108,61 @@ export class SqliteUserRepository implements UserRepository {
 }
 
 export class SqliteSessionRepository implements SessionRepository {
-  constructor(private readonly db: DbClient) {}
+  /** `pool` enables createExclusive(); without it (tests, transaction-runner) the service
+   *  falls back to the non-atomic check. */
+  constructor(
+    private readonly db: DbClient,
+    private readonly pool?: Pool,
+  ) {}
+
+  async createExclusive(
+    session: {
+      id: string;
+      userId: string;
+      terminalId: string | null;
+      tokenHash: string;
+      expiresAt: string;
+      createdAt: string;
+    },
+    policy: { windowMs: number; now: string },
+  ): Promise<boolean> {
+    if (!this.pool) {
+      throw new Error('createExclusive requires a connection pool');
+    }
+    const nowMs = Date.parse(policy.now);
+    const staleIds: string[] = [];
+    const created = await runInTransaction(this.pool, async (tx) => {
+      // Every exclusive login for this user queues here, so the read below cannot be stale.
+      await tx.get('SELECT id FROM users WHERE id = ? FOR UPDATE', session.userId);
+      const active = await tx.all<{ id: string; created_at: string; last_used_at: string | null }>(
+        `SELECT id, created_at, last_used_at FROM sessions
+         WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?`,
+        session.userId,
+        policy.now,
+      );
+      const inUse = active.some(
+        (s) => nowMs - Date.parse(s.last_used_at ?? s.created_at) < policy.windowMs,
+      );
+      if (inUse) return false;
+      for (const stale of active) {
+        await tx.run('UPDATE sessions SET revoked_at = ? WHERE id = ?', policy.now, stale.id);
+        staleIds.push(stale.id);
+      }
+      await tx.run(
+        `INSERT INTO sessions (id, user_id, terminal_id, token_hash, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        session.id,
+        session.userId,
+        session.terminalId,
+        session.tokenHash,
+        session.expiresAt,
+        session.createdAt,
+      );
+      return true;
+    });
+    for (const id of staleIds) forgetSessionTouch(id);
+    return created;
+  }
 
   async create(session: {
     id: string;
@@ -158,8 +213,37 @@ export class SqliteSessionRepository implements SessionRepository {
     };
   }
 
+  async findActiveByUserId(userId: string, now: string): Promise<SessionRecord[]> {
+    const rows = await this.db.all<{
+      id: string;
+      user_id: string;
+      terminal_id: string | null;
+      token_hash: string;
+      expires_at: string;
+      revoked_at: string | null;
+      created_at: string;
+      last_used_at: string | null;
+    }>(
+      `SELECT id, user_id, terminal_id, token_hash, expires_at, revoked_at, created_at, last_used_at
+       FROM sessions WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?`,
+      userId,
+      now,
+    );
+    return rows.map((row) => ({
+      id: row.id,
+      userId: row.user_id,
+      terminalId: row.terminal_id,
+      tokenHash: row.token_hash,
+      expiresAt: row.expires_at,
+      revokedAt: row.revoked_at,
+      createdAt: row.created_at,
+      lastUsedAt: row.last_used_at,
+    }));
+  }
+
   async revoke(sessionId: string, revokedAt: string): Promise<void> {
     await this.db.run('UPDATE sessions SET revoked_at = ? WHERE id = ?', revokedAt, sessionId);
+    forgetSessionTouch(sessionId);
   }
 
   async touch(sessionId: string, lastUsedAt: string): Promise<void> {
@@ -167,10 +251,48 @@ export class SqliteSessionRepository implements SessionRepository {
   }
 }
 
+/** At most one `last_used_at` write per session per minute, per process. */
+const SESSION_TOUCH_INTERVAL_MS = 60_000;
+const lastTouchBySession = new Map<string, number>();
+const TOUCH_MAP_PRUNE_AT = 1000;
+
+/** Drops a revoked/ended session from the throttle map. */
+export function forgetSessionTouch(sessionId: string): void {
+  lastTouchBySession.delete(sessionId);
+}
+
+function pruneTouchMap(nowMs: number): void {
+  if (lastTouchBySession.size < TOUCH_MAP_PRUNE_AT) return;
+  for (const [id, at] of lastTouchBySession) {
+    if (nowMs - at >= SESSION_TOUCH_INTERVAL_MS) lastTouchBySession.delete(id);
+  }
+}
+
+/** The authenticate middleware's session check, shared by every route module.
+ *  It also records activity: `login()` decides whether an account is "in use on
+ *  another device" from `last_used_at`, and refresh() alone only touches it every
+ *  ~15 minutes. The write is throttled so a busy till does not turn every API call
+ *  into a second query. */
 export async function isSessionRevoked(db: DbClient, sessionId: string): Promise<boolean> {
   const row = await db.get<{ revoked_at: string | null }>(
     'SELECT revoked_at FROM sessions WHERE id = ?',
     sessionId,
   );
-  return Boolean(row?.revoked_at);
+  if (row?.revoked_at) return true;
+
+  if (row) {
+    const nowMs = Date.now();
+    const last = lastTouchBySession.get(sessionId) ?? 0;
+    if (nowMs - last >= SESSION_TOUCH_INTERVAL_MS) {
+      await db.run(
+        'UPDATE sessions SET last_used_at = ? WHERE id = ? AND revoked_at IS NULL',
+        new Date(nowMs).toISOString(),
+        sessionId,
+      );
+      // Only after the write landed: a failed UPDATE is retried on the next request.
+      lastTouchBySession.set(sessionId, nowMs);
+      pruneTouchMap(nowMs);
+    }
+  }
+  return false;
 }

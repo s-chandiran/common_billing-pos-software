@@ -96,6 +96,43 @@ export async function runInTransaction<T>(
   }
 }
 
+/**
+ * Serializes work on a key that may have NO row yet (so `FOR UPDATE` has nothing to lock):
+ * takes MySQL's named lock `GET_LOCK(lockName)` on one dedicated connection, runs fn in a
+ * transaction on that same connection, then always releases the lock before the connection
+ * goes back to the pool (named locks are per connection, and pooled connections outlive the
+ * request). Returns `{ acquired: false }` when the lock was not obtained within timeoutSeconds.
+ * `lockName` must be at most 64 characters.
+ */
+export async function withNamedLock<T>(
+  pool: mysql.Pool,
+  lockName: string,
+  timeoutSeconds: number,
+  fn: (db: DbClient) => Promise<T>,
+): Promise<{ acquired: true; result: T } | { acquired: false }> {
+  const connection = await pool.getConnection();
+  const db = createDbClient(connection);
+  try {
+    const got = await db.get<{ got: number | string | null }>('SELECT GET_LOCK(?, ?) AS got', lockName, timeoutSeconds);
+    if (Number(got?.got) !== 1) return { acquired: false };
+    try {
+      await connection.beginTransaction();
+      try {
+        const result = await fn(db);
+        await connection.commit();
+        return { acquired: true, result };
+      } catch (error) {
+        await connection.rollback();
+        throw error;
+      }
+    } finally {
+      await db.get('SELECT RELEASE_LOCK(?) AS released', lockName);
+    }
+  } finally {
+    connection.release();
+  }
+}
+
 export function isDuplicateKeyError(err: unknown, keyNameContains?: string): boolean {
   const e = err as { code?: string; sqlMessage?: string } | undefined;
   if (e?.code !== 'ER_DUP_ENTRY') return false;
