@@ -4,9 +4,26 @@ import { TenantListPage } from './pages/TenantListPage.js';
 import { CreateTenantPage } from './pages/CreateTenantPage.js';
 import { TenantDetailPage } from './pages/TenantDetailPage.js';
 import { RenewLicensePage } from './pages/RenewLicensePage.js';
+import { NotificationsPage } from './pages/NotificationsPage.js';
 import { clearAdminSession, getAdminToken, getAdminUser, hasTenantManagePermission } from './lib/admin-session.js';
 
-type AdminView = 'tenants' | 'create-tenant' | { tenantDetail: string } | { renewLicense: string };
+type AdminView = 'tenants' | 'create-tenant' | 'notifications' | { tenantDetail: string } | { renewLicense: string };
+
+function isTenantsView(view: AdminView): boolean {
+  return view !== 'notifications';
+}
+
+function navButtonStyle(active: boolean) {
+  return {
+    padding: '6px 12px',
+    borderRadius: 8,
+    border: 'none',
+    cursor: 'pointer',
+    background: active ? '#0f172a' : 'transparent',
+    color: active ? '#fff' : '#334155',
+    fontWeight: 600,
+  } as const;
+}
 
 export function AdminApp() {
   const [authed, setAuthed] = useState(() => Boolean(getAdminToken()));
@@ -38,7 +55,17 @@ export function AdminApp() {
   return (
     <div>
       <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 24px', borderBottom: '1px solid #e2e8f0' }}>
-        <strong>SRP Web Solutions</strong>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 20 }}>
+          <strong>SRP Web Solutions</strong>
+          <nav style={{ display: 'flex', gap: 4 }} aria-label="Vendor admin">
+            <button type="button" onClick={() => setView('tenants')} style={navButtonStyle(isTenantsView(view))}>
+              Tenants
+            </button>
+            <button type="button" onClick={() => setView('notifications')} style={navButtonStyle(view === 'notifications')}>
+              Notifications
+            </button>
+          </nav>
+        </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
           <span style={{ fontSize: 13, color: '#64748b' }}>{user?.displayName}</span>
           <button
@@ -59,6 +86,8 @@ export function AdminApp() {
           onCreateTenant={() => setView('create-tenant')}
         />
       ) : null}
+
+      {view === 'notifications' ? <NotificationsPage /> : null}
 
       {view === 'create-tenant' ? (
         <CreateTenantPage

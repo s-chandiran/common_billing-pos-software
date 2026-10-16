@@ -20,6 +20,9 @@ export interface WhatsappMessage {
   /** Positional template body parameters, in the frozen order documented in
    *  docs/BUSINESS_RULES.md: shop name, invoice number, formatted total. */
   bodyParams: string[];
+  /** Parameter for the template's first URL button. Meta AUTHENTICATION (one-time-code)
+   *  templates require it to repeat the code; invoice templates leave it undefined. */
+  urlButtonParam?: string;
 }
 
 export interface SendResult {

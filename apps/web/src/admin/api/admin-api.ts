@@ -244,3 +244,93 @@ export function setTenantUserSeats(token: string, tenantId: string, extraUserSea
     body: JSON.stringify({ extraUserSeats }),
   });
 }
+
+export type NotificationState = 'not_configured' | 'disabled' | 'sandbox' | 'live';
+
+export interface NotificationChannelStatus {
+  /** True when usable credentials exist (saved in the portal or in the server environment). */
+  configured: boolean;
+  source: 'database' | 'environment' | 'none';
+  enabled: boolean;
+  mode: 'sandbox' | 'live';
+  state: NotificationState;
+}
+
+export interface NotificationSettingsView {
+  settings: Record<string, boolean | 'sandbox' | 'live'>;
+  status: {
+    /** The NOTIFY_MODE kill switch from the server environment. */
+    globalMode: 'sandbox' | 'live';
+    email: NotificationChannelStatus;
+    whatsapp: NotificationChannelStatus;
+  };
+}
+
+export function getNotificationSettings(token: string) {
+  return apiRequest<NotificationSettingsView>('/v1/admin/notification-settings', { token });
+}
+
+export function updateNotificationSettings(
+  token: string,
+  settings: Record<string, boolean | 'sandbox' | 'live'>,
+) {
+  return apiRequest<NotificationSettingsView>('/v1/admin/notification-settings', {
+    method: 'PATCH',
+    token,
+    body: JSON.stringify({ settings }),
+  });
+}
+
+export function sendTestNotification(token: string, channel: 'email' | 'whatsapp', target: string) {
+  return apiRequest<{ sent: boolean; reason: string | null }>('/v1/admin/notification-settings/test', {
+    method: 'POST',
+    token,
+    body: JSON.stringify({ channel, target }),
+  });
+}
+
+export type CredentialSource = 'database' | 'environment' | 'none';
+
+export interface CredentialFieldView {
+  secret: boolean;
+  required: boolean;
+  /** Plain fields only. A secret is never returned — only `configured`. */
+  value: string | null;
+  configured: boolean;
+}
+
+export interface CredentialProviderView {
+  source: CredentialSource;
+  databaseComplete: boolean;
+  fields: Record<string, CredentialFieldView>;
+}
+
+export interface CredentialsView {
+  encryptionConfigured: boolean;
+  email: CredentialProviderView;
+  whatsapp: CredentialProviderView;
+}
+
+export function getNotificationCredentials(token: string) {
+  return apiRequest<CredentialsView>('/v1/admin/notification-credentials', { token });
+}
+
+/** An empty or omitted secret keeps the stored one; an empty plain field clears it. */
+export function saveNotificationCredentials(
+  token: string,
+  provider: 'email' | 'whatsapp',
+  fields: Record<string, string | number | boolean | null>,
+) {
+  return apiRequest<CredentialsView>(`/v1/admin/notification-credentials/${provider}`, {
+    method: 'PUT',
+    token,
+    body: JSON.stringify({ fields }),
+  });
+}
+
+export function clearNotificationCredentials(token: string, provider: 'email' | 'whatsapp') {
+  return apiRequest<CredentialsView>(`/v1/admin/notification-credentials/${provider}`, {
+    method: 'DELETE',
+    token,
+  });
+}

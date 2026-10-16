@@ -113,6 +113,14 @@ export const whatsappMetaCloud: NotificationProvider = {
       type: 'body',
       parameters: message.bodyParams.map((text) => ({ type: 'text', text })),
     });
+    if (message.urlButtonParam !== undefined) {
+      components.push({
+        type: 'button',
+        sub_type: 'url',
+        index: '0',
+        parameters: [{ type: 'text', text: message.urlButtonParam }],
+      });
+    }
 
     const res = await graphFetch(`${graphBase(config)}/${config.phone_number_id}/messages`, {
       method: 'POST',

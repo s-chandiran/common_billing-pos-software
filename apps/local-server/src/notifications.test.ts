@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { buildApp } from './app.js';
+import { provisionTenant } from './application/tenant-provisioning.service.js';
 import { drain, type DispatcherDeps } from './application/notification-dispatcher.js';
 import { clearResolvedCache } from './application/integration-settings.service.js';
 import { loadInvoiceView } from './application/invoice-view.service.js';
@@ -126,7 +127,13 @@ describe('whatsapp invoice notifications', () => {
     await db.db.run('DELETE FROM notification_outbox');
   });
 
-  const auth = (token = adminToken) => ({ authorization: `Bearer ${token}`, 'x-terminal-key': terminalKey });
+  // Each pharmacy has its own licensed terminal: a device key only works for the shop that
+  // registered it, so the key sent must match the token's pharmacy.
+  const terminalKeys = new Map<string, string>();
+  const auth = (token = adminToken) => ({
+    authorization: `Bearer ${token}`,
+    'x-terminal-key': terminalKeys.get(token) ?? terminalKey,
+  });
 
   async function configureWhatsapp(
     token: string,
@@ -182,6 +189,26 @@ describe('whatsapp invoice notifications', () => {
     return { statusCode: res.statusCode, saleId: res.json().data?.id };
   }
 
+  /** POST /v1/sales fires a background drain (kickNotifications, setImmediate) that uses the
+   *  REAL provider, and drain() refuses to overlap itself. A test that rings two sales before
+   *  its own drain() can therefore find its first row already claimed by that background run
+   *  ("sending") and its own drain() a no-op. Wait for the background run to go quiet, then put
+   *  every row back to pending so the stubbed drain below is the only thing that delivers. */
+  async function settleBackgroundDrainAndRequeue(): Promise<void> {
+    for (let i = 0; i < 50; i += 1) {
+      const rows = await outboxRows();
+      if (!rows.some((r) => r.status === 'sending')) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await db.db.run(
+      `UPDATE notification_outbox
+          SET status = 'pending', attempts = 0, locked_by = NULL, locked_at = NULL,
+              next_attempt_at = UTC_TIMESTAMP(), last_error = NULL,
+              provider = NULL, provider_message_id = NULL, sent_at = NULL`,
+    );
+  }
+
   async function outboxRows(): Promise<
     Array<{
       id: number;
@@ -215,7 +242,9 @@ describe('whatsapp invoice notifications', () => {
 
   it('stores structured values in the payload, never formatted currency', async () => {
     await sellWithPhone('9876543210');
-    const payload = JSON.parse((await outboxRows())[0]!.payload) as Record<string, unknown>;
+    // payload is a MySQL JSON column: the driver hands back an object, not a string.
+    const raw = (await outboxRows())[0]!.payload as unknown;
+    const payload = (typeof raw === 'string' ? JSON.parse(raw) : raw) as Record<string, unknown>;
     expect(payload.totalPaise).toBe(1000);
     expect(JSON.stringify(payload)).not.toContain('₹');
   });
@@ -513,19 +542,30 @@ describe('whatsapp invoice notifications', () => {
 
     beforeAll(async () => {
       const code = `T${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+      // Public signup needs verified email + WhatsApp codes now, so provision pharmacy B
+      // directly (the function signup and the vendor portal share) and log in.
+      await provisionTenant(db.db, {
+        tenantCode: code,
+        displayName: 'Pharmacy B',
+        adminUsername: `admin-${code.toLowerCase()}`,
+        passwordHash: await hashPassword('pharmacyb123'),
+      });
       const signup = await app.inject({
         method: 'POST',
-        url: '/v1/auth/signup',
-        payload: {
-          tenantCode: code,
-          displayName: 'Pharmacy B',
-          adminUsername: `admin-${code.toLowerCase()}`,
-          adminPassword: 'pharmacyb123',
-        },
+        url: '/v1/auth/login',
+        payload: { tenantCode: code, username: `admin-${code.toLowerCase()}`, password: 'pharmacyb123' },
       });
-      expect(signup.statusCode).toBeLessThan(400);
+      expect(signup.statusCode).toBe(200);
       shopBToken = signup.json().data.accessToken;
       shopBId = signup.json().data.shop.id;
+      const regB = await app.inject({
+        method: 'POST',
+        url: '/v1/terminals/register',
+        headers: { authorization: `Bearer ${shopBToken}` },
+        payload: {},
+      });
+      expect(regB.statusCode).toBe(201);
+      terminalKeys.set(shopBToken, regB.json().data.deviceKey as string);
       expect(shopBId).not.toBe(shopId);
     });
 
@@ -621,6 +661,7 @@ describe('whatsapp invoice notifications', () => {
 
       expect((await sellWithPhone('9876543210', adminToken)).statusCode).toBe(201);
       expect((await sellWithPhone('9822222222', shopBToken)).statusCode).toBe(201);
+      await settleBackgroundDrainAndRequeue();
 
       const stub = makeStubProvider(() => Promise.resolve({ providerMessageId: 'sent', raw: {} }));
       await drain({ ...deps, resolveProvider: () => stub.provider });
