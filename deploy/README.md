@@ -18,7 +18,7 @@ Files here: `nginx.prod.conf`, `admin-allow.conf`, `backup.sh`; overlay: `../doc
 `DB_PASSWORD`, `MYSQL_ROOT_PASSWORD`, `JWT_SECRET`, `SETTINGS_ENCRYPTION_KEY` (64 hex — **back it up**),
 `SEED_ADMIN_PASSWORD`, `SEED_VENDOR_ADMIN_PASSWORD`, `FRONTEND_ORIGIN`, `PUBLIC_BASE_URL`.
 Generate each secret separately: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`.
-Leave `NOTIFY_MODE=sandbox` until SMTP/WhatsApp are configured; then switch to `live` deliberately.
+Set `NOTIFY_MODE=live` (production boot requires it) together with working `SMTP_*` credentials — the API exits at startup if the SMTP login check fails. Then, in the vendor portal → Notifications, switch on Email (enabled + live) and the signup OTP and welcome email events; they default to off.
 
 ## Start / update
 ```
