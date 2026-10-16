@@ -1,6 +1,6 @@
 # Security findings — pre-deployment audit
 
-**Status: Phase 1 of the security hardening plan — findings only. No code has been changed.**
+**Status (updated 2026-10-03): the findings below are the 2026-09-18 audit as written. Most have since been fixed in code — see the SEC-01…SEC-05 gotchas in `.claude/CLAUDE.md` (Compose `:?` secrets, loopback-only ports, seed-password and JWT guards, headers, rate limits, QR base URL, log redaction). They have not been re-verified finding by finding, so treat §2 as history and §7 as the live checklist. Added since: `docker-compose.prod.yml` + `deploy/` (HTTPS, HSTS, admin allow-list, backups) and `apps/local-server/src/tenant-isolation.test.ts` (the §7 isolation gate; purchase-invoice cross-tenant replay still TBD).**
 
 Audit date: 2026-09-18. Scope: the three areas requested — general "can anyone get in or reach
 another pharmacy's data", CORS allowed origins, multi-pharmacy (multi-tenant) isolation, and
@@ -231,6 +231,37 @@ public server one abusive tenant or scraper can also exhaust the connection pool
 Fix: a permissive global floor plus tighter per-route limits, with the numbers written down as an
 operational contract rather than chosen ad hoc.
 
+### F-13 · Pre-production review fixes (sessions, rate limits, OTP, audit)
+
+Status: fixed in code, not yet run against a database or on a VPS.
+
+- **Session exclusivity is atomic.** One active login per account is enforced in one transaction:
+  lock the user row `FOR UPDATE` → read live sessions → refuse (`409 ALREADY_LOGGED_IN`) if any was
+  used within 15 min, else revoke the stale ones → insert the new session
+  (`SqliteSessionRepository.createExclusive()`). Two simultaneous correct logins can no longer both
+  succeed. Old sessions are never bypassed automatically.
+- **Recovery is explicit and audited.** `POST /v1/users/:id/force-logout` (`users.manage`, caller's
+  own shop only, never self) revokes a user's sessions; the revocation and a `USER_FORCE_LOGOUT`
+  audit row commit together. Remaining gap: a single-account pharmacy has nobody to press it.
+- **Login limiter counts failures only**, reserving the slot synchronously before the password
+  check so parallel guesses can't exceed 5; keys are SHA-256 hashed. Per process — a
+  multi-instance deployment needs a shared store.
+- **Signup code issuance is serialized per target** (MySQL named lock, also when no row exists)
+  and caps count only provider-accepted sends (`sent_at`, migration `048`), so a third party cannot
+  mail-bomb an address or drain its quota with undelivered sends.
+- **OTP values are never logged in production** (`logCodes` is false when `NODE_ENV=production`;
+  the closed-gate path logs only the reason; failure logs carry a redacted provider error, never
+  the code). Production boot is fail-closed: `NOTIFY_MODE` must be `live`, an email provider must
+  resolve (env or vendor-portal credentials), WhatsApp too when `SIGNUP_VERIFY_PHONE=true`, and the
+  SMTP account must pass a handshake/login check. Vendor-portal toggles cannot be checked at boot
+  (they are set from a running server); a closed gate is logged as an error and, while closed,
+  signup cannot complete.
+- **Shop settings saves are atomic with their audit row** (one transaction, shop row locked).
+- **Log hygiene:** `login_failed` fields are sanitised (`safeLogField`).
+- **Edge limits:** nginx `api_per_ip` 50 r/s burst 100; `public_per_ip` 10 r/s burst 20 for auth
+  and the scanner relay. One pharmacy's NAT is one bucket; anything placed in front of nginx must
+  pass the real client IP.
+
 ### F-10 · Medium · QR `viewUrl` is built from the bind address, over plain HTTP
 
 `routes/qr.routes.ts:92`
@@ -328,10 +359,20 @@ been broken before. Two sub-findings worth carrying into the fix phase:
 
 ## 5. Accepted open risks (not addressed in this pass)
 
-- **Self-service signup is unverified.** `POST /v1/auth/signup` creates a real tenant with no email
-  or OTP confirmation; the 5-per-15-minutes rate limit is the only anti-abuse control. There is no
-  email/SMS transport in this codebase, and verification is deliberately deferred to the paid-plan
-  upgrade path. Accepted for now; junk tenants are a billing and storage nuisance, not a breach.
+- **Self-service signup is verified but still public.** *(Updated: the earlier "unverified" note is
+  stale.)* `POST /v1/auth/signup` now requires email and WhatsApp one-time codes (migration `042`),
+  with per-target and per-IP limits. It still has no CAPTCHA and no cleanup job for
+  `signup_verifications`, and the endpoint is open to anyone; invite-gating it remains a go-live
+  decision (see §7).
+- **Signup verifies the email only by default (`SIGNUP_VERIFY_PHONE=false`).** The mobile number is stored
+  unverified and is not unique (migration `047`). Junk or throw-away-email signups remain possible; the
+  brakes are the per-address cooldown/caps and per-IP limits, and a CAPTCHA is the next step if abuse
+  appears. Platform email goes out through whichever SMTP account is configured in the vendor portal — a
+  personal mailbox is a single point of failure (suspension, ~500/day for Gmail); use a domain mailbox
+  before real volume.
+- **Login brute force.** The login limiter is in memory (resets on restart, not shared across API
+  instances) and failed logins are only a `login_failed` log line, not a DB audit row. Alert on that
+  log line at go-live.
 - **No refresh-token rotation.** A 7-day refresh token is reusable for its full life. Deliberate.
 - **No WAF, CAPTCHA or penetration test.** Out of scope for this phase.
 - **Adminer in production**, if ever needed, is reached over an SSH tunnel or a private network —
@@ -343,3 +384,23 @@ been broken before. Two sub-findings worth carrying into the fix phase:
 
 Phases 2–8 of the hardening plan are **not started**. Review these findings, then approve
 implementation.
+
+---
+
+## 7. Go-live checklist (one public URL)
+
+Done in the repo: API published on loopback only (`127.0.0.1:3005`); nginx bot user-agent block,
+`X-Robots-Tag`, disallow-all `/robots.txt`, and a per-IP rate limit on `/api/` and `/v1/`
+(`apps/web/nginx.conf`, `nginx-common.conf`).
+
+Still to do when going live (needs inputs): real domain + CA certificate + HTTP→HTTPS + HSTS at the
+TLS terminator; restrict `/admin.html` and `/v1/admin/` to an office IP/VPN; disable or invite-gate
+`POST /v1/auth/signup`; Cloudflare/firewall in front of the origin; real secrets (no shipped defaults);
+stop Adminer; optional vendor 2FA and 401/429 alerting.
+
+**Mandatory gate — tenant isolation.** With a pharmacy A token and pharmacy B's ids, every
+tenant-owned resource must return 404/empty for reads *and* writes: products/batches/barcodes/QR,
+stock and movements, customers (and `GET /v1/sales?customerId=`), sales (detail, receipts, return,
+void), purchase invoices (view/update/confirm, incl. a `productId` pointing at a B product), reports,
+users, terminals, settings/logo, phone-scan sessions. The pharmacy must come from the token
+(`requireShopId`), never the request, and every such query must carry `shop_id = ?`.

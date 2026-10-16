@@ -37,8 +37,8 @@ export function invalidateLicenseCache(tenantId: string): void {
  *  by evaluateLicense() only running at login/refresh (AuthService). Reuses
  *  evaluateLicense() unchanged — this middleware only orchestrates fetch →
  *  evaluate → cache → allow-or-throw, it must never reimplement the policy
- *  itself. VALID, GRACE and BLOCKED are all cached for the same 60s TTL, so
- *  an expired tenant can keep making requests for up to ~60s after expiry —
+ *  itself. Every result is cached for the same 60s TTL, so an already-open
+ *  session can keep making requests for up to ~60s after expiry —
  *  a deliberate tradeoff, documented in docs/BUSINESS_RULES.md. */
 export function createLicenseGuardMiddleware(tenantRepo: TenantRepository, disabled = false) {
   return async function licenseGuard(request: FastifyRequest, _reply: FastifyReply): Promise<void> {

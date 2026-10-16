@@ -97,7 +97,7 @@ const ALL_PERMISSIONS = [
  * the `'*'` wildcard. Removing the permission from the catalogue would break the vendor
  * portal; excluding it from SUPER_ADMIN's expansion is the fix.
  */
-const VENDOR_ONLY_PERMISSIONS = new Set([
+export const VENDOR_ONLY_PERMISSIONS = new Set([
   'tenant.manage',
   // BackupService.createBackup() runs `mysqldump <database>` — the whole database, which
   // holds every pharmacy on the platform. The per-shop `backups` rows and the shop id in

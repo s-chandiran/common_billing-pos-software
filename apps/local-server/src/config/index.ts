@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { assertEncryptionKeyValid } from '../infrastructure/security/secret-box.js';
+import type { SmtpAccount } from '../infrastructure/email/smtp.js';
 
 const NODE_ENVS = ['development', 'test', 'production'] as const;
 export type NodeEnv = (typeof NODE_ENVS)[number];
@@ -31,6 +32,30 @@ export interface ServerConfig {
    *  handling in loadConfig(). Independent of, and not a substitute for, per-seat
    *  entitlements (POS terminals, user seats) — those are still enforced when this is on. */
   licenseEnforcementDisabled: boolean;
+  /** Platform-level senders for pre-tenant signup mail (verification codes, welcome). Null when
+   *  not configured. Distinct from per-shop SMTP/WhatsApp in `app_settings`: at signup there is
+   *  no shop yet. Nothing is sent unless NOTIFY_MODE=live. */
+  platformMail: SmtpAccount | null;
+  platformWhatsapp: PlatformWhatsappConfig | null;
+  /** Whether signup also requires a WhatsApp one-time code for the mobile number. Off by
+   *  default: WhatsApp messages are paid and need Meta template approval, so out of the box
+   *  only the email is verified and the mobile number is stored as an unverified contact.
+   *  See SIGNUP_VERIFY_PHONE handling in loadConfig(). */
+  signupVerifyPhone: boolean;
+}
+
+export interface PlatformWhatsappConfig {
+  phoneNumberId: string;
+  accessToken: string;
+  /** Approved Meta AUTHENTICATION template: body {{1}} = code, plus a copy-code url button. */
+  otpTemplate: string;
+  /** Optional approved UTILITY template: body {{1}} = pharmacy name, {{2}} = Pharmacy Code. */
+  welcomeTemplate: string | null;
+  /** Whether the OTP template has a copy-code URL button (Meta AUTHENTICATION templates do;
+   *  a body-only UTILITY template does not and must not be sent a button component). */
+  otpButton: boolean;
+  templateLang: string;
+  graphVersion: string | null;
 }
 
 // Ships in .env.example for local dev only — must never sign real tokens in production.
@@ -105,6 +130,16 @@ export function loadConfig(): ServerConfig {
   // also documents the key-rotation procedure and the backup implications of losing it.
   assertEncryptionKeyValid();
 
+  // Fail closed: in production, public signup depends on delivered one-time codes. With the
+  // global switch in sandbox no code is ever delivered (and none is logged in production), so
+  // the deployment would silently accept no new pharmacies. The provider itself is checked at
+  // startup (assertSignupDeliveryReady in startServer), because credentials may live in the DB.
+  if (nodeEnv === 'production' && (process.env.NOTIFY_MODE ?? '').trim().toLowerCase() !== 'live') {
+    throw new Error(
+      'NOTIFY_MODE must be "live" when NODE_ENV=production — signup verification codes cannot be delivered otherwise',
+    );
+  }
+
   const dbUser = process.env.DB_USER;
   const dbPassword = process.env.DB_PASSWORD;
   const dbName = process.env.DB_NAME;
@@ -156,6 +191,48 @@ export function loadConfig(): ServerConfig {
   // entitlements (POS terminals, user seats) — those keep enforcing independently.
   const licenseEnforcementDisabled = process.env.LICENSE_ENFORCEMENT_DISABLED?.trim() === 'true';
 
+  // Off unless explicitly 'true'. With it off, signup verifies the email only; the mobile number
+  // is still required and stored, but never proven, so it is not unique and must not be trusted
+  // for anything that reaches a person (e.g. WhatsApp invoice messages) until verified.
+  const signupVerifyPhone = process.env.SIGNUP_VERIFY_PHONE?.trim() === 'true';
+
+  // Platform SMTP (SMTP_HOST/PORT/SECURE/USER/PASSWORD/FROM[/FROM_NAME]) — all of host, user,
+  // password and from are needed, otherwise email stays "not configured".
+  const smtpHost = process.env.SMTP_HOST?.trim();
+  const smtpUser = process.env.SMTP_USER?.trim();
+  const smtpPassword = process.env.SMTP_PASSWORD;
+  const smtpFrom = process.env.SMTP_FROM?.trim();
+  const smtpPort = parseInt(process.env.SMTP_PORT ?? '587', 10);
+  const platformMail: SmtpAccount | null =
+    smtpHost && smtpUser && smtpPassword && smtpFrom
+      ? {
+          host: smtpHost,
+          port: smtpPort,
+          secure: process.env.SMTP_SECURE?.trim() === 'true' || smtpPort === 465,
+          user: smtpUser,
+          password: smtpPassword,
+          fromAddress: smtpFrom,
+          fromName: process.env.SMTP_FROM_NAME?.trim() || null,
+        }
+      : null;
+
+  // Platform WhatsApp (WA_PLATFORM_*): phone number id, token and an approved OTP template.
+  const waPhoneId = process.env.WA_PLATFORM_PHONE_NUMBER_ID?.trim();
+  const waToken = process.env.WA_PLATFORM_ACCESS_TOKEN?.trim();
+  const waOtpTemplate = process.env.WA_PLATFORM_OTP_TEMPLATE?.trim();
+  const platformWhatsapp: PlatformWhatsappConfig | null =
+    waPhoneId && waToken && waOtpTemplate
+      ? {
+          phoneNumberId: waPhoneId,
+          accessToken: waToken,
+          otpTemplate: waOtpTemplate,
+          welcomeTemplate: process.env.WA_PLATFORM_WELCOME_TEMPLATE?.trim() || null,
+          otpButton: process.env.WA_PLATFORM_OTP_BUTTON?.trim() !== 'false',
+          templateLang: process.env.WA_PLATFORM_TEMPLATE_LANG?.trim() || 'en',
+          graphVersion: process.env.WA_PLATFORM_GRAPH_VERSION?.trim() || null,
+        }
+      : null;
+
   return {
     port: parseInt(process.env.PORT ?? '3000', 10),
     host: process.env.HOST ?? '0.0.0.0',
@@ -176,5 +253,8 @@ export function loadConfig(): ServerConfig {
     trustProxy,
     publicBaseUrl,
     licenseEnforcementDisabled,
+    platformMail,
+    platformWhatsapp,
+    signupVerifyPhone,
   };
 }

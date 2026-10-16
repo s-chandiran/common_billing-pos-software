@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { DbClient } from './connection.js';
-import { seedWithDb } from './seed.js';
+import { seedWithDb, VENDOR_ONLY_PERMISSIONS } from './seed.js';
 
 /**
  * In-memory stand-in for the RBAC tables.
@@ -109,8 +109,12 @@ describe('seedWithDb — RBAC', () => {
 
     // Compare the whole set, not just probe for tenant.manage: SUPER_ADMIN must hold
     // everything a pharmacy may hold, and exactly the vendor-only codes must be absent.
-    expect(superAdmin).toEqual(everyCode.filter((code) => code !== 'tenant.manage'));
-    expect(superAdmin).not.toContain('tenant.manage');
+    // The vendor-only set is the seed's own constant (tenant.manage, backups.create,
+    // backups.restore) so this cannot drift again when a permission is made vendor-only.
+    expect(superAdmin).toEqual(everyCode.filter((code) => !VENDOR_ONLY_PERMISSIONS.has(code)));
+    for (const code of VENDOR_ONLY_PERMISSIONS) {
+      expect(superAdmin).not.toContain(code);
+    }
 
     // ...while the vendor portal still works.
     expect(grantedCodes(db, 'role-vendor-admin')).toContain('tenant.manage');

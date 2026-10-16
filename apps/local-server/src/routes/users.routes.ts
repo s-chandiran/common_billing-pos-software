@@ -6,7 +6,13 @@ import { isSessionRevoked } from '../infrastructure/database/repositories/auth.r
 import { SqlTenantRepository } from '../infrastructure/database/repositories/tenant.repository.js';
 import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
 import { hashPassword } from '../infrastructure/auth/password.js';
-import { createShopUser, listShopUsers, resetShopUserPassword } from '../application/user-seats.service.js';
+import {
+  createShopUser,
+  forceLogoutShopUser,
+  listShopUsers,
+  resetShopUserPassword,
+} from '../application/user-seats.service.js';
+import { AppError } from '../shared/errors/app-error.js';
 import {
   authorize,
   createProtectedPreHandlers,
@@ -66,6 +72,21 @@ export async function registerUsersRoutes(
       await resetShopUserPassword(db.db, shopId, userId, passwordHash);
       // Returned once, in this response only — never logged, never persisted elsewhere.
       reply.status(200).send({ success: true, data: { newPassword: body.newPassword }, requestId: request.id });
+    },
+  );
+
+  // Recovery for 409 ALREADY_LOGGED_IN (crashed till, tab closed without Log out): ends every
+  // live session of a user in the caller's own shop. Audited as USER_FORCE_LOGOUT.
+  app.post(
+    '/v1/users/:userId/force-logout',
+    { preHandler: [...protectedPreHandlers, requireManage] },
+    async (request, reply) => {
+      const shopId = requireShopId(request);
+      const { userId } = userIdParamSchema.parse(request.params);
+      const actorId = request.auth?.sub;
+      if (!actorId) throw new AppError('UNAUTHORIZED', 'Authentication required', 401);
+      const data = await forceLogoutShopUser(db.pool, shopId, actorId, userId);
+      reply.status(200).send({ success: true, data, requestId: request.id });
     },
   );
 }

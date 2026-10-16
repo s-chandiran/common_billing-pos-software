@@ -1,8 +1,15 @@
 import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { AuthService } from '@retail-pos/domain-core';
-import { loginSchema, signupTenantSchema, updateShopSettingsSchema } from '@retail-pos/shared-validation';
+import { AuthService, normalizeTenantCode } from '@retail-pos/domain-core';
+import {
+  checkSignupAvailabilitySchema,
+  loginSchema,
+  sendSignupCodeSchema,
+  signupTenantSchema,
+  updateShopSettingsSchema,
+  verifySignupCodeSchema,
+} from '@retail-pos/shared-validation';
 import { z } from 'zod';
 import type { DatabaseConnection } from '../infrastructure/database/connection.js';
 import {
@@ -12,13 +19,28 @@ import {
 } from '../infrastructure/database/repositories/auth.repository.js';
 import { SqlTenantRepository } from '../infrastructure/database/repositories/tenant.repository.js';
 import { SqlTerminalRepository } from '../infrastructure/database/repositories/terminal.repository.js';
-import { verifyPassword } from '../infrastructure/auth/password.js';
+import { burnPasswordCheck, verifyPassword } from '../infrastructure/auth/password.js';
 import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
 import { hashRefreshToken } from '../infrastructure/database/seed.js';
 import { writeAuditLog } from '../infrastructure/database/audit-log.js';
-import { getShopSettings, updateShopSettings, updateShopLogo } from '../application/settings.service.js';
-import { createTenant } from '../application/tenant-admin.service.js';
+import {
+  findShopLogo,
+  getShopSettings,
+  listShopLogos,
+  updateShopSettings,
+  updateShopLogo,
+} from '../application/settings.service.js';
+import { signupPharmacy } from '../application/signup.service.js';
+import {
+  SEND_CODE_MESSAGE,
+  checkSignupAvailability,
+  sendSignupCode,
+  verifySignupCode,
+} from '../application/signup-verification.service.js';
+import { buildSignupNotifier } from '../application/platform-notification-settings.service.js';
+import type { ServerConfig } from '../config/index.js';
 import { AppError } from '../shared/errors/app-error.js';
+import { LoginFailureLimiter, safeLogField } from '../shared/security/login-failure-limiter.js';
 import {
   authorize,
   createAuthenticateMiddleware,
@@ -70,7 +92,7 @@ export function createAuthService(
   licenseEnforcementDisabled = false,
 ): AuthService {
   const userRepo = new SqliteUserRepository(db.db);
-  const sessionRepo = new SqliteSessionRepository(db.db);
+  const sessionRepo = new SqliteSessionRepository(db.db, db.pool);
   const tenantRepo = new SqlTenantRepository(db.db);
   const terminalRepo = new SqlTerminalRepository(db.db);
   const tokenSigner = createTokenSigner(jwtSecret);
@@ -92,75 +114,171 @@ export async function registerAuthRoutes(
   jwtSecret: string,
   shopLogoDir: string,
   licenseEnforcementDisabled = false,
+  platform: Pick<ServerConfig, 'platformMail' | 'platformWhatsapp' | 'signupVerifyPhone'> = {
+    platformMail: null,
+    platformWhatsapp: null,
+    signupVerifyPhone: false,
+  },
 ): Promise<void> {
   const authService = createAuthService(db, jwtSecret, licenseEnforcementDisabled);
+  // Same construction path as the vendor-admin test route, so a test exercises the real gate.
+  const signupNotifier = buildSignupNotifier(db.db, platform, app.log);
+  const verifyOptions = { verifyPhone: platform.signupVerifyPhone };
   const tokenSigner = createTokenSigner(jwtSecret);
   const authenticate = createAuthenticateMiddleware(
     (token) => tokenSigner.verifyAccessToken(token),
     (sessionId) => isSessionRevoked(db.db, sessionId),
   );
+  const loginLimiter = new LoginFailureLimiter({ max: 5, windowMs: 15 * 60 * 1000 });
 
-  app.post(
-    '/v1/auth/login',
-    {
-      config: {
-        rateLimit: {
-          max: 5,
-          timeWindow: '15 minutes',
-          // Body isn't parsed yet at the default 'onRequest' hook — run at 'preHandler' so
-          // keyGenerator can read the attempted username.
-          hook: 'preHandler',
-          keyGenerator: (request) => {
-            // Keyed by IP + attempted username/tenant so one flooded account can't lock out
-            // every other login sharing the same NAT'd IP (e.g. terminals in one pharmacy).
-            const body = request.body as { username?: unknown; tenantCode?: unknown } | undefined;
-            const username = typeof body?.username === 'string' ? body.username.toLowerCase() : '';
-            const tenantCode = typeof body?.tenantCode === 'string' ? body.tenantCode : DEFAULT_TENANT_CODE;
-            return `${request.ip}:${tenantCode}:${username}`;
-          },
-          errorResponseBuilder: (request) => ({
-            success: false,
-            error: {
-              code: 'TOO_MANY_ATTEMPTS',
-              message: 'Too many login attempts. Please wait before trying again.',
-            },
-            requestId: request.id,
-          }),
-        },
-      },
-    },
-    async (request, reply) => {
-      const body = loginSchema.parse(request.body);
-      const result = await authService.login({
+  // 5 FAILED attempts per 15 minutes per ip + pharmacy + username. Successful logins and
+  // non-credential rejections (ALREADY_LOGGED_IN, licence, disabled tenant) are refunded, so a
+  // cashier who signs in and out repeatedly is never locked out by their own correct password.
+  // Keyed per account so one flooded account can't lock out every other login behind the same
+  // NAT'd IP. Normalised exactly as the lookup will: tenant codes trimmed + upper-cased, and
+  // MySQL's case-/trailing-space-insensitive collation treats "Admin" and "admin " as one user.
+  app.post('/v1/auth/login', async (request, reply) => {
+    const body = loginSchema.parse(request.body);
+    const tenantCode = normalizeTenantCode(
+      body.tenantCode && body.tenantCode.trim() !== '' ? body.tenantCode : DEFAULT_TENANT_CODE,
+    );
+    const limiterKey = LoginFailureLimiter.key(request.ip, tenantCode, body.username.trim().toLowerCase());
+    if (!loginLimiter.acquire(limiterKey)) {
+      reply.header('Retry-After', String(loginLimiter.retryAfterSeconds(limiterKey)));
+      throw new AppError('TOO_MANY_ATTEMPTS', 'Too many login attempts. Please wait before trying again.', 429);
+    }
+
+    const result = await authService
+      .login({
         tenantCode: body.tenantCode ?? DEFAULT_TENANT_CODE,
         username: body.username,
         password: body.password,
         verifyPassword,
+        burnPasswordCheck,
+      })
+      .catch((error: unknown) => {
+        const code = error instanceof Error && 'code' in error ? (error as { code?: unknown }).code : undefined;
+        // Only a bad credential (or unknown pharmacy/user, indistinguishable by design) counts.
+        if (code !== 'UNAUTHORIZED') loginLimiter.refund(limiterKey);
+        // audit_logs.shop_id is NOT NULL and an unknown pharmacy/user has no shop, so
+        // failures go to the structured server log (alertable) rather than that table.
+        // Never log the password; caller-supplied text is sanitised and truncated.
+        request.log.warn(
+          {
+            event: 'LOGIN_FAILED',
+            tenantCode: safeLogField(tenantCode),
+            username: safeLogField(body.username),
+            ip: request.ip,
+            code: typeof code === 'string' ? code : undefined,
+          },
+          'login_failed',
+        );
+        throw error;
       });
+    // A correct password clears this account's failure history from this IP.
+    loginLimiter.reset(limiterKey);
 
-      await writeAuditLog(db.db, {
-        shopId: result.shop.id,
-        userId: result.user.id,
-        action: 'LOGIN_SUCCESS',
-        entityType: 'session',
-        entityId: null,
-        metadata: { username: result.user.username },
-      });
+    await writeAuditLog(db.db, {
+      shopId: result.shop.id,
+      userId: result.user.id,
+      action: 'LOGIN_SUCCESS',
+      entityType: 'session',
+      entityId: null,
+      metadata: { username: result.user.username },
+    });
 
+    reply.status(200).send({
+      success: true,
+      data: result,
+      requestId: request.id,
+    });
+  });
+
+  const codeRouteRateLimit = (max: number) => ({
+    max,
+    timeWindow: '15 minutes',
+    // IP only — nothing from the body may appear in a key (see the signup note below).
+    // Per-target throttling lives in signup-verification.service.ts, not here.
+    keyGenerator: (request: FastifyRequest) => request.ip,
+    errorResponseBuilder: (request: FastifyRequest) => ({
+      success: false,
+      error: {
+        code: 'TOO_MANY_ATTEMPTS',
+        message: 'Too many requests. Please wait before trying again.',
+      },
+      requestId: request.id,
+    }),
+  });
+
+  // Public, unauthenticated. Refuses an already-registered email/phone with 409 (no code sent),
+  // otherwise sends a code. This tells the caller the address is registered — a deliberate
+  // product decision; the IP limit below and the per-target caps are the brakes. See sendSignupCode().
+  app.post(
+    '/v1/auth/signup/send-code',
+    { config: { rateLimit: codeRouteRateLimit(10) } },
+    async (request, reply) => {
+      const body = sendSignupCodeSchema.parse(request.body);
+      await sendSignupCode(
+        db.pool,
+        signupNotifier,
+        { channel: body.channel, target: body.target, ip: request.ip },
+        verifyOptions,
+      );
       reply.status(200).send({
         success: true,
-        data: result,
+        data: { sent: true, message: SEND_CODE_MESSAGE },
         requestId: request.id,
       });
     },
   );
 
-  // Public self-service signup. Unverified for now (no email/OTP) — that
-  // lands later, tied to the paid-plan upgrade path — so this is the only
-  // unauthenticated route able to create a tenant, and relies on the rate
-  // limit below plus provisionTenant()'s duplicate-tenantCode check to blunt
-  // scripted abuse. Always issues a TRIAL license (14 days, license_plans);
-  // trial length is never client-supplied.
+  // Tells the signup form whether the mobile number must be verified (SIGNUP_VERIFY_PHONE), so
+  // it shows a Verify button only when the server will actually accept one. Public; the answer
+  // is a single deployment-wide boolean, and the server enforces it regardless of the form.
+  app.get(
+    '/v1/auth/signup/config',
+    { config: { rateLimit: codeRouteRateLimit(30) } },
+    async (request, reply) => {
+      reply.status(200).send({
+        success: true,
+        data: { verifyPhone: verifyOptions.verifyPhone },
+        requestId: request.id,
+      });
+    },
+  );
+
+  // Called when the Account step is submitted (before the Shop step): is the email or mobile
+  // number already registered? Public and IP rate-limited; it reveals registered addresses on
+  // purpose, like send-code. Final uniqueness is still enforced at signup.
+  app.post(
+    '/v1/auth/signup/check-availability',
+    { config: { rateLimit: codeRouteRateLimit(20) } },
+    async (request, reply) => {
+      const body = checkSignupAvailabilitySchema.parse(request.body);
+      const data = await checkSignupAvailability(db.db, body, verifyOptions);
+      reply.status(200).send({ success: true, data, requestId: request.id });
+    },
+  );
+
+  app.post(
+    '/v1/auth/signup/verify-code',
+    { config: { rateLimit: codeRouteRateLimit(30) } },
+    async (request, reply) => {
+      const body = verifySignupCodeSchema.parse(request.body);
+      await verifySignupCode(db.db, body);
+      reply.status(200).send({
+        success: true,
+        data: { verified: true },
+        requestId: request.id,
+      });
+    },
+  );
+
+  // Public self-service signup — the only unauthenticated route able to create a tenant.
+  // Email and mobile must both have been verified with a one-time code; the Pharmacy Code is
+  // generated by the system. Verification is consumed in the same transaction as the tenant,
+  // so a failed signup keeps the codes valid. Always issues a TRIAL license (14 days,
+  // license_plans); trial length is never client-supplied.
   app.post(
     '/v1/auth/signup',
     {
@@ -189,23 +307,30 @@ export async function registerAuthRoutes(
     },
     async (request, reply) => {
       const body = signupTenantSchema.parse(request.body);
-      await createTenant(db.pool, {
-        tenantCode: body.tenantCode,
-        displayName: body.displayName,
-        contactName: body.contactName,
-        contactPhone: body.contactPhone,
-        contactEmail: body.contactEmail,
-        adminUsername: body.adminUsername,
-        adminPassword: body.adminPassword,
-      });
+      const created = await signupPharmacy(db.pool, body, verifyOptions);
 
-      // Log the new pharmacy straight in, same result shape as /v1/auth/login.
+      // Log the new pharmacy straight in, same result shape as /v1/auth/login. After commit.
       const result = await authService.login({
-        tenantCode: body.tenantCode,
+        tenantCode: created.tenantCode,
         username: body.adminUsername,
         password: body.adminPassword,
         verifyPassword,
       });
+
+      // Best effort, after commit: a failed welcome message must never fail a signup that
+      // already succeeded. The notifier logs its own failures.
+      void signupNotifier
+        .sendWelcome({
+          ownerName: body.contactName,
+          adminUsername: body.adminUsername,
+          pharmacyName: body.displayName,
+          tenantCode: created.tenantCode,
+          email: created.contactEmail ?? body.contactEmail,
+          phone: created.contactPhone ?? body.contactPhone,
+        })
+        .catch((error: unknown) => {
+          request.log.error({ err: error }, 'Signup welcome notification failed');
+        });
 
       reply.status(201).send({
         success: true,
@@ -294,7 +419,7 @@ export async function registerAuthRoutes(
     async (request, reply) => {
       const shopId = requireShopId(request);
       const patch = updateShopSettingsSchema.parse(request.body);
-      const settings = await updateShopSettings(db.db, shopId, patch);
+      const settings = await updateShopSettings(db, shopId, patch, request.auth?.sub ?? null);
       if (!settings) {
         throw AppError.notFound('Shop settings not found');
       }
@@ -345,16 +470,64 @@ export async function registerAuthRoutes(
       }
 
       writeFileSync(filePath, buffer);
-      if (existing.logoPath) {
-        unlinkQuietly(resolve(join(shopLogoDir, existing.logoPath)));
+      // The superseded file is kept on purpose: shop_logo_history points at it.
+      let settings;
+      try {
+        settings = await updateShopLogo(db, shopId, storedName, {
+          originalName: file.filename ? safeLogoFileName(file.filename) : null,
+          uploadedBy: request.auth?.sub ?? null,
+        });
+      } catch (err) {
+        // The DB write rolled back, so nothing references the new file.
+        unlinkQuietly(filePath);
+        throw err;
       }
-
-      const settings = await updateShopLogo(db.db, shopId, storedName);
       reply.status(200).send({
         success: true,
         data: settings,
         requestId: request.id,
       });
+    },
+  );
+
+  app.get(
+    '/v1/settings/logo/history',
+    { preHandler: [authenticate, authorize('settings.view')] },
+    async (request, reply) => {
+      const shopId = requireShopId(request);
+      reply.status(200).send({
+        success: true,
+        data: await listShopLogos(db.db, shopId),
+        requestId: request.id,
+      });
+    },
+  );
+
+  app.get(
+    '/v1/settings/logo/history/:id',
+    { preHandler: [authenticate, authorize('settings.view')] },
+    async (request, reply) => {
+      const shopId = requireShopId(request);
+      const { id } = z.object({ id: z.string().min(1).max(64) }).parse(request.params);
+      const entry = await findShopLogo(db.db, shopId, id);
+      if (!entry) {
+        throw AppError.notFound('Logo not found');
+      }
+
+      const ext = entry.fileName.slice(entry.fileName.lastIndexOf('.')).toLowerCase();
+      const mimeType = LOGO_EXT_TO_MIME[ext] ?? 'application/octet-stream';
+      let buffer: Buffer;
+      try {
+        buffer = readFileSync(resolve(join(shopLogoDir, entry.fileName)));
+      } catch {
+        throw AppError.notFound('Logo file not found');
+      }
+
+      reply
+        .header('X-Content-Type-Options', 'nosniff')
+        .header('Content-Disposition', `inline; filename="${basename(entry.fileName)}"`)
+        .type(mimeType)
+        .send(buffer);
     },
   );
 

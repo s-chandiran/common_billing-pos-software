@@ -54,7 +54,7 @@ services:
       PURCHASE_INVOICE_DIR: /app/apps/local-server/data/purchase-invoices
       SHOP_LOGO_DIR: /app/apps/local-server/data/shop-logos
       LOG_LEVEL: info
-      FRONTEND_ORIGIN: http://localhost:3080
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:3080}
       # The web service's nginx is the only thing in front of the API here, and it sets
       # X-Forwarded-For. Without this every request looks like it came from the nginx
       # container, which turns the login limiter into a global per-account lockout.
@@ -73,13 +73,33 @@ services:
       # and put it in the root .env next to this file. Losing it makes every saved
       # integration credential unrecoverable, so back it up with the database.
       NOTIFY_MODE: ${NOTIFY_MODE:-sandbox}
+      # false = signup verifies the email only; true also requires a WhatsApp code for the mobile.
+      SIGNUP_VERIFY_PHONE: ${SIGNUP_VERIFY_PHONE:-false}
       SETTINGS_ENCRYPTION_KEY: ${SETTINGS_ENCRYPTION_KEY:-}
+      # Platform senders for pharmacy SIGNUP (verification codes + welcome). Distinct from a
+      # pharmacy's own SMTP/WhatsApp in Shop Settings. Nothing is sent unless NOTIFY_MODE=live.
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_FROM_NAME: ${SMTP_FROM_NAME:-}
+      WA_PLATFORM_PHONE_NUMBER_ID: ${WA_PLATFORM_PHONE_NUMBER_ID:-}
+      WA_PLATFORM_ACCESS_TOKEN: ${WA_PLATFORM_ACCESS_TOKEN:-}
+      WA_PLATFORM_OTP_TEMPLATE: ${WA_PLATFORM_OTP_TEMPLATE:-}
+      WA_PLATFORM_OTP_BUTTON: ${WA_PLATFORM_OTP_BUTTON:-true}
+      WA_PLATFORM_WELCOME_TEMPLATE: ${WA_PLATFORM_WELCOME_TEMPLATE:-}
+      WA_PLATFORM_TEMPLATE_LANG: ${WA_PLATFORM_TEMPLATE_LANG:-en}
       # Self-hosted/dev escape hatch — 'true' disables license checks for every tenant on
       # this deployment. Leave unset/false unless this stack is a single-operator,
       # non-SaaS install. See config/index.ts and the CLAUDE.md licensing gotcha.
       LICENSE_ENFORCEMENT_DISABLED: ${LICENSE_ENFORCEMENT_DISABLED:-false}
     ports:
-      - "3005:3000"
+      # Loopback only: browsers and phones reach the API through the web container's nginx
+      # (/api/ and /v1/ on 3080/3443). Publishing it on 0.0.0.0 let anyone on the network skip
+      # nginx's rate limit, bot block and headers and talk to the API directly.
+      - "127.0.0.1:3005:3000"
     volumes:
       # Uploads live on the container filesystem by default, so a rebuild used to drop
       # every shop logo and every stored purchase-invoice PDF while their DB rows survived.

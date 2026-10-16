@@ -8,7 +8,10 @@ import {
   setTerminalEntitlementSchema,
   setUserSeatEntitlementSchema,
   setTenantActiveSchema,
+  sendTestNotificationSchema,
   tenantListQuerySchema,
+  updateNotificationCredentialsSchema,
+  updateNotificationSettingsSchema,
 } from '@retail-pos/shared-validation';
 import { z } from 'zod';
 import type { DatabaseConnection } from '../infrastructure/database/connection.js';
@@ -36,6 +39,21 @@ import {
   setExtraTerminals,
 } from '../application/terminal.service.js';
 import { getTenantUserSeats, setExtraUserSeats } from '../application/user-seats.service.js';
+import {
+  buildSignupNotifier,
+  getSettings as getNotificationSettings,
+  getStatus as getNotificationStatus,
+  updateSettings as updateNotificationSettings,
+} from '../application/platform-notification-settings.service.js';
+import {
+  clearCredentials,
+  getCredentialsView,
+  isCredentialProvider,
+  updateCredentials,
+} from '../application/platform-notification-credentials.service.js';
+import { normalizeTarget } from '../application/signup-verification.service.js';
+import type { ServerConfig } from '../config/index.js';
+import { runInTransaction } from '../infrastructure/database/connection.js';
 import { hashPassword } from '../infrastructure/auth/password.js';
 import { AppError } from '../shared/errors/app-error.js';
 import { authorizeExact, createAuthenticateMiddleware } from '../shared/middleware/auth.middleware.js';
@@ -52,6 +70,10 @@ export async function registerAdminRoutes(
   app: FastifyInstance,
   db: DatabaseConnection,
   jwtSecret: string,
+  platform: Pick<ServerConfig, 'platformMail' | 'platformWhatsapp'> = {
+    platformMail: null,
+    platformWhatsapp: null,
+  },
 ): Promise<void> {
   const tokenSigner = createTokenSigner(jwtSecret);
   const authenticate = createAuthenticateMiddleware(
@@ -59,6 +81,108 @@ export async function registerAdminRoutes(
     (sessionId) => isSessionRevoked(db.db, sessionId),
   );
   const requireTenantManage = authorizeExact('tenant.manage');
+
+  // Platform notification control layer: state only. Credentials are never read from or written
+  // to these routes — `status.configured` is a boolean computed from the server environment.
+  app.get(
+    '/v1/admin/notification-settings',
+    { preHandler: [authenticate, requireTenantManage] },
+    async (request, reply) => {
+      const [settings, status] = await Promise.all([
+        getNotificationSettings(db.db),
+        getNotificationStatus(db.db, platform),
+      ]);
+      reply.status(200).send({ success: true, data: { settings, status }, requestId: request.id });
+    },
+  );
+
+  app.patch(
+    '/v1/admin/notification-settings',
+    { preHandler: [authenticate, requireTenantManage] },
+    async (request, reply) => {
+      const body = updateNotificationSettingsSchema.parse(request.body);
+      const auth = request.auth!;
+      await runInTransaction(db.pool, (tx) =>
+        updateNotificationSettings(tx, body.settings, auth.sub, auth.shopId),
+      );
+      const [settings, status] = await Promise.all([
+        getNotificationSettings(db.db),
+        getNotificationStatus(db.db, platform),
+      ]);
+      reply.status(200).send({ success: true, data: { settings, status }, requestId: request.id });
+    },
+  );
+
+  // Runtime provider connection details. Secrets are encrypted before storage and are NEVER
+  // returned — the view carries `configured: boolean` for them. Plain fields (host, username,
+  // template names…) are returned so the form can show what is set.
+  app.get(
+    '/v1/admin/notification-credentials',
+    { preHandler: [authenticate, requireTenantManage] },
+    async (request, reply) => {
+      const data = await getCredentialsView(db.db, platform);
+      reply.status(200).send({ success: true, data, requestId: request.id });
+    },
+  );
+
+  app.put(
+    '/v1/admin/notification-credentials/:provider',
+    { preHandler: [authenticate, requireTenantManage] },
+    async (request, reply) => {
+      const { provider } = z.object({ provider: z.string() }).parse(request.params);
+      if (!isCredentialProvider(provider)) throw AppError.notFound('Unknown provider');
+      const body = updateNotificationCredentialsSchema.parse(request.body);
+      const auth = request.auth!;
+      await runInTransaction(db.pool, (tx) => updateCredentials(tx, provider, body.fields, auth.sub, auth.shopId));
+      const data = await getCredentialsView(db.db, platform);
+      reply.status(200).send({ success: true, data, requestId: request.id });
+    },
+  );
+
+  // Drops every stored value for the provider, so it falls back to the SMTP_* / WA_PLATFORM_* env.
+  app.delete(
+    '/v1/admin/notification-credentials/:provider',
+    { preHandler: [authenticate, requireTenantManage] },
+    async (request, reply) => {
+      const { provider } = z.object({ provider: z.string() }).parse(request.params);
+      if (!isCredentialProvider(provider)) throw AppError.notFound('Unknown provider');
+      const auth = request.auth!;
+      await runInTransaction(db.pool, (tx) => clearCredentials(tx, provider, auth.sub, auth.shopId));
+      const data = await getCredentialsView(db.db, platform);
+      reply.status(200).send({ success: true, data, requestId: request.id });
+    },
+  );
+
+  // Sends one message through the SAME gate and provider path as a real signup, so a passing test
+  // means production works. The target is used for this request only and never stored.
+  app.post(
+    '/v1/admin/notification-settings/test',
+    {
+      preHandler: [authenticate, requireTenantManage],
+      config: {
+        rateLimit: {
+          max: 10,
+          timeWindow: '15 minutes',
+          keyGenerator: (request) => request.ip,
+          errorResponseBuilder: (request) => ({
+            success: false,
+            error: { code: 'TOO_MANY_ATTEMPTS', message: 'Too many test messages. Please wait.' },
+            requestId: request.id,
+          }),
+        },
+      },
+    },
+    async (request, reply) => {
+      const body = sendTestNotificationSchema.parse(request.body);
+      const target = normalizeTarget(body.channel === 'email' ? 'email' : 'phone', body.target);
+      const result = await buildSignupNotifier(db.db, platform, request.log).sendTest(body.channel, target);
+      reply.status(200).send({
+        success: true,
+        data: { sent: result.send, reason: result.reason ?? null },
+        requestId: request.id,
+      });
+    },
+  );
 
   app.get(
     '/v1/admin/tenants',

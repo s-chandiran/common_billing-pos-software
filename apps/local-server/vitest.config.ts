@@ -5,6 +5,7 @@ export default defineConfig({
     globals: false,
     environment: 'node',
     pool: 'forks',
+    setupFiles: ['./src/test-setup.ts'],
     deps: {
       interopDefault: true,
     },

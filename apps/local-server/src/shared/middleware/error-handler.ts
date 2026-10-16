@@ -56,6 +56,7 @@ function errorHandler(
       LICENSE_EXPIRED: 403,
       LICENSE_INVALID: 403,
       SYSTEM_TENANT_PROTECTED: 409,
+      ALREADY_LOGGED_IN: 409,
       AMBIGUOUS_USER_SHOP: 500,
     };
     reply.status(statusMap[error.code] ?? 500).send({

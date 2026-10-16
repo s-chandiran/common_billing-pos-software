@@ -24,6 +24,7 @@ import { SqliteSalesRepository } from './infrastructure/database/repositories/sa
 import { loadInvoiceView } from './application/invoice-view.service.js';
 import { startBackgroundDrain } from './application/notification-dispatcher.js';
 import { startDailyReportSchedule } from './application/email-report.service.js';
+import { assertSignupDeliveryReady } from './application/platform-notification-settings.service.js';
 import { registerErrorHandler } from './shared/middleware/error-handler.js';
 
 export async function buildApp() {
@@ -118,8 +119,15 @@ export async function buildApp() {
   });
 
   await registerHealthRoutes(app, { db });
-  await registerAuthRoutes(app, db, config.jwtSecret, config.shopLogoDir, config.licenseEnforcementDisabled);
-  await registerAdminRoutes(app, db, config.jwtSecret);
+  await registerAuthRoutes(app, db, config.jwtSecret, config.shopLogoDir, config.licenseEnforcementDisabled, {
+    platformMail: config.platformMail,
+    platformWhatsapp: config.platformWhatsapp,
+    signupVerifyPhone: config.signupVerifyPhone,
+  });
+  await registerAdminRoutes(app, db, config.jwtSecret, {
+    platformMail: config.platformMail,
+    platformWhatsapp: config.platformWhatsapp,
+  });
   await registerCatalogRoutes(app, db, config.jwtSecret, config.licenseEnforcementDisabled);
   await registerCustomersRoutes(app, db, config.jwtSecret, config.licenseEnforcementDisabled);
   await registerPurchasesRoutes(
@@ -154,6 +162,11 @@ export async function buildApp() {
 
 export async function startServer() {
   const { app, config, db } = await buildApp();
+
+  // Fail-closed production check (here, not in buildApp(), so tests never dial SMTP).
+  if (config.nodeEnv === 'production') {
+    await assertSignupDeliveryReady(db.db, config, app.log);
+  }
 
   // Notification outbox drain. Started here and NOT in buildApp() on purpose: tests
   // build the app directly, and a 60s interval plus a kick() on every sale would leave
