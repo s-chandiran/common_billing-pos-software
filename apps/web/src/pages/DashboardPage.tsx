@@ -378,7 +378,8 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
               className={action.primary ? 'primary' : 'secondary'}
               onClick={() => onNavigate(action.view)}
             >
-              {action.label}
+              <span className="quick-action-label">{action.label}</span>
+              <span className="quick-action-arrow" aria-hidden="true">→</span>
             </button>
           ))}
         </div>

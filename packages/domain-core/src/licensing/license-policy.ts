@@ -1,6 +1,3 @@
-const GRACE_PERIOD_DAYS = 7;
-const DAY_MS = 24 * 60 * 60 * 1000;
-
 export interface CurrentLicense {
   expiresAt: string;
   status: 'ACTIVE' | 'REVOKED';
@@ -36,11 +33,7 @@ export function evaluateLicense(license: CurrentLicense | null, now: Date): Lice
     return { status: 'VALID' };
   }
 
-  const graceEndsAt = new Date(expiresAt.getTime() + GRACE_PERIOD_DAYS * DAY_MS);
-  if (now <= graceEndsAt) {
-    const daysRemaining = Math.ceil((graceEndsAt.getTime() - now.getTime()) / DAY_MS);
-    return { status: 'GRACE', daysRemaining };
-  }
-
+  // No extension past expiresAt. The next instant is a hard block, including
+  // a trial on the morning after its 14 days.
   return { status: 'BLOCKED', reason: 'LICENSE_EXPIRED' };
 }

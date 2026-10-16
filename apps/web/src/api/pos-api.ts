@@ -221,14 +221,47 @@ export function login(tenantCode: string, username: string, password: string) {
   });
 }
 
+/** No tenantCode: the server generates the Pharmacy Code. Email and phone must already be
+ *  verified through sendSignupCode()/verifySignupCode(). */
 export interface SignupInput {
-  tenantCode: string;
   displayName: string;
   adminUsername: string;
   adminPassword: string;
-  contactName?: string | undefined;
-  contactPhone?: string | undefined;
-  contactEmail?: string | undefined;
+  contactName: string;
+  contactPhone: string;
+  contactEmail: string;
+}
+
+export type SignupChannel = 'email' | 'phone';
+
+/** Always resolves with the same generic message whether or not the address is already
+ *  registered — the UI must not imply either way. */
+export function sendSignupCode(channel: SignupChannel, target: string) {
+  return apiRequest<{ sent: true; message: string }>('/v1/auth/signup/send-code', {
+    method: 'POST',
+    body: JSON.stringify({ channel, target }),
+  });
+}
+
+/** Whether the server requires the mobile number to be verified by a one-time code
+ *  (SIGNUP_VERIFY_PHONE). When false, only the email is verified. */
+export function getSignupConfig() {
+  return apiRequest<{ verifyPhone: boolean }>('/v1/auth/signup/config');
+}
+
+/** Is the email / mobile already registered? Called when the Account step is submitted. */
+export function checkSignupAvailability(email: string, phone: string) {
+  return apiRequest<{ emailTaken: boolean; phoneTaken: boolean }>('/v1/auth/signup/check-availability', {
+    method: 'POST',
+    body: JSON.stringify({ email, phone }),
+  });
+}
+
+export function verifySignupCode(channel: SignupChannel, target: string, code: string) {
+  return apiRequest<{ verified: true }>('/v1/auth/signup/verify-code', {
+    method: 'POST',
+    body: JSON.stringify({ channel, target, code }),
+  });
 }
 
 /** Self-service pharmacy signup — returns the same shape as login() since the
@@ -391,6 +424,20 @@ export function updateSettings(token: string, patch: UpdateShopSettingsInput) {
 
 export function uploadShopLogo(token: string, file: File) {
   return apiUpload<ShopSettings>('/v1/settings/logo', token, file);
+}
+
+export interface LogoHistoryEntry {
+  id: string;
+  fileName: string;
+  originalName: string | null;
+  uploadedBy: string | null;
+  uploadedByName: string | null;
+  uploadedAt: string;
+  isCurrent: boolean;
+}
+
+export function listLogoHistory(token: string) {
+  return apiRequest<LogoHistoryEntry[]>('/v1/settings/logo/history', { token });
 }
 
 // --- Integration settings (SUPER_ADMIN only) ---------------------------------
@@ -1214,6 +1261,14 @@ export function createUser(
   },
 ) {
   return apiRequest<ShopUser>('/v1/users', { method: 'POST', token, body: JSON.stringify(input) });
+}
+
+/** Ends every live session of a user in the caller's shop — recovery for 409 ALREADY_LOGGED_IN. */
+export function forceLogoutUser(token: string, userId: string) {
+  return apiRequest<{ revokedSessions: number }>(`/v1/users/${userId}/force-logout`, {
+    method: 'POST',
+    token,
+  });
 }
 
 export function resetUserPassword(token: string, userId: string, newPassword: string) {

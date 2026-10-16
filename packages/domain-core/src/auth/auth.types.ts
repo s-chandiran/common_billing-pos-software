@@ -77,8 +77,20 @@ export interface CurrentLicenseRecord {
 export interface SessionRepository {
   create(session: CreateSessionInput): Promise<void>;
   findByTokenHash(tokenHash: string): Promise<SessionRecord | null>;
+  /** Sessions of one user that are neither revoked nor past `expiresAt`. */
+  findActiveByUserId(userId: string, now: string): Promise<SessionRecord[]>;
   revoke(sessionId: string, revokedAt: string): Promise<void>;
   touch(sessionId: string, lastUsedAt: string): Promise<void>;
+  /**
+   * Atomic one-active-login: in ONE transaction, lock the user, refuse (return false) when
+   * any live session was used within `windowMs`, otherwise revoke the stale ones and insert
+   * `session`. Implementations without transactions may omit it; the service then falls back
+   * to a non-atomic check.
+   */
+  createExclusive?(
+    session: CreateSessionInput,
+    policy: { windowMs: number; now: string },
+  ): Promise<boolean>;
 }
 
 export interface PasswordResetTokenRecord {

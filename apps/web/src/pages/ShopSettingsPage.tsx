@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   getSettings,
+  listLogoHistory,
   updateSettings,
   uploadShopLogo,
+  type LogoHistoryEntry,
   type ReceiptHeaderConfig,
   type ShopSettings,
 } from '../api/pos-api.js';
@@ -61,6 +63,34 @@ const HEADER_TOGGLES: Array<{ key: HeaderToggleKey; label: string }> = [
   { key: 'showPatientBlock', label: 'Patient / Bill details' },
 ];
 
+// One past logo. Fetched with the bearer token (an <img src> cannot send it) and held as a
+// blob URL that is revoked on unmount.
+function LogoHistoryThumb({ token, id }: { token: string; id: string }) {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    let objectUrl: string | null = null;
+    let cancelled = false;
+    apiRequestBlob(`/v1/settings/logo/history/${id}`, token)
+      .then((blob) => {
+        if (cancelled) return;
+        objectUrl = URL.createObjectURL(blob);
+        setUrl(objectUrl);
+      })
+      .catch(() => {
+        // file may be missing on disk; leave the thumbnail empty
+      });
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [token, id]);
+  return (
+    <div className="settings-logo-preview">
+      {url ? <img src={url} alt="Past shop logo" /> : <span className="settings-logo-placeholder">?</span>}
+    </div>
+  );
+}
+
 export function ShopSettingsPage({ onBack, onSaved }: ShopSettingsPageProps) {
   const token = getAccessToken();
 
@@ -79,6 +109,7 @@ export function ShopSettingsPage({ onBack, onSaved }: ShopSettingsPageProps) {
   const [logoPreviewUrl, setLogoPreviewUrl] = useState<string | null>(null);
   const [logoFileName, setLogoFileName] = useState<string | null>(null);
   const [uploadingLogo, setUploadingLogo] = useState(false);
+  const [logoHistory, setLogoHistory] = useState<LogoHistoryEntry[]>([]);
   const [tab, setTab] = useState<SettingsTab>('info');
   const [theme, setTheme] = useState<ThemeId>(getStoredTheme);
   const logoObjectUrlRef = useRef<string | null>(null);
@@ -114,6 +145,12 @@ export function ShopSettingsPage({ onBack, onSaved }: ShopSettingsPageProps) {
       .catch((err) => setError(err instanceof ApiError ? err.message : 'Failed to load settings'))
       .finally(() => setLoading(false));
 
+    listLogoHistory(token)
+      .then(setLogoHistory)
+      .catch(() => {
+        // history is informational; the form still works without it
+      });
+
     return () => {
       if (logoObjectUrlRef.current) URL.revokeObjectURL(logoObjectUrlRef.current);
     };
@@ -132,6 +169,9 @@ export function ShopSettingsPage({ onBack, onSaved }: ShopSettingsPageProps) {
       setLogoPreviewFromBlob(file);
       setLogoFileName(file.name);
       setStatus('Logo updated');
+      listLogoHistory(token)
+        .then(setLogoHistory)
+        .catch(() => {});
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to upload logo');
     } finally {
@@ -167,6 +207,13 @@ export function ShopSettingsPage({ onBack, onSaved }: ShopSettingsPageProps) {
         receiptHeader: header,
       });
       setSettings(updated);
+      // Show what the server actually stored, not what was typed.
+      setName(updated.name);
+      setAddress(updated.address ?? '');
+      setPhone(updated.phone ?? '');
+      setGstNumber(updated.gstNumber ?? '');
+      setDrugLicenseNumber(updated.drugLicenseNumber ?? '');
+      setInvoicePrefix(updated.invoicePrefix);
       setHeader(updated.receiptHeader ?? header);
       onSaved?.(updated.name);
       setStatus('Settings saved');
@@ -261,11 +308,34 @@ export function ShopSettingsPage({ onBack, onSaved }: ShopSettingsPageProps) {
                       {uploadingLogo ? 'Uploading…' : 'Choose File'}
                     </button>
                     <span className="file-upload-name">
-                      {logoFileName ?? (logoPreviewUrl ? 'Current logo' : 'PNG, JPG, WEBP or SVG')}
+                      {logoFileName ?? (logoPreviewUrl ? 'Current logo' : 'PNG, JPG or WEBP')}
                     </span>
                   </div>
                 </div>
               </div>
+
+              {logoHistory.length > 0 && token ? (
+                <div className="settings-section">
+                  <h3 className="settings-section-title">Logo History</h3>
+                  <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'grid', gap: 8 }}>
+                    {logoHistory.map((entry) => (
+                      <li key={entry.id} style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                        <LogoHistoryThumb token={token} id={entry.id} />
+                        <div>
+                          <div>
+                            {entry.originalName ?? entry.fileName}
+                            {entry.isCurrent ? ' · Current' : ''}
+                          </div>
+                          <div className="muted">
+                            {new Date(entry.uploadedAt).toLocaleString()}
+                            {entry.uploadedByName ? ` · ${entry.uploadedByName}` : ''}
+                          </div>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
 
               <div className="settings-section">
                 <h3 className="settings-section-title">Store Identity</h3>

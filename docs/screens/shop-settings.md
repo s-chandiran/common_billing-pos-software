@@ -33,7 +33,8 @@ The nav gate uses `settings.update`, so a `settings.view`-only role has no route
 | Action | Call |
 | --- | --- |
 | Mount | `GET /v1/settings`; then, only if `logoPath` is set, `GET /v1/settings/logo` as a blob |
-| Choose File | `POST /v1/settings/logo` (multipart, field `file`) |
+| Mount (also) | `GET /v1/settings/logo/history`; each row's thumbnail is `GET /v1/settings/logo/history/:id` as a blob |
+| Choose File | `POST /v1/settings/logo` (multipart, field `file`), then `GET /v1/settings/logo/history` to refresh the list |
 | Save Settings | `PUT /v1/settings` |
 
 The PUT sends `{ name, address, phone, gstNumber, drugLicenseNumber, invoicePrefix, receiptHeader }` —
@@ -104,6 +105,12 @@ row — the header config only adds the print-only lines and the switches.
 
 ## Business rules and behaviour
 
+- **Logo history (migration `045`).** Every upload inserts a `shop_logo_history` row (who, when, original
+  file name) and keeps the previous file on disk; the Pharmacy Info tab lists them read-only, newest first,
+  with a "Current" marker. `shops.logo_path` is still what invoices read. There is no restore or delete.
+- **Every Save leaves an `audit_logs` row** (`SHOP_SETTINGS_UPDATED`, list of changed field names, no
+  values) and every logo change `SHOP_LOGO_CHANGED`, so "did it store?" can be checked in the database.
+  After Save the form fields are re-set from the server's response, so the screen shows what was stored.
 - **The logo saves immediately on pick**, independently of the form — there is no "unsaved logo"
   state and no way to cancel it. The rest of the form only persists on Save.
 - The preview after upload is generated from the local `File` object, not re-fetched from the
@@ -168,9 +175,18 @@ entitlement from POS terminals (see the licensing gotcha in `.claude/CLAUDE.md`)
 display name, role, active), a **Create user** form (Cashier or Inventory Manager only — never
 SUPER_ADMIN) that is replaced with an upsell message once the seat limit is reached, and a
 **Reset password** action per row (new password shown once). Calls: `GET /v1/users`,
-`POST /v1/users`, `POST /v1/users/:id/reset-password` — all gated `users.manage` and scoped to the
+`POST /v1/users`, `POST /v1/users/:id/reset-password`, `POST /v1/users/:id/force-logout` — all gated `users.manage` and scoped to the
 caller's own shop (`requireShopId`, never a client-supplied shop id). The seat limit is enforced
 **server-side** (`409 USER_SEAT_LIMIT_REACHED` from `user-seats.service.ts`); the UI's disabled
 state is convenience only. Raising the entitlement (buying an additional seat) is vendor-only —
 `PATCH /v1/admin/tenants/:id/user-seats`, exposed on the vendor portal's Tenant Detail → Users tab
 — there is no self-service way to purchase a seat from this screen.
+
+**Force logout** (every row except the signed-in user's own, including other SUPER_ADMIN rows) —
+the recovery when a user gets `409 ALREADY_LOGGED_IN` because their till crashed or their tab was
+closed without Log out. A browser confirm, then `POST /v1/users/:id/force-logout` (`users.manage`,
+caller's own shop only — a foreign id is `404`); the result line says how many sessions were
+ended, and that user can sign in at once. Server-side, revocation and the `USER_FORCE_LOGOUT`
+audit row (who, whom, how many, when) commit together. The button is hidden for your own row and
+the server refuses it anyway (`409`) — use Log out. Known gap: a pharmacy with only one account
+(the SUPER_ADMIN) has nobody to press it, so that user still waits out the 15-minute window.

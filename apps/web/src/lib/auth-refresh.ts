@@ -47,6 +47,27 @@ async function requestNewAccessToken(): Promise<string | null> {
   }
 }
 
+/** Revokes this browser's session on the server. Fire-and-forget: the operator is
+ *  leaving either way, so a failure here must never block the logout. Without this call
+ *  the `sessions` row stays live, which (a) keeps the 7-day refresh token usable and
+ *  (b) makes the next login on this account fail with ALREADY_LOGGED_IN for up to
+ *  15 minutes. Plain fetch with `keepalive` so it survives the page being torn down;
+ *  must be called BEFORE clearSession(), which discards the refresh token. */
+export function revokeServerSession(): void {
+  const refreshToken = getRefreshToken();
+  if (!refreshToken) return;
+  try {
+    void fetch(`${API_BASE}/v1/auth/logout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken }),
+      keepalive: true,
+    }).catch(() => undefined);
+  } catch {
+    // Best effort only.
+  }
+}
+
 /**
  * Returns a usable access token, or null when the session is finished.
  *

@@ -39,6 +39,7 @@ export type ErrorCode =
   | 'LICENSE_REVOKED'
   | 'LICENSE_EXPIRED'
   | 'LICENSE_INVALID'
+  | 'ALREADY_LOGGED_IN'
   | 'NO_ACTIVE_TERMINAL'
   | 'TERMINAL_NOT_REGISTERED'
   | 'TERMINAL_LIMIT_REACHED'
@@ -49,6 +50,12 @@ export type ErrorCode =
   | 'AMBIGUOUS_USER_SHOP'
   | 'SYSTEM_TENANT_PROTECTED'
   | 'TRIAL_NOT_RENEWABLE'
+  // Pharmacy signup verification (email + WhatsApp one-time codes).
+  | 'INVALID_CODE'
+  | 'VERIFICATION_REQUIRED'
+  | 'TOO_MANY_ATTEMPTS'
+  // Vendor-admin platform notification settings.
+  | 'INVALID_NOTIFICATION_SETTING'
   // Integration configuration (app_settings) and notification delivery.
   | 'ENCRYPTION_NOT_CONFIGURED'
   | 'UNKNOWN_SETTING_GROUP'

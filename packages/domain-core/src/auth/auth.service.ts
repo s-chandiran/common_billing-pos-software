@@ -19,6 +19,7 @@ import type {
 const REFRESH_TOKEN_BYTES = 32;
 const REFRESH_TOKEN_TTL_DAYS = 7;
 const ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
+const ACTIVE_SESSION_WINDOW_MS = 15 * 60 * 1000;
 
 export interface AuthServiceDeps {
   userRepo: UserRepository;
@@ -53,16 +54,28 @@ export class AuthService {
     username: string;
     password: string;
     verifyPassword: (password: string, hash: string) => Promise<boolean>;
+    /** Optional timing equaliser, run on every path that rejects without a real password
+     *  check, so "no such account" is not faster than "wrong password". */
+    burnPasswordCheck?: (password: string) => Promise<void>;
   }): Promise<LoginResult> {
-    const tenant = await this.resolveActiveTenant(input.tenantCode);
+    const tenant = await this.resolveActiveTenant(input.tenantCode).catch(
+      async (error: unknown): Promise<never> => {
+        if (error instanceof DomainError && error.code === 'UNAUTHORIZED') {
+          await input.burnPasswordCheck?.(input.password);
+        }
+        throw error;
+      },
+    );
 
     const user = await this.deps.userRepo.findByUsernameInTenant(tenant.id, input.username);
     if (!user || !user.isActive) {
+      await input.burnPasswordCheck?.(input.password);
       throw new DomainError('UNAUTHORIZED', 'Invalid pharmacy code, username, or password');
     }
 
     const passwordHash = await this.deps.userRepo.getPasswordHash(user.id);
     if (!passwordHash) {
+      await input.burnPasswordCheck?.(input.password);
       throw new DomainError('UNAUTHORIZED', 'Invalid pharmacy code, username, or password');
     }
 
@@ -76,7 +89,9 @@ export class AuthService {
     // one terminal that constant happens to name.
     const terminal = await this.deps.terminalRepo.findDefaultTerminalForShop(user.shopId);
 
-    return this.createSessionForUser(user, tenant, terminal);
+    // One account, one active login (enforced inside createSessionForUser). The vendor
+    // (SYSTEM) tenant is exempt: vendor operators share one portal login.
+    return this.createSessionForUser(user, tenant, terminal, !tenant.isSystemTenant);
   }
 
   async refresh(refreshToken: string): Promise<RefreshResult> {
@@ -181,24 +196,56 @@ export class AuthService {
     return { ...tenant, ...(licenseSummary ? { license: licenseSummary } : {}) };
   }
 
+  private alreadyLoggedIn(): DomainError {
+    return new DomainError(
+      'ALREADY_LOGGED_IN',
+      'Already logged in on another device. Please log out there first, or ask your administrator to force a logout.',
+    );
+  }
+
   private async createSessionForUser(
     user: AuthUser,
     tenant: TenantRecord & { licenseWarning?: { daysRemaining: number; message: string }; license?: LicenseSummary },
     terminal: TerminalRecord | null,
+    exclusive = false,
   ): Promise<LoginResult> {
     const now = this.now();
     const refreshToken = this.generateRefreshToken();
     const sessionId = this.generateId();
     const expiresAt = new Date(now.getTime() + REFRESH_TOKEN_TTL_DAYS * 24 * 60 * 60 * 1000);
 
-    await this.deps.sessionRepo.create({
+    const record = {
       id: sessionId,
       userId: user.id,
       terminalId: terminal?.id ?? null,
       tokenHash: this.deps.hashRefreshToken(refreshToken),
       expiresAt: expiresAt.toISOString(),
       createdAt: now.toISOString(),
-    });
+    };
+
+    if (!exclusive) {
+      await this.deps.sessionRepo.create(record);
+    } else if (this.deps.sessionRepo.createExclusive) {
+      // Atomic: the repository locks the user row, so two simultaneous logins serialize.
+      const created = await this.deps.sessionRepo.createExclusive(record, {
+        windowMs: ACTIVE_SESSION_WINDOW_MS,
+        now: now.toISOString(),
+      });
+      if (!created) throw this.alreadyLoggedIn();
+    } else {
+      // Non-transactional fallback (in-memory repositories). A session is "in use" while
+      // active within ACTIVE_SESSION_WINDOW_MS; older ones (crashed PC, closed tab) are
+      // revoked so they stop holding the account.
+      const active = await this.deps.sessionRepo.findActiveByUserId(user.id, now.toISOString());
+      const inUse = active.some(
+        (s) => now.getTime() - new Date(s.lastUsedAt ?? s.createdAt).getTime() < ACTIVE_SESSION_WINDOW_MS,
+      );
+      if (inUse) throw this.alreadyLoggedIn();
+      for (const stale of active) {
+        await this.deps.sessionRepo.revoke(stale.id, now.toISOString());
+      }
+      await this.deps.sessionRepo.create(record);
+    }
 
     const accessToken = this.deps.tokenSigner.signAccessToken({
       sub: user.id,

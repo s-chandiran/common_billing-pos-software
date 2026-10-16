@@ -68,6 +68,33 @@ checkout will fail with `409 NO_ACTIVE_TERMINAL`; nothing on this screen surface
 
 ## Edge cases
 
+- **One active login per account.** If the same user is already signed in elsewhere (a session used
+  within the last 15 minutes), login fails with `409 ALREADY_LOGGED_IN` and the form shows
+  "Already logged in on another device. Please log out there first, or ask your administrator to
+  force a logout." Logging out on the other device frees the account at once; a device that just
+  closed or crashed frees it after 15 idle minutes, or immediately when a user with `users.manage`
+  presses **Force logout** for that user in Shop Settings → Users (`POST /v1/users/:id/force-logout`,
+  audited). The check is atomic: login locks the user row (`SELECT … FOR UPDATE`) and checks,
+  revokes stale sessions and inserts the new one in one transaction
+  (`SqliteSessionRepository.createExclusive()`), so two simultaneous logins cannot both succeed.
+  An old session is never bypassed automatically. The vendor admin portal is exempt.
+  The Log out button now calls `POST /v1/auth/logout` (`revokeServerSession()` in
+  `lib/auth-refresh.ts`, fire-and-forget with `keepalive`) before clearing storage; before this it
+  only cleared the browser, so the server session stayed live and an immediate re-login hit
+  `ALREADY_LOGGED_IN`. **Closing the tab or browser still does not log out** — it leaves the
+  account locked for up to 15 idle minutes (see Known gaps).
+- **Login rate limit** is 5 **failed** attempts / 15 min, keyed by a SHA-256 of IP + trimmed
+  upper-cased pharmacy code + trimmed lower-cased username, so spelling variants of one account
+  share a bucket. Only a bad credential counts: successful logins clear the key, and
+  `ALREADY_LOGGED_IN` / licence / disabled-tenant rejections are refunded, so a cashier signing in
+  and out repeatedly is never locked out by their own correct password. Exceeding it returns
+  `429 TOO_MANY_ATTEMPTS` with `Retry-After`. Per API process (see `docs/API.md` § Rate limiting).
+- **Failed logins are logged, not audited in the DB.** `auth.routes.ts` emits a `login_failed`
+  warning (`event: LOGIN_FAILED`, tenant code, username, IP, error code; never the password)
+  because `audit_logs.shop_id` is NOT NULL and an unknown pharmacy/user has no shop. Tenant code
+  and username pass through `safeLogField()` (control characters replaced, truncated to 64).
+- **Timing:** an unknown pharmacy code or username runs `burnPasswordCheck()` (one Argon2 verify
+  against a lazily-hashed dummy) so it is not measurably faster than a wrong password.
 - **Seeded credentials prefill the fields in a dev build only.** `admin` / `admin123` are wrapped
   in `import.meta.env.DEV`, which Vite evaluates to `false` when building for production, so the
   strings are dropped from the shipped bundle and both fields start empty (SEC-03).
@@ -82,6 +109,12 @@ checkout will fail with `409 NO_ACTIVE_TERMINAL`; nothing on this screen surface
   `import.meta.env.DEV` in [LoginPage.tsx](../../apps/web/src/pages/LoginPage.tsx).
 - A forced re-login (silent refresh failed) discards whatever was in the POS cart — there is no
   auto-park, same as a manual logout.
+- Closing the tab/browser without clicking Log out leaves the server session live (tokens are in
+  `sessionStorage`, which the tab close discards), so the account answers `ALREADY_LOGGED_IN` for
+  up to 15 idle minutes, unless an administrator uses **Force logout** (Shop Settings → Users). A
+  `pagehide` logout was deliberately not added: it also fires on reload (F5) and would sign the
+  operator out. A user cannot force-logout their own account (409), and a pharmacy whose only
+  account is the SUPER_ADMIN has no one to press the button — that user waits out the window.
 - No client-side "field required" validation, no caps-lock or rate-limit feedback.
 - No "remember tenant code" — it must be retyped every session.
 - There is no terminal picker. Login always binds the session to the shop's oldest active terminal,

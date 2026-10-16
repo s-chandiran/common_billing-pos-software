@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ApiError } from '../api/client.js';
-import { createUser, listUsers, resetUserPassword, type UserSeatOverview } from '../api/pos-api.js';
-import { getAccessToken } from '../lib/session.js';
+import {
+  createUser,
+  forceLogoutUser,
+  listUsers,
+  resetUserPassword,
+  type UserSeatOverview,
+} from '../api/pos-api.js';
+import { getAccessToken, getStoredUser } from '../lib/session.js';
 
 const ASSIGNABLE_ROLES = [
   { id: 'role-cashier', label: 'Cashier' },
@@ -23,6 +29,27 @@ export function UsersSection() {
   const [resetFor, setResetFor] = useState<{ id: string; username: string } | null>(null);
   const [resetPassword, setResetPassword] = useState('');
   const [resetResult, setResetResult] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const selfId = getStoredUser()?.id ?? null;
+
+  async function handleForceLogout(user: { id: string; username: string }) {
+    if (!window.confirm(`Log ${user.username} out of every device now?`)) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await forceLogoutUser(token, user.id);
+      setNotice(
+        result.revokedSessions > 0
+          ? `${user.username} was logged out of ${result.revokedSessions} session(s). They can sign in again now.`
+          : `${user.username} had no active session.`,
+      );
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not force logout');
+    } finally {
+      setBusy(false);
+    }
+  }
 
   const load = useCallback(() => {
     listUsers(token)
@@ -74,6 +101,7 @@ export function UsersSection() {
         seats are purchased separately — contact support to add more.
       </p>
       {error ? <p className="error">{error}</p> : null}
+      {notice ? <p className="muted">{notice}</p> : null}
       {data ? (
         <>
           <p>
@@ -113,6 +141,17 @@ export function UsersSection() {
                         }}
                       >
                         Reset password
+                      </button>
+                    ) : null}{' '}
+                    {u.id !== selfId ? (
+                      <button
+                        type="button"
+                        className="ghost"
+                        disabled={busy}
+                        title="Ends this user's sessions on every device (e.g. a crashed till)"
+                        onClick={() => handleForceLogout(u)}
+                      >
+                        Force logout
                       </button>
                     ) : null}
                   </td>

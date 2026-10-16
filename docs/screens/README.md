@@ -111,6 +111,32 @@ per-screen doc.
 - **Money is integer paise** end to end; `formatPaise` / `toPaise` from `@retail-pos/shared-utils`
   do the display conversion.
 
+## Buttons (shared by the POS and the vendor portal)
+
+Every `<button>` gets the same behaviour from one block in `apps/web/src/styles.css` ("Button system"):
+
+| Variant | How | Look |
+|---|---|---|
+| Default / primary | plain `<button>` or `className="primary"` | filled with `--primary` |
+| Ghost | `className="ghost"` | outlined, `--primary` text |
+| Link | `className="link-button"` | text only, underline on hover |
+| Danger icon | `className="icon-btn danger"` | red text/border, red tint on hover |
+
+- **Hover / press:** filled buttons darken through `filter: brightness()` (so a component that sets its
+  own colours — quick-cash, qty stepper, unit toggle, white header-action buttons — still gets the same
+  feedback and follows the active theme); ghost buttons tint with `--primary-tint` and take a
+  `--primary` border; danger buttons tint red. 120 ms transition, no movement, no layout shift.
+- **Focus:** `:focus-visible` shows a 2 px `--primary-light` ring.
+- **Disabled:** 0.6 opacity, `not-allowed`, and no hover or press change.
+- **Left as designed (own hover, shared brightness step skipped):** top-nav and dropdown, mobile menu,
+  logout buttons, range/metric pickers, quick actions, suggestion lists, `.link-button`, and the
+  Signup `signup-primary` hero gradient.
+- Theme tokens: `--primary`, `--primary-light`, `--primary-tint`, `--primary-dark` (defined for teal,
+  indigo and slate). A new button should use a variant above and add a component class only for size
+  or colour — not invent its own hover.
+- Side effect: the default and ghost buttons now use `--primary` instead of a literal `#0f766e`, so
+  they re-theme with Shop Settings → Theme like the redesigned surfaces.
+
 ## POS app screens
 
 | Screen | `AppView` | Doc |
@@ -141,6 +167,7 @@ per-screen doc.
 | New tenant | `create-tenant` | [admin-create-tenant.md](admin-create-tenant.md) |
 | Tenant detail | `{ tenantDetail: id }` | [admin-tenant-detail.md](admin-tenant-detail.md) |
 | Renew license | `{ renewLicense: id }` | [admin-renew-license.md](admin-renew-license.md) |
+| Notifications | `notifications` | [admin-notifications.md](admin-notifications.md) |
 
 ## Adding a screen
 

@@ -56,21 +56,62 @@ export const createTenantSchema = z.object({
 
 export type CreateTenantInput = z.infer<typeof createTenantSchema>;
 
-/** Self-service pharmacy signup — unverified for now (no email/OTP), so
- *  contact fields are optional bookkeeping only and are never written to
- *  users.email/users.phone (those stay reserved for a verified identity,
- *  added when the paid-plan upgrade path needs it). */
+/** Self-service pharmacy signup. Email and phone are REQUIRED and must each have been
+ *  verified with a one-time code (signup_verifications) — the server checks that, not
+ *  this schema. There is no tenantCode: the system generates the Pharmacy Code. */
 export const signupTenantSchema = z.object({
-  tenantCode: tenantCodeSchema,
   displayName: z.string().min(1).max(255),
   adminUsername: z.string().min(1).max(100),
   adminPassword: newPasswordSchema,
-  contactName: z.string().max(255).optional().nullable(),
-  contactPhone: z.string().max(32).optional().nullable(),
-  contactEmail: z.string().email().max(255).optional().nullable(),
+  contactName: z.string().min(1).max(255),
+  contactPhone: z.string().min(1).max(32),
+  contactEmail: z.string().email().max(255),
 });
 
 export type SignupTenantInput = z.infer<typeof signupTenantSchema>;
+
+/** Vendor-admin platform notification settings. The shape is checked here; which KEYS and
+ *  which VALUES are legal is decided by the service's allow-list (unknown key →
+ *  INVALID_NOTIFICATION_SETTING), so a free-text value can never reach the table. */
+export const updateNotificationSettingsSchema = z.object({
+  settings: z
+    .record(z.string().min(1).max(64), z.union([z.boolean(), z.string().max(16)]))
+    .refine((value) => Object.keys(value).length > 0, 'Provide at least one setting'),
+});
+
+export const notificationChannelSchema = z.enum(['email', 'whatsapp']);
+
+/** Runtime provider connection details (SMTP / Meta WhatsApp) saved from the vendor portal. The
+ *  shape is checked here; which FIELDS exist and which are secret is decided by the service's
+ *  allow-list. An empty or omitted secret keeps the stored one; an empty plain field clears it. */
+export const updateNotificationCredentialsSchema = z.object({
+  fields: z
+    .record(z.string().min(1).max(48), z.union([z.string().max(600), z.number(), z.boolean(), z.null()]))
+    .refine((value) => Object.keys(value).length > 0, 'Provide at least one field'),
+});
+
+export const sendTestNotificationSchema = z.object({
+  channel: notificationChannelSchema,
+  target: z.string().min(1).max(255),
+});
+
+export const signupChannelSchema = z.enum(['email', 'phone']);
+
+export const sendSignupCodeSchema = z.object({
+  channel: signupChannelSchema,
+  target: z.string().min(1).max(255),
+});
+
+export const checkSignupAvailabilitySchema = z.object({
+  email: z.string().min(1).max(255),
+  phone: z.string().min(1).max(32),
+});
+
+export const verifySignupCodeSchema = z.object({
+  channel: signupChannelSchema,
+  target: z.string().min(1).max(255),
+  code: z.string().regex(/^\d{6}$/, 'Enter the 6-digit code'),
+});
 
 export const setTenantActiveSchema = z.object({
   isActive: z.boolean(),

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { clearSession, getStoredLicense, getStoredUser, userHasPermission } from '../lib/session.js';
+import { revokeServerSession } from '../lib/auth-refresh.js';
 
 export type AppView =
   | 'dashboard'
@@ -220,6 +221,7 @@ export function AppShell({ view, onNavigate, onLogout, shopName, children }: App
   }, [openMenu]);
 
   function handleLogout() {
+    revokeServerSession();
     clearSession();
     onLogout();
   }

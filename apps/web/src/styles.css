@@ -3,6 +3,7 @@
   --primary: #0f766e;
   --primary-light: #14b8a6;
   --primary-tint: #e6f4f2;
+  --primary-dark: #0b5e58;
   --bg: #f5f7fa;
   --card: #ffffff;
   --text: #172033;
@@ -941,34 +942,94 @@ input {
 }
 
 .quick-actions-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 12px;
 }
 
+/* Arrow-corner card. The fill is a ::before layer that grows from the right
+   edge (transform-origin: right) so the colour sweeps right → left on hover. */
 .quick-actions-grid button {
-  padding: 10px 16px;
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  min-height: 64px;
+  padding: 12px 44px 12px 16px;
   border-radius: var(--radius);
   font-size: 0.9rem;
   font-weight: 600;
+  text-align: left;
   cursor: pointer;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  transition: color 0.3s ease, border-color 0.3s ease;
 }
 
+.quick-actions-grid button::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--primary);
+  transform: scaleX(0);
+  transform-origin: right center;
+  transition: transform 0.35s ease;
+}
+
+.quick-actions-grid button:hover,
+.quick-actions-grid button:focus-visible {
+  color: #fff;
+  border-color: var(--primary);
+}
+
+.quick-actions-grid button:hover::before,
+.quick-actions-grid button:focus-visible::before {
+  transform: scaleX(1);
+}
+
+/* Primary action starts filled; hover deepens it with the same sweep. */
 .quick-actions-grid button.primary {
-  border: 1px solid var(--primary);
+  border-color: var(--primary);
   background: var(--primary);
   color: #fff;
 }
 
-.quick-actions-grid button.secondary {
-  border: 1px solid var(--border);
-  background: var(--card);
-  color: var(--text);
+.quick-actions-grid button.primary::before {
+  background: var(--primary-dark, #0b5e58);
 }
 
-.quick-actions-grid button.secondary:hover {
-  border-color: var(--primary-light);
-  color: var(--primary);
+.quick-action-arrow {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 36px;
+  height: 32px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+  padding: 6px 8px 0 0;
+  border-bottom-left-radius: 100%;
+  background: var(--primary);
+  color: #fff;
+  font-size: 0.8rem;
+  line-height: 1;
+  transition: background 0.3s ease;
+}
+
+.quick-actions-grid button.primary .quick-action-arrow,
+.quick-actions-grid button:hover .quick-action-arrow,
+.quick-actions-grid button:focus-visible .quick-action-arrow {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .quick-actions-grid button,
+  .quick-actions-grid button::before {
+    transition: none;
+  }
 }
 
 .attention-list {
@@ -1420,13 +1481,39 @@ input {
   border-radius: 10px;
 }
 
+/* ---- Button system (one look, one hover for every button in the POS and the vendor portal) ----
+   Variants: default / .primary (filled, --primary), .ghost (outlined), .link-button (text),
+   .icon-btn.danger (red). State feedback is applied to *every* button through `filter`, not by
+   swapping background colours, so a component that sets its own colours (quick-cash, qty stepper,
+   unit toggle, icon buttons, white header-action buttons, …) still gets the same hover and press
+   feedback without being overridden, and it follows the active theme (teal/indigo/slate) for free.
+   Buttons that already carry a bespoke hover are listed in the exclusion rule below. Do not style
+   a new button from scratch: use a variant, and add a component class only for size/colour. */
 button {
   border: none;
   border-radius: 10px;
   padding: 12px 16px;
-  background: #0f766e;
+  background: var(--primary);
   color: white;
   cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease,
+    filter 120ms ease;
+}
+
+button:hover:not(:disabled) {
+  filter: brightness(0.92);
+}
+
+button:active:not(:disabled) {
+  filter: brightness(0.84);
+}
+
+button:focus-visible {
+  outline: 2px solid var(--primary-light);
+  outline-offset: 2px;
 }
 
 button:disabled {
@@ -1436,8 +1523,64 @@ button:disabled {
 
 button.ghost {
   background: transparent;
-  color: #0f766e;
+  color: var(--primary);
   border: 1px solid #9fb3c8;
+}
+
+/* Ghost has no fill to darken: tint it and pick up the primary colour on the border. */
+button.ghost:hover:not(:disabled) {
+  background: var(--primary-tint);
+  border-color: var(--primary);
+  filter: none;
+}
+
+button.ghost:active:not(:disabled) {
+  background: var(--primary-tint);
+  border-color: var(--primary-dark);
+  filter: brightness(0.94);
+}
+
+/* Danger icon buttons hover red, never teal. */
+.icon-btn.danger:hover:not(:disabled) {
+  background: #fdecec;
+  border-color: #ba2525;
+  filter: none;
+}
+
+.icon-btn.danger:active:not(:disabled) {
+  background: #f9d6d6;
+  filter: none;
+}
+
+/* Surfaces whose buttons already have their own hover (nav, pickers, lists, hero buttons):
+   keep that hover as designed and skip the shared brightness step. */
+:is(
+    .app-topnav-nav,
+    .top-nav-dropdown,
+    .mobile-menu,
+    .range-picker,
+    .metric-toggle,
+    .quick-actions-grid,
+    .suggestions-list,
+    .medicine-autocomplete-list
+  )
+  button:hover:not(:disabled),
+:is(
+    .app-topnav-nav,
+    .top-nav-dropdown,
+    .mobile-menu,
+    .range-picker,
+    .metric-toggle,
+    .quick-actions-grid,
+    .suggestions-list,
+    .medicine-autocomplete-list
+  )
+  button:active:not(:disabled),
+.app-topnav-logout:hover:not(:disabled),
+.mobile-menu-logout:hover:not(:disabled),
+.link-button:hover:not(:disabled),
+.signup-primary:hover:not(:disabled) {
+  filter: none;
 }
 
 .error {
@@ -2852,40 +2995,6 @@ select {
   background: #fff;
 }
 
-.dropzone {
-  display: grid;
-  gap: 8px;
-  place-items: center;
-  min-height: 180px;
-  padding: 28px;
-  border: 2px dashed #9fb3c8;
-  border-radius: 16px;
-  background: #f8fafc;
-  cursor: pointer;
-  text-align: center;
-}
-
-.dropzone input[type='file'] {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  opacity: 0;
-}
-
-.dropzone {
-  position: relative;
-}
-
-.dropzone-active {
-  border-color: #0f766e;
-  background: #e6fffa;
-}
-
-.dropzone-busy {
-  opacity: 0.7;
-  cursor: wait;
-}
-
 .file-upload {
   display: grid;
   gap: 8px;
@@ -3027,8 +3136,33 @@ select {
 .review-table select {
   width: 100%;
   min-width: 72px;
-  padding: 6px 8px;
+  padding: 8px 8px;
   border-radius: 8px;
+}
+
+.review-table input[aria-invalid='true'] {
+  border-color: #d64545;
+  background: #fff5f5;
+}
+
+.field-issue,
+.field-warn {
+  margin-top: 3px;
+  font-size: 0.7rem;
+  line-height: 1.25;
+  white-space: normal;
+}
+
+.field-issue {
+  color: #b42318;
+}
+
+.field-warn {
+  color: #b54708;
+}
+
+.review-help p {
+  margin: 0 0 4px;
 }
 
 .review-name {
@@ -3126,6 +3260,7 @@ select {
 :root[data-theme='indigo'] {
   --primary: #4f46e5;
   --primary-light: #818cf8;
+  --primary-dark: #4338ca;
   --primary-tint: #eef2ff;
   --bg: #f5f3ff;
   --border: #ddd6fe;
@@ -3134,6 +3269,7 @@ select {
 :root[data-theme='slate'] {
   --primary: #334155;
   --primary-light: #64748b;
+  --primary-dark: #1e293b;
   --primary-tint: #f1f5f9;
   --bg: #f8fafc;
   --border: #cbd5e1;
@@ -3703,4 +3839,47 @@ select {
 .dashboard-header .header-actions button {
     color: #0f766e;
     background-color: #fff;
+}
+/* ---- Signup (single form, email OTP) ---- */
+.signup-card { width: min(580px, 100%); gap: 14px; }
+.signup-row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: start; }
+.signup-row-2 > .signup-field { min-width: 0; }
+@media (max-width: 560px) { .signup-row-2 { grid-template-columns: 1fr; } }
+.signup-title { margin: 0; font-size: 1.5rem; color: #102a43; }
+.signup-section { display: grid; gap: 14px; margin: 0; padding: 14px 0 0; border: 0; border-top: 1px solid #d9e2ec; min-width: 0; }
+.signup-section-title { padding: 0 8px 0 0; font-size: 0.75rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: #0f766e; }
+.signup-pw-hint { margin: 0; font-size: 0.8rem; color: #627d98; }
+.signup-pw-hint.is-ok { color: #15803d; }
+.signup-field { display: grid; gap: 6px; }
+.signup-label { font-weight: 600; font-size: 0.9rem; color: #243b53; }
+.signup-field-row { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: stretch; }
+.signup-input-wrap { display: flex; align-items: center; border: 1px solid #bcccdc; border-radius: 10px; background: #fff; overflow: hidden; }
+.signup-input-wrap:focus-within { border-color: #0f766e; box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.15); }
+.signup-input-wrap.is-verified { background: #f0fdf4; border-color: #16a34a; }
+.signup-input-wrap input { border: 0; border-radius: 0; flex: 1; min-width: 0; outline: none; background: transparent; }
+.signup-prefix { padding: 0 12px; font-weight: 700; color: #243b53; border-right: 1px solid #d9e2ec; align-self: stretch; display: grid; place-items: center; }
+.signup-verify-btn { white-space: nowrap; min-width: 92px; }
+.signup-verified-badge { align-self: center; color: #15803d; font-weight: 700; white-space: nowrap; }
+.signup-code-row { display: grid; grid-template-columns: 1fr auto; gap: 10px; }
+.signup-code-row input { letter-spacing: 4px; font-weight: 700; text-align: center; }
+.signup-hint { margin: 0; font-size: 0.85rem; color: #486581; }
+.signup-error { margin: 0; font-size: 0.85rem; }
+.signup-eye { border: 0; background: transparent; color: #0f766e; padding: 0 12px; font-weight: 600; }
+.signup-primary {
+  width: 100%;
+  color: #0f766e;
+  border: 1px solid #0f766e;
+  background: linear-gradient(to right, #0f766e 50%, #fff 50%) right bottom / 200% 100% no-repeat;
+  transition: background-position 0.4s ease, color 0.4s ease;
+}
+.signup-primary:hover:not(:disabled),
+.signup-primary:focus-visible:not(:disabled) {
+  background-position: left bottom;
+  color: #fff;
+}
+.signup-primary:disabled { opacity: 0.6; cursor: not-allowed; }
+.signup-code-display { text-align: center; font-size: 2rem; font-weight: 800; letter-spacing: 6px; padding: 16px; border-radius: 12px; background: #f0fdfa; border: 2px dashed #0f766e; color: #134e4a; }
+@media (max-width: 480px) {
+  .signup-field-row { grid-template-columns: 1fr; }
+  .signup-verify-btn { width: 100%; }
 }

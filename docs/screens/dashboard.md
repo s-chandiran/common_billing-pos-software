@@ -77,7 +77,10 @@ returns no parallel period totals — two aggregates over the same window would 
    `warning` when only future expiries exist.
 3. **Quick Actions** — New Sale (primary, → POS), Import Invoice (→ Purchases), Add Product
    (→ Inventory), New Customer (→ Customers), View Low Stock (→ Inventory). Each button is
-   omitted when the user lacks the permission its screen needs.
+   omitted when the user lacks the permission its screen needs. Rendered as arrow-corner cards
+   (`.quick-actions-grid button`, `styles.css`): a corner arrow badge, and on hover/focus a
+   `::before` fill that scales in from the right edge (`transform-origin: right`), so the colour
+   sweeps right → left. Disabled under `prefers-reduced-motion`. Styling only — no behaviour change.
 4. **Attention Required** — one row per non-zero condition (critical stock, expired stock,
    expiring ≤30 days, remaining low stock), each with a **View** link into Inventory. Rows at zero
    are not rendered; when every condition is zero the panel shows an all-clear line.
