@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { formatPaise } from '@retail-pos/shared-utils';
 import {
   confirmPurchaseInvoice,
@@ -15,6 +15,19 @@ import {
 } from '../../api/pos-api.js';
 import { ApiError } from '../../api/client.js';
 import { getAccessToken } from '../../lib/session.js';
+import {
+  deriveStripPricing,
+  isStripTabletRow,
+  isUsableBatch,
+  isUsableExpiry,
+  lineProfitPaise,
+  lineSalesPaise,
+  recalcLineAmounts,
+  rowFieldIssues,
+  type FieldIssue,
+  type IssueField,
+  type SaleRateUnit,
+} from '../../lib/purchase-line.js';
 import { ProductQrLabel } from '../../components/ProductQrLabel.js';
 
 const PAGE_SIZE = 10;
@@ -25,28 +38,48 @@ const PAGE_SIZE = 10;
 type RateBasis = 'FLAT' | 'NET';
 const DEFAULT_RATE_BASIS: RateBasis = 'FLAT';
 
-/** The new grid columns a reviewer can hide via the "Columns" button, persisted per browser (a
- *  UI convenience, not shared state — see apps/web/src/lib/theme.ts for the same localStorage
- *  pattern). Every pre-existing column (Product Name, Batch No., Exp. Date, Quantity, Tablets /
- *  strip, Purchase Unit, Base Unit, Sale Rate, Tablet Price, Purchase Cost, the three totals,
- *  Status, Actions) stays as-is and is not part of this toggle — MRP/HSN in particular already
- *  live in the "Invoice details" drawer, and adding a second top-level edit point for the same
- *  field would be a correctness risk (two places that could disagree about what's stored). */
-type OptionalColumn = 'free' | 'scheme' | 'schPercent' | 'discPercent' | 'margin' | 'barcode';
+/** The grid columns a reviewer can show via the "Columns" button, persisted per browser (a UI
+ *  convenience, not shared state — see apps/web/src/lib/theme.ts for the same localStorage
+ *  pattern). The always-visible core is Product Name, Match, Batch No., Exp. Date, Quantity,
+ *  Tablets / strip, Sale Rate, Purchase Cost, Status and Actions. Everything here is hidden by
+ *  default; the three derived totals are read-only (computed from the typed inputs) and are also
+ *  in the footer row and the "Invoice details" drawer, so hiding them hides nothing. MRP/HSN stay
+ *  in that drawer — a second top-level edit point for the same field would be a correctness risk. */
+type OptionalColumn =
+  | 'free'
+  | 'scheme'
+  | 'schPercent'
+  | 'discPercent'
+  | 'margin'
+  | 'barcode'
+  | 'purchaseUnit'
+  | 'baseUnit'
+  | 'tabletPrice'
+  | 'purchaseTotal'
+  | 'salesTotal'
+  | 'profit';
 
 const OPTIONAL_COLUMNS: Array<{ key: OptionalColumn; label: string }> = [
+  { key: 'barcode', label: 'Barcode' },
   { key: 'free', label: 'Free' },
+  { key: 'purchaseUnit', label: 'Purchase Unit' },
+  { key: 'baseUnit', label: 'Base Unit' },
+  { key: 'tabletPrice', label: 'Tablet Price' },
   { key: 'scheme', label: 'Scheme' },
   { key: 'schPercent', label: 'Sch %' },
   { key: 'discPercent', label: 'Disc %' },
+  { key: 'purchaseTotal', label: 'Purchase total' },
+  { key: 'salesTotal', label: 'Sales total' },
+  { key: 'profit', label: 'Profit' },
   { key: 'margin', label: 'Margin' },
-  { key: 'barcode', label: 'Barcode' },
 ];
 
-const COLUMNS_STORAGE_KEY = 'pos.purchaseReview.columns';
+// v2: the default flipped from "all on" to "all off", so a v1 value saved while everything was
+// visible must not be read back.
+const COLUMNS_STORAGE_KEY = 'pos.purchaseReview.columns.v2';
 
 function loadVisibleColumns(): Record<OptionalColumn, boolean> {
-  const defaults = Object.fromEntries(OPTIONAL_COLUMNS.map((c) => [c.key, true])) as Record<
+  const defaults = Object.fromEntries(OPTIONAL_COLUMNS.map((c) => [c.key, false])) as Record<
     OptionalColumn,
     boolean
   >;
@@ -91,41 +124,10 @@ function rupees(paise: number | null | undefined): string {
   return (paise / 100).toFixed(2);
 }
 
-function isUsableBatch(batchNo: string): boolean {
-  const value = batchNo.trim();
-  return value.length > 0 && value.toUpperCase() !== 'UNKNOWN';
-}
-
-function isUsableExpiry(expDate: string): boolean {
-  return /^\d{4}-\d{2}-\d{2}$/.test(expDate) && expDate !== '1970-01-01' && expDate !== '0000-00-00';
-}
-
-function isStripTabletRow(item: { purchaseUnit: string | null; baseUnit: string | null }): boolean {
-  return item.purchaseUnit === 'STRIP' && item.baseUnit === 'TABLET';
-}
-
-/** Which unit a strip/tablet row's "Sale Rate" was quoted in on the source invoice. The PDF
- *  parser has no way to know this — it's a per-row reviewer choice (see SALE_RATE_UNITS below). */
-type SaleRateUnit = 'STRIP' | 'TABLET';
+// isStripTabletRow, deriveStripPricing, lineSalesPaise, lineProfitPaise and recalcLineAmounts live
+// in lib/purchase-line.ts (pure, unit-tested). Which unit a strip/tablet row's "Sale Rate" was
+// quoted in is a per-row reviewer choice — the PDF parser can't know it.
 const DEFAULT_SALE_RATE_UNIT: SaleRateUnit = 'STRIP';
-
-/** Derives the per-tablet and whole-strip selling price from a strip/tablet row's Sale Rate,
- *  given which unit that rate was quoted in. Used both for the initial default (so the very
- *  first render already shows the right number, not just after an edit) and every subsequent
- *  edit (packSize change, saleRatePaise change, or flipping the Sale Rate unit toggle) — kept as
- *  one function so those paths can't drift apart. MRP is a hard ceiling on the derived strip
- *  price, same rule as editReviewField() already enforces below.
- */
-function deriveStripPricing(
-  item: Pick<PurchaseInvoiceItemView, 'saleRatePaise' | 'packSize' | 'mrpPaise'>,
-  rateUnit: SaleRateUnit,
-): { unitSellingPricePaise: number; sellingPricePaise: number } {
-  const tabletPaise =
-    rateUnit === 'STRIP' && item.packSize ? Math.round(item.saleRatePaise / item.packSize) : item.saleRatePaise;
-  const stripPaise = item.packSize ? tabletPaise * item.packSize : tabletPaise;
-  const cappedStripPaise = item.mrpPaise != null ? Math.min(stripPaise, item.mrpPaise) : stripPaise;
-  return { unitSellingPricePaise: tabletPaise, sellingPricePaise: cappedStripPaise };
-}
 
 function withImportDefaults(item: PurchaseInvoiceItemView): PurchaseInvoiceItemView {
   // Unit fields must be resolved to their defaults *before* checking whether
@@ -174,23 +176,6 @@ function withImportDefaults(item: PurchaseInvoiceItemView): PurchaseInvoiceItemV
     sellingPricePaise: derived ? derived.sellingPricePaise : (item.sellingPricePaise ?? item.mrpPaise),
     baseQuantity: packSize != null ? item.quantity * packSize : null,
   };
-}
-
-/** What this line would sell for at the sale rate on the row. Strip rows use the per-tablet rate times every tablet. Other rows use the sale rate times quantity. */
-function lineSalesPaise(item: PurchaseInvoiceItemView): number | null {
-  if (isStripTabletRow(item)) {
-    if (item.packSize == null || item.packSize <= 0) return null;
-    const tabletPaise = item.unitSellingPricePaise ?? item.saleRatePaise;
-    return tabletPaise * item.quantity * item.packSize;
-  }
-  return item.saleRatePaise * item.quantity;
-}
-
-/** Sale proceeds minus the invoice line total (the purchase total, tax included). */
-function lineProfitPaise(item: PurchaseInvoiceItemView): number | null {
-  const sales = lineSalesPaise(item);
-  if (sales == null) return null;
-  return sales - item.totalPaise;
 }
 
 /** Margin % on the line, computed and displayed only — never sent to the server (same rule as
@@ -284,8 +269,8 @@ export function PurchaseImportReviewPage({
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [page, setPage] = useState(0);
-  const [editingIds, setEditingIds] = useState<Set<string>>(new Set());
-  const [editingPriceIds, setEditingPriceIds] = useState<Set<string>>(new Set());
+  // One row is editable at a time; every other row is read-only text.
+  const [editingId, setEditingId] = useState<string | null>(null);
   // Which unit each strip/tablet row's Sale Rate was quoted in on the source invoice — a
   // per-row reviewer choice, since the PDF never states this. Missing entry means the default
   // (DEFAULT_SALE_RATE_UNIT, 'STRIP'), matching what withImportDefaults() already assumed.
@@ -457,6 +442,14 @@ export function PurchaseImportReviewPage({
           const stripPaise = tabletPaise * next.packSize;
           next.sellingPricePaise = next.mrpPaise != null ? Math.min(stripPaise, next.mrpPaise) : stripPaise;
         }
+        // Purchase amounts are derived from the edited inputs (qty × purchase cost, GST on top),
+        // never typed. confirm() sends these figures and the server prices stock from
+        // amountPaise, so a stale value here would import the wrong cost. Untouched rows keep
+        // their parsed amounts.
+        if ('quantity' in patch || 'purchaseCostPaise' in patch || 'cgstPercent' in patch || 'sgstPercent' in patch) {
+          const amounts = recalcLineAmounts(next);
+          if (amounts) Object.assign(next, amounts);
+        }
         return next;
       }),
     );
@@ -485,8 +478,7 @@ export function PurchaseImportReviewPage({
     const nextSno = items.reduce((max, item) => Math.max(max, item.sNo), 0) + 1;
     const row = blankManualItem(nextSno);
     setItems((current) => [...current, row]);
-    setEditingIds((current) => new Set(current).add(row.id));
-    setEditingPriceIds((current) => new Set(current).add(row.id));
+    setEditingId(row.id);
     setStatus(null);
   }
 
@@ -501,28 +493,16 @@ export function PurchaseImportReviewPage({
         const gstFactor = 1 + (item.cgstPercent + item.sgstPercent) / 100;
         const flatPaise = from === 'NET' ? Math.round(item.purchaseCostPaise * gstFactor) : item.purchaseCostPaise;
         const nextPaise = basis === 'NET' ? Math.round(flatPaise / gstFactor) : flatPaise;
-        return { ...item, purchaseCostPaise: nextPaise };
+        const next = { ...item, purchaseCostPaise: nextPaise };
+        return { ...next, ...recalcLineAmounts(next) };
       }),
     );
     setRateBasisById((current) => ({ ...current, [id]: basis }));
   }
 
+  /** Opening a row closes whichever row was open; clicking the open row again closes it. */
   function toggleRowEdit(id: string) {
-    setEditingIds((current) => {
-      const next = new Set(current);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }
-
-  function togglePriceEdit(id: string) {
-    setEditingPriceIds((current) => {
-      const next = new Set(current);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+    setEditingId((current) => (current === id ? null : id));
   }
 
   const blockers = useMemo(() => {
@@ -646,7 +626,7 @@ export function PurchaseImportReviewPage({
       if (updated) {
         setView(updated);
         setItems(updated.items.map(withImportDefaults));
-        setEditingIds(new Set());
+        setEditingId(null);
         setStatus('Draft saved');
       }
     } catch (err) {
@@ -731,7 +711,7 @@ export function PurchaseImportReviewPage({
       const refreshed = await getPurchaseInvoice(token, importId);
       setView(refreshed);
       setItems(refreshed.items.map(withImportDefaults));
-      setEditingIds(new Set());
+      setEditingId(null);
       setShowLabels(false);
     } catch (err) {
       setError(err instanceof ApiError || err instanceof Error ? err.message : 'Confirm failed');
@@ -790,21 +770,40 @@ export function PurchaseImportReviewPage({
         </div>
       ) : null}
 
-      <p className="muted">
-        Values below are exactly as read from the PDF. Click Edit on a row to correct any of its imported values
-        {pending
-          ? ' before confirming. Nothing is stored until you click Confirm import. Leaving this screen discards the bill.'
-          : ' before saving or confirming — editing locks again once you Save draft or Confirm import.'}{' '}
-        A row that matches an existing product's name adds stock to it; a row with no match becomes a new product. A
-        name that matches more than one existing product needs the Match column resolved below before Confirm.
-        Review {blockers.review}.
-      </p>
+      <div className="muted review-help">
+        <p>
+          Check the details read from your PDF. Click <strong>Edit</strong> on a row to fix anything.
+        </p>
+        {pending ? (
+          <>
+            <p>Same product name already in your stock? We add to it. New name? We create a new product.</p>
+            <p>
+              Nothing is saved until you click <strong>Confirm import</strong>. If you leave this page, the bill is
+              discarded.
+            </p>
+          </>
+        ) : (
+          <p>
+            Edit a row, then click <strong>Save draft</strong> or <strong>Confirm import</strong>.
+          </p>
+        )}
+        {blockers.review > 0 ? (
+          <p>
+            {blockers.review} {blockers.review === 1 ? 'row needs' : 'rows need'} a check.
+          </p>
+        ) : null}
+        {blockers.unresolvedMatch > 0 ? (
+          <p>
+            Choose the product in the <strong>Match</strong> column for {blockers.unresolvedMatch}{' '}
+            {blockers.unresolvedMatch === 1 ? 'row' : 'rows'}.
+          </p>
+        ) : null}
+      </div>
 
       {!canConfirm && !confirmed ? (
         <p className="muted">
-          Confirm stays disabled until every review row below has a usable batch and expiry (then accepted), and
-          every ambiguous product match is resolved
-          {blockers.unresolvedMatch > 0 ? ` (${blockers.unresolvedMatch} unresolved)` : ''}.
+          Confirm is off. Every row needs a batch number and expiry date, and every product match must be chosen
+          {blockers.unresolvedMatch > 0 ? ` (${blockers.unresolvedMatch} left)` : ''}.
         </p>
       ) : null}
 
@@ -876,17 +875,17 @@ export function PurchaseImportReviewPage({
                 <th>Quantity</th>
                 {visibleColumns.free ? <th>Free</th> : null}
                 <th>Tablets / strip</th>
-                <th>Purchase Unit</th>
-                <th>Base Unit</th>
+                {visibleColumns.purchaseUnit ? <th>Purchase Unit</th> : null}
+                {visibleColumns.baseUnit ? <th>Base Unit</th> : null}
                 <th>Sale Rate</th>
-                <th>Tablet Price</th>
+                {visibleColumns.tabletPrice ? <th>Tablet Price</th> : null}
                 <th>Purchase Cost</th>
                 {visibleColumns.scheme ? <th>Scheme</th> : null}
                 {visibleColumns.schPercent ? <th>Sch %</th> : null}
                 {visibleColumns.discPercent ? <th>Disc %</th> : null}
-                <th>Purchase total</th>
-                <th>Sales total</th>
-                <th>Profit</th>
+                {visibleColumns.purchaseTotal ? <th>Purchase total</th> : null}
+                {visibleColumns.salesTotal ? <th>Sales total</th> : null}
+                {visibleColumns.profit ? <th>Profit</th> : null}
                 {visibleColumns.margin ? <th>Margin</th> : null}
                 <th>Status</th>
                 <th>Actions</th>
@@ -898,11 +897,9 @@ export function PurchaseImportReviewPage({
                   key={item.id}
                   item={item}
                   disabled={saving || confirmed}
-                  editingGeneral={editingIds.has(item.id)}
-                  editingPrice={editingPriceIds.has(item.id)}
+                  editing={editingId === item.id}
                   saleRateUnit={saleRateUnits[item.id] ?? DEFAULT_SALE_RATE_UNIT}
                   onToggleEdit={() => toggleRowEdit(item.id)}
-                  onTogglePriceEdit={() => togglePriceEdit(item.id)}
                   onAcceptParse={() => acceptParse(item.id)}
                   onEditField={(patch) => editReviewField(item.id, patch)}
                   onSetMatch={(productId) => setItemMatch(item.id, productId)}
@@ -919,21 +916,25 @@ export function PurchaseImportReviewPage({
                 <td colSpan={visibleColumns.barcode ? 5 : 4}>
                   Total — all {items.length} rows ({totals.ok} OK, {totals.review} review
                   {blockers.unresolvedMatch > 0 ? `, ${blockers.unresolvedMatch} unresolved match` : ''})
+                  <div className="muted">
+                    Purchase {rupees(totals.totalPaise)} · Sales {rupees(totals.salesPaise)} · Profit{' '}
+                    {rupees(totals.profitPaise)}
+                  </div>
                 </td>
                 <td>{totals.quantity}</td>
                 {visibleColumns.free ? <td /> : null}
                 <td />
+                {visibleColumns.purchaseUnit ? <td /> : null}
+                {visibleColumns.baseUnit ? <td /> : null}
                 <td />
-                <td />
-                <td />
-                <td />
+                {visibleColumns.tabletPrice ? <td /> : null}
                 <td />
                 {visibleColumns.scheme ? <td /> : null}
                 {visibleColumns.schPercent ? <td /> : null}
                 {visibleColumns.discPercent ? <td /> : null}
-                <td>{rupees(totals.totalPaise)}</td>
-                <td>{rupees(totals.salesPaise)}</td>
-                <td>{rupees(totals.profitPaise)}</td>
+                {visibleColumns.purchaseTotal ? <td>{rupees(totals.totalPaise)}</td> : null}
+                {visibleColumns.salesTotal ? <td>{rupees(totals.salesPaise)}</td> : null}
+                {visibleColumns.profit ? <td>{rupees(totals.profitPaise)}</td> : null}
                 {visibleColumns.margin ? <td /> : null}
                 <td />
                 <td />
@@ -1059,9 +1060,12 @@ function MoneyInput({
       value={focused ? draft : rupees(paise)}
       disabled={disabled}
       aria-label={ariaLabel}
-      onFocus={() => {
+      onFocus={(event) => {
         setFocused(true);
         setDraft(paise === 0 ? '' : rupees(paise));
+        // Select the whole number so typing replaces it instead of appending.
+        const input = event.currentTarget;
+        window.setTimeout(() => input.select(), 0);
       }}
       onChange={(event) => {
         setDraft(event.target.value);
@@ -1185,11 +1189,9 @@ function MedicineAutocomplete({
 function ReviewRow({
   item,
   disabled,
-  editingGeneral,
-  editingPrice,
+  editing,
   saleRateUnit,
   onToggleEdit,
-  onTogglePriceEdit,
   onAcceptParse,
   onEditField,
   onSetMatch,
@@ -1201,11 +1203,10 @@ function ReviewRow({
 }: {
   item: PurchaseInvoiceItemView;
   disabled: boolean;
-  editingGeneral: boolean;
-  editingPrice: boolean;
+  /** True only for the single row currently being edited. */
+  editing: boolean;
   saleRateUnit: SaleRateUnit;
   onToggleEdit: () => void;
-  onTogglePriceEdit: () => void;
   onAcceptParse: () => void;
   onSetMatch: (productId: string | null) => void;
   onSetSaleRateUnit: (unit: SaleRateUnit) => void;
@@ -1244,21 +1245,74 @@ function ReviewRow({
   visibleColumns: Record<OptionalColumn, boolean>;
 }) {
   const reviewRequired = item.parseStatus === 'REVIEW_REQUIRED';
-  const editBatchExp = editingGeneral || reviewRequired;
+  const editBatchExp = editing || reviewRequired;
   const stripRow = isStripTabletRow(item);
   const tabletQty = stripRow && item.packSize != null && item.packSize > 0 ? item.quantity * item.packSize : null;
   const perTabletCostPaise = tabletQty != null && tabletQty > 0 ? Math.round(item.amountPaise / tabletQty) : null;
   const salesPaise = lineSalesPaise(item);
   const profitPaise = lineProfitPaise(item);
   const marginPct = marginPercent(item);
-  const columnCount = 16 + Object.values(visibleColumns).filter(Boolean).length;
+  // 10 always-visible columns (Product, Match, Batch, Exp, Qty, Tablets/strip, Sale Rate,
+  // Purchase Cost, Status, Actions) plus whichever optional ones are switched on.
+  const columnCount = 10 + Object.values(visibleColumns).filter(Boolean).length;
   const [detailsOpen, setDetailsOpen] = useState(false);
   const rowClass = reviewRequired ? 'row-amber' : undefined;
+  const rowRef = useRef<HTMLTableRowElement>(null);
+  const issues = rowFieldIssues(item, saleRateUnit);
+
+  // Opening a row puts the cursor in its first useful field so the reviewer can type straight away.
+  useEffect(() => {
+    if (!editing) return;
+    const row = rowRef.current;
+    if (!row) return;
+    const target =
+      (!item.isManual ? row.querySelector<HTMLInputElement>('input[aria-label="Corrected batch number"]') : null) ??
+      row.querySelector<HTMLInputElement>('input:not([type="checkbox"]):not([disabled])');
+    target?.focus();
+    target?.select?.();
+    // Only when the row opens — not on every keystroke that re-renders it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editing]);
+
+  /** Enter moves to the next box in this row (the last one closes it); Esc closes it. Tab stays
+   *  native. Selects, buttons and an open medicine suggestion list keep their own keys. */
+  function handleRowKeyDown(event: KeyboardEvent<HTMLTableRowElement>) {
+    if (!editing || event.defaultPrevented) return;
+    if (event.currentTarget.querySelector('[role="listbox"]')) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      onToggleEdit();
+      return;
+    }
+    if (event.key !== 'Enter' || !(event.target instanceof HTMLInputElement)) return;
+    event.preventDefault();
+    const fields = Array.from(
+      event.currentTarget.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
+        'input:not([type="checkbox"]):not([disabled]), select:not([disabled])',
+      ),
+    );
+    const next = fields[fields.indexOf(event.target) + 1];
+    if (next) {
+      next.focus();
+      if (next instanceof HTMLInputElement) next.select();
+    } else {
+      onToggleEdit();
+    }
+  }
+
+  /** The hint under a field. Errors always show (they are what blocks Confirm); warnings only
+   *  while the row is open, so a finished table stays quiet. */
+  function fieldHint(field: IssueField) {
+    const issue: FieldIssue | undefined = issues[field];
+    if (!issue || (issue.level === 'warn' && !editing)) return null;
+    return <div className={issue.level === 'error' ? 'field-issue' : 'field-warn'}>{issue.message}</div>;
+  }
+  const invalid = (field: IssueField) => (issues[field]?.level === 'error' ? true : undefined);
   return (
     <>
-    <tr className={rowClass}>
+    <tr className={rowClass} ref={rowRef} onKeyDown={handleRowKeyDown}>
       <td className="review-name" data-label="Product Name">
-        {editingGeneral && item.isManual ? (
+        {editing && item.isManual ? (
           <MedicineAutocomplete
             value={item.productName}
             disabled={disabled}
@@ -1276,7 +1330,7 @@ function ReviewRow({
               })
             }
           />
-        ) : editingGeneral ? (
+        ) : editing ? (
           <input
             value={item.productName}
             disabled={disabled}
@@ -1314,7 +1368,7 @@ function ReviewRow({
       </td>
       {visibleColumns.barcode ? (
         <td data-label="Barcode">
-          {item.matchStatus === 'NEW' && editingGeneral ? (
+          {item.matchStatus === 'NEW' && editing ? (
             <input
               value={item.barcodeValue ?? ''}
               disabled={disabled}
@@ -1333,11 +1387,13 @@ function ReviewRow({
             value={item.batchNo}
             disabled={disabled}
             aria-label="Corrected batch number"
+            aria-invalid={invalid('batchNo')}
             onChange={(e) => onEditField({ batchNo: e.target.value })}
           />
         ) : (
           item.batchNo
         )}
+        {fieldHint('batchNo')}
       </td>
       <td data-label="Exp. Date">
         {editBatchExp ? (
@@ -1346,14 +1402,16 @@ function ReviewRow({
             value={isUsableExpiry(item.expDate) ? item.expDate : ''}
             disabled={disabled}
             aria-label="Corrected expiry date"
+            aria-invalid={invalid('expDate')}
             onChange={(e) => onEditField({ expDate: e.target.value })}
           />
         ) : (
           item.expDate
         )}
+        {fieldHint('expDate')}
       </td>
       <td data-label="Quantity">
-        {editingGeneral ? (
+        {editing ? (
           <input
             type="number"
             step="1"
@@ -1369,7 +1427,7 @@ function ReviewRow({
       </td>
       {visibleColumns.free ? (
         <td data-label="Free">
-          {editingGeneral ? (
+          {editing ? (
             <input
               type="number"
               step="1"
@@ -1390,18 +1448,23 @@ function ReviewRow({
       <td data-label="Tablets / strip">
         {stripRow ? (
           <>
-            <input
-              type="number"
-              step="1"
-              min="1"
-              value={item.packSize ?? ''}
-              disabled={disabled}
-              aria-label="Tablets per strip"
-              onChange={(e) => {
-                const parsed = Math.round(Number(e.target.value));
-                onEditField({ packSize: Number.isFinite(parsed) && parsed > 0 ? parsed : null });
-              }}
-            />
+            {editing ? (
+              <input
+                type="number"
+                step="1"
+                min="1"
+                value={item.packSize ?? ''}
+                disabled={disabled}
+                aria-label="Tablets per strip"
+                aria-invalid={invalid('packSize')}
+                onChange={(e) => {
+                  const parsed = Math.round(Number(e.target.value));
+                  onEditField({ packSize: Number.isFinite(parsed) && parsed > 0 ? parsed : null });
+                }}
+              />
+            ) : (
+              (item.packSize ?? '—')
+            )}
             {tabletQty != null ? (
               <div className="muted">
                 {item.quantity} × {item.packSize} = {tabletQty} tablets
@@ -1409,49 +1472,54 @@ function ReviewRow({
             ) : (
               <div className="muted">tablets in 1 strip</div>
             )}
+            {fieldHint('packSize')}
           </>
         ) : (
           '—'
         )}
       </td>
-      <td data-label="Purchase Unit">
-        {editingGeneral || editingPrice ? (
-          <select
-            value={item.purchaseUnit ?? ''}
-            disabled={disabled}
-            aria-label="Purchase unit"
-            onChange={(e) => onEditField({ purchaseUnit: e.target.value as PurchaseUnit })}
-          >
-            {PURCHASE_UNITS.map((unit) => (
-              <option key={unit} value={unit}>
-                {unit}
-              </option>
-            ))}
-          </select>
-        ) : (
-          (item.purchaseUnit ?? '—')
-        )}
-      </td>
-      <td data-label="Base Unit">
-        {editingGeneral || editingPrice ? (
-          <select
-            value={item.baseUnit ?? ''}
-            disabled={disabled}
-            aria-label="Base unit"
-            onChange={(e) => onEditField({ baseUnit: e.target.value as PurchaseBaseUnit })}
-          >
-            {PURCHASE_BASE_UNITS.map((unit) => (
-              <option key={unit} value={unit}>
-                {unit}
-              </option>
-            ))}
-          </select>
-        ) : (
-          (item.baseUnit ?? '—')
-        )}
-      </td>
+      {visibleColumns.purchaseUnit ? (
+        <td data-label="Purchase Unit">
+          {editing ? (
+            <select
+              value={item.purchaseUnit ?? ''}
+              disabled={disabled}
+              aria-label="Purchase unit"
+              onChange={(e) => onEditField({ purchaseUnit: e.target.value as PurchaseUnit })}
+            >
+              {PURCHASE_UNITS.map((unit) => (
+                <option key={unit} value={unit}>
+                  {unit}
+                </option>
+              ))}
+            </select>
+          ) : (
+            (item.purchaseUnit ?? '—')
+          )}
+        </td>
+      ) : null}
+      {visibleColumns.baseUnit ? (
+        <td data-label="Base Unit">
+          {editing ? (
+            <select
+              value={item.baseUnit ?? ''}
+              disabled={disabled}
+              aria-label="Base unit"
+              onChange={(e) => onEditField({ baseUnit: e.target.value as PurchaseBaseUnit })}
+            >
+              {PURCHASE_BASE_UNITS.map((unit) => (
+                <option key={unit} value={unit}>
+                  {unit}
+                </option>
+              ))}
+            </select>
+          ) : (
+            (item.baseUnit ?? '—')
+          )}
+        </td>
+      ) : null}
       <td data-label="Sale Rate">
-        {editingPrice ? (
+        {editing ? (
           <MoneyInput
             paise={item.saleRatePaise}
             disabled={disabled}
@@ -1461,7 +1529,7 @@ function ReviewRow({
         ) : (
           rupees(item.saleRatePaise)
         )}
-        {stripRow ? (
+        {stripRow && editing ? (
           <div className="unit-toggle" role="group" aria-label="Sale rate is per">
             <button
               type="button"
@@ -1480,32 +1548,40 @@ function ReviewRow({
               per tablet
             </button>
           </div>
+        ) : stripRow ? (
+          <div className="muted">per {saleRateUnit.toLowerCase()}</div>
+        ) : null}
+        {fieldHint('saleRate')}
+        {stripRow && item.unitSellingPricePaise != null ? (
+          <div className="muted">{rupees(item.unitSellingPricePaise)} / tablet</div>
         ) : null}
       </td>
-      <td data-label="Tablet Price" className={stripRow ? undefined : item.unitSellingPricePaise == null ? 'muted' : undefined}>
-        {editingPrice ? (
-          <MoneyInput
-            paise={
-              item.unitSellingPricePaise != null
-                ? item.unitSellingPricePaise
-                : item.packSize
-                  ? Math.round(item.saleRatePaise / item.packSize)
-                  : item.saleRatePaise
-            }
-            disabled={disabled}
-            ariaLabel="Tablet price"
-            onPaise={(paise) => onEditField({ unitSellingPricePaise: paise })}
-          />
-        ) : item.unitSellingPricePaise != null ? (
-          rupees(item.unitSellingPricePaise)
-        ) : item.packSize ? (
-          rupees(Math.round(item.saleRatePaise / item.packSize))
-        ) : (
-          '—'
-        )}
-      </td>
+      {visibleColumns.tabletPrice ? (
+        <td data-label="Tablet Price" className={stripRow ? undefined : item.unitSellingPricePaise == null ? 'muted' : undefined}>
+          {editing ? (
+            <MoneyInput
+              paise={
+                item.unitSellingPricePaise != null
+                  ? item.unitSellingPricePaise
+                  : item.packSize
+                    ? Math.round(item.saleRatePaise / item.packSize)
+                    : item.saleRatePaise
+              }
+              disabled={disabled}
+              ariaLabel="Tablet price"
+              onPaise={(paise) => onEditField({ unitSellingPricePaise: paise })}
+            />
+          ) : item.unitSellingPricePaise != null ? (
+            rupees(item.unitSellingPricePaise)
+          ) : item.packSize ? (
+            rupees(Math.round(item.saleRatePaise / item.packSize))
+          ) : (
+            '—'
+          )}
+        </td>
+      ) : null}
       <td data-label="Purchase Cost">
-        {editingPrice ? (
+        {editing ? (
           <MoneyInput
             paise={item.purchaseCostPaise ?? 0}
             disabled={disabled}
@@ -1517,7 +1593,8 @@ function ReviewRow({
           rupees(item.purchaseCostPaise)
         )}
         {perTabletCostPaise != null ? <div className="muted">{rupees(perTabletCostPaise)} / tablet</div> : null}
-        {editingPrice ? (
+        {fieldHint('purchaseCost')}
+        {editing ? (
           <div className="unit-toggle" role="group" aria-label="Rate on bill">
             <button
               type="button"
@@ -1540,7 +1617,7 @@ function ReviewRow({
       </td>
       {visibleColumns.scheme ? (
         <td data-label="Scheme">
-          {editingGeneral ? (
+          {editing ? (
             <input
               value={item.scheme ?? ''}
               disabled={disabled}
@@ -1554,7 +1631,7 @@ function ReviewRow({
       ) : null}
       {visibleColumns.schPercent ? (
         <td data-label="Sch %">
-          {editingGeneral ? (
+          {editing ? (
             <input
               type="number"
               step="0.01"
@@ -1575,7 +1652,7 @@ function ReviewRow({
       ) : null}
       {visibleColumns.discPercent ? (
         <td data-label="Disc %">
-          {editingGeneral ? (
+          {editing ? (
             <input
               type="number"
               step="0.01"
@@ -1594,9 +1671,11 @@ function ReviewRow({
           )}
         </td>
       ) : null}
-      <td data-label="Purchase total">{rupees(item.totalPaise)}</td>
-      <td data-label="Sales total">{salesPaise == null ? '—' : rupees(salesPaise)}</td>
-      <td data-label="Profit">{profitPaise == null ? '—' : rupees(profitPaise)}</td>
+      {visibleColumns.purchaseTotal ? <td data-label="Purchase total">{rupees(item.totalPaise)}</td> : null}
+      {visibleColumns.salesTotal ? (
+        <td data-label="Sales total">{salesPaise == null ? '—' : rupees(salesPaise)}</td>
+      ) : null}
+      {visibleColumns.profit ? <td data-label="Profit">{profitPaise == null ? '—' : rupees(profitPaise)}</td> : null}
       {visibleColumns.margin ? (
         <td data-label="Margin">{marginPct == null ? '—' : `${marginPct.toFixed(1)}%`}</td>
       ) : null}
@@ -1624,11 +1703,8 @@ function ReviewRow({
         >
           {detailsOpen ? 'Hide invoice details' : 'Invoice details'}
         </button>
-        <button type="button" className="ghost" disabled={disabled} onClick={onTogglePriceEdit}>
-          {editingPrice ? 'Done' : 'Edit price'}
-        </button>
         <button type="button" className="ghost" disabled={disabled} onClick={onToggleEdit}>
-          {editingGeneral ? 'Done' : 'Edit'}
+          {editing ? 'Done' : 'Edit'}
         </button>
       </td>
     </tr>
@@ -1642,7 +1718,7 @@ function ReviewRow({
             </div>
             <div>
               <span className="invoice-detail-label">HSN</span>
-              {editingGeneral ? (
+              {editing ? (
                 <input
                   value={item.hsnCode ?? ''}
                   disabled={disabled}
@@ -1655,7 +1731,7 @@ function ReviewRow({
             </div>
             <div>
               <span className="invoice-detail-label">MRP</span>
-              {editingPrice ? (
+              {editing ? (
                 <MoneyInput
                   paise={item.mrpPaise}
                   disabled={disabled}
@@ -1670,7 +1746,7 @@ function ReviewRow({
               <span className="invoice-detail-label">Pack size</span>
               {stripRow ? (
                 (item.packSize ?? '—')
-              ) : editingGeneral ? (
+              ) : editing ? (
                 <input
                   type="number"
                   step="1"
@@ -1694,7 +1770,7 @@ function ReviewRow({
             </div>
             <div>
               <span className="invoice-detail-label">CGST %</span>
-              {editingGeneral ? (
+              {editing ? (
                 <input
                   type="number"
                   step="0.01"
@@ -1713,7 +1789,7 @@ function ReviewRow({
             </div>
             <div>
               <span className="invoice-detail-label">SGST %</span>
-              {editingGeneral ? (
+              {editing ? (
                 <input
                   type="number"
                   step="0.01"

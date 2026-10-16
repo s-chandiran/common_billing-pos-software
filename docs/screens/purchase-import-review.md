@@ -48,11 +48,42 @@ Every save or confirm sends **all** rows, not a delta.
   figures that are not needed to price the line sit in a per-row **Invoice details** accordion,
   closed by default.
 
-Always-visible columns: Product Name, **Match**, Batch No., Exp. Date, Quantity, **Tablets / strip**,
-Purchase Unit, Base Unit, Sale Rate, **Tablet Price**, Purchase Cost, **Purchase total** (the
-invoice line total, tax included), **Sales total**, **Profit**, Status, Actions. Six more columns
-(Barcode, Free, Scheme, Sch %, Disc %, Margin) can be shown or hidden per browser via the
-**Columns** button — see "Manual line entry" below.
+Always-visible columns (10): Product Name, **Match**, Batch No., Exp. Date, Quantity,
+**Tablets / strip**, Sale Rate, Purchase Cost, Status, Actions. Twelve more columns are **hidden by
+default** and can be shown per browser via the **Columns** button: Barcode, Free, Purchase Unit,
+Base Unit, Tablet Price, Scheme, Sch %, Disc %, **Purchase total**, **Sales total**, **Profit**,
+Margin. The three totals are read-only and derived; they are also summed in the footer (which always
+prints "Purchase · Sales · Profit" under the row count) and the invoice amounts are in each row's
+Invoice details accordion, so hiding the columns hides nothing.
+
+**One editable row at a time.** Every cell is plain text until a row's **Edit** button is pressed;
+only that row turns into inputs (Product Name, Batch No., Exp. Date, Quantity, Tablets / strip,
+Sale Rate + per strip / per tablet toggle, Purchase Cost + Flat/Net toggle). Pressing Edit on
+another row closes the first; **Done** closes it; Save draft / Confirm close it too. There is no
+separate "Edit price" button any more.
+
+**Keyboard flow (open row only).** Opening a row puts the cursor in its Batch No. box (the product
+name box for a manually added row). **Enter** jumps to the next box in the row; Enter in the last box
+closes the row. **Esc** closes the row. **Tab** is the normal browser Tab. Dropdowns, buttons and an
+open medicine suggestion list keep their own keys (the row handler stands aside while the list is
+open). Money and number boxes select their whole value on focus, so typing replaces it.
+
+**Instruction text** under the header is deliberately short: "Check the details read from your PDF.
+Click Edit…", "Same product name already in your stock? We add to it. New name? We create a new
+product.", "Nothing is saved until you click Confirm import…" (saved drafts: "Edit a row, then click
+Save draft or Confirm import."). "{n} rows need a check." and "Choose the product in the Match
+column for {n} rows." appear only when that count is above zero. When Confirm is off the notice reads
+"Confirm is off. Every row needs a batch number and expiry date, and every product match must be
+chosen (N left)."
+
+**Field hints** (`rowFieldIssues()` in `apps/web/src/lib/purchase-line.ts`, display only —
+`rowReady()` in the page is still the single Confirm gate). Red = blocks Confirm and always shows:
+batch empty/`UNKNOWN` ("Enter batch number"), expiry missing/invalid ("Enter expiry date"), tablets
+per strip missing on a strip row, purchase cost missing. Amber = warning, shown only while the row is
+open: expiry already in the past ("Already expired"), purchase cost `0`, sale rate above MRP ("Above
+MRP — will be capped at MRP", compared on the whole-strip price whichever unit the rate was quoted
+in; the existing cap at MRP is unchanged, the hint only explains it). Invalid text inputs get a red
+border (`aria-invalid`); money boxes show the hint line only.
 
 **Match** shows how the row's product name resolved against the shop's catalog:
 - One existing product with that name → `Matched: <product name>`, read-only. Confirm will add
@@ -101,10 +132,18 @@ editable regardless of the toggle, and a manual edit there always wins over the 
 `docs/BUSINESS_RULES.md` § Strip/tablet pricing.
 
 **Tablet Price** on every other (non-strip) row still displays `Sale Rate ÷ Pack Size` as a
-live-computed placeholder until the reviewer edits it via **Edit price**.
+live-computed placeholder until the reviewer edits it (**Edit**, with the Tablet Price column shown).
 
-**Purchase total** is the invoice line total already stored on the row (`totalPaise`, tax
-included). **Sales total** is what that line sells for at the Sale Rate on the row: per-tablet
+**Purchase total** is **recalculated live** whenever Quantity, Purchase Cost, CGST % or SGST % change
+(`recalcLineAmounts()` in `apps/web/src/lib/purchase-line.ts`): `amount = quantity × purchaseCost`
+(Purchase Cost is the ex-GST per-strip rate), `cgst`/`sgst` = `round(amount × %)` each,
+`total = amount + cgst + sgst`, all in integer paise from the edited inputs — never from previously
+rounded totals. It writes `amountPaise/taxablePaise/cgstPaise/sgstPaise/totalPaise`, which Confirm
+sends and the server prices stock from (`amountPaise ÷ tablets`), so an edited row imports the edited
+cost. Rows the reviewer never touches keep their parsed invoice amounts. Because each tax line rounds
+half-up on its own, an edited row can differ from the printed invoice by 1 paisa (e.g. 442.5 → 443).
+Disc % / Scheme / Free stay record-only. Tablets / strip changes do **not** change the purchase amount
+(cost is per strip); they re-derive tablet price and Sales total. **Sales total** is what that line sells for at the Sale Rate on the row: per-tablet
 rate × tablets (`quantity × tablets per strip`) on a strip row, otherwise sale rate × quantity.
 A strip row with no tablets-per-strip yet shows `—`. **Profit** is sales total minus purchase
 total, in rupees. The footer sums all three. Changing Sale Rate, quantity, or tablets per strip
@@ -114,7 +153,7 @@ to the API.
 ## Manual line entry (migration 039 + 040)
 
 - **"+ New medicine"** (panel header, next to Columns, hidden once `CONFIRMED`) appends a blank row and opens it for
-  editing immediately, reusing the existing Edit/Edit price machinery rather than a separate mode.
+  editing immediately, reusing the single-row Edit state (it becomes the editable row) rather than a separate mode.
   The line grid is wider than the screen and scrolls sideways inside the panel; the header (and this
   button) stay in view. No scaffolding existed for this before; every row previously came only from the parsed PDF.
   A manual row starts `matchStatus: 'NEW'`, `parseStatus: 'OK'`, and must satisfy the same
@@ -137,13 +176,17 @@ to the API.
   quantity, "Free qty extra" vs "Less on amount") is explicitly out of scope here.
 - **Margin** (optional column): `(sellingPricePaise − purchaseCostPaise) / sellingPricePaise`,
   computed and displayed only, same rule as the existing Profit column — never sent to the server.
-- **"Flat rate + GST" / "Net rate (incl. GST)" toggle**, shown under Purchase Cost while Edit price
-  is on: purely how the typed Purchase Cost is interpreted, mirroring the existing per-row
+- **"Flat rate + GST" / "Net rate (incl. GST)" toggle**, shown under Purchase Cost while the row is
+  being edited (stored `purchaseCostPaise` is always the ex-GST rate; GST is added once by the live
+  recalculation). **Known gap (TBD — needs confirmation):** the toggle converts the stored cost when
+  it is flipped, but typing a new cost while NET is selected stores the typed number as-is rather than
+  dividing it by the GST factor, which disagrees with the sentence below: purely how the typed Purchase Cost is interpreted, mirroring the existing per-row
   Sale-Rate-unit toggle. "Net rate" divides the typed amount by `1 + (CGST %+SGST %)/100` before
   storing it in `purchaseCostPaise`; switching the toggle re-interprets whatever is already typed,
   it never silently changes the charged amount. Not a stored field.
-- **Columns button** (panel header) shows a checklist for Barcode/Free/Scheme/Sch %/Disc %/Margin,
-  persisted to `localStorage['pos.purchaseReview.columns']` — a per-browser UI convenience, not
+- **Columns button** (panel header) shows a checklist for the 12 optional columns listed above (all
+  off by default), persisted to `localStorage['pos.purchaseReview.columns.v2']` (v2: the default
+  flipped from all-on to all-off, so a v1 value is ignored) — a per-browser UI convenience, not
   shared state (same pattern as the Theme picker, `apps/web/src/lib/theme.ts`). MRP, HSN, and Sale
   Rate are deliberately **not** toggleable columns — they already live in the Invoice details
   accordion, and a second top-level edit point for the same field would be a correctness risk.
@@ -208,9 +251,8 @@ future change recomputes them.
   match on an otherwise `OK`-parsed row (the "2 unresolved" case) could sit on a later page with no
   way to find it except scrolling/paging through every row
   ([:319](../../apps/web/src/pages/purchases/PurchaseImportReviewPage.tsx:319)).
-- **Two independent per-row actions, each with its own edit state:**
-  - **Edit price** (→ **Done**) unlocks Sale Rate, Tablet Price, and Purchase Cost on the row, and MRP inside Invoice details. Focusing a box that shows `0.00` clears it so the next digit replaces the zero. Leaving the box empty stores `0` and shows `0.00` again. Any other amount stays in the box when focused.
-  - **Edit** (→ **Done**) unlocks Product Name, Quantity, Purchase Unit, Base Unit, and batch and expiry on the row. HSN, Pack Size (read-only on a strip row — Tablets / strip is the input), CGST %, and SGST % are inside Invoice details. **Tablets / strip** is editable on a strip row without opening Edit, while the invoice is still `REVIEW`. Purchase unit and base unit are `<select>`s
+- **One per-row action, one editable row (`editingId`)** — the former Edit / Edit price pair was merged:
+  - **Edit** (→ **Done**) unlocks Product Name, Batch No., Exp. Date, Quantity, Tablets / strip, Sale Rate, Purchase Cost (and Tablet Price / Purchase Unit / Base Unit when those optional columns are shown), and MRP, HSN, CGST %, SGST % inside Invoice details. Focusing a money box that shows `0.00` clears it so the next digit replaces the zero. Leaving the box empty stores `0` and shows `0.00` again. Any other amount stays in the box when focused. Pack Size is read-only on a strip row — Tablets / strip is the input. Purchase unit and base unit are `<select>`s
     constrained to `PurchaseUnit` (`STRIP`, `BOTTLE`, `BOX`, `TUBE`, `SACHET`, `UNIT`) and
     `PurchaseBaseUnit` (`TABLET`, `ML`, `G`, `CAPSULE`, `UNIT`) respectively, so they can never
     hold a free-text/invalid value. Editing quantity or pack size recomputes

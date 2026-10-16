@@ -52,10 +52,7 @@ Four sections, in order:
   (`REVIEW`/`CONFIRMED`/`FAILED`), and a Clear filters button when any filter is active. **These
   filters run client-side over the currently loaded page only** — `listPurchaseInvoices()` has no
   filter query params, and adding server-side filtering was out of scope for this pass.
-- **Upload dropzone** — drag-and-drop or click to choose. Copy states *"Upload a Credence Pharma
-  PDF. Nothing is stored until you click Confirm import."* and *"Maximum 10MB. Text PDFs only —
-  scanned images cannot be parsed."* While uploading it reads "Reading invoice…". Errors render as
-  a red line below.
+- **Upload PDF button** — the big dropzone was replaced by a compact **Upload PDF** button (with an inline upload-arrow SVG icon) at the top right of the page header (hidden `<input type="file" accept=".pdf">` behind it). Tooltip: "PDF only, up to 10 MB. Scanned photos can't be read." Dropping a PDF anywhere on the page also works. While uploading the button reads "Reading invoice…" and is disabled. Errors render as a red line under the header. Subtitle: "Import a supplier invoice PDF, review it, then confirm. Nothing is saved until you confirm."
 - **Recent imports** — a paginated table (bill no, bill date, supplier, file name, item count,
   grand total, status, imported-on date), 10 rows per page with Previous/Next controls, filtered by
   the toolbar above. Status renders as a `.badge` (`badge-success` Confirmed, `badge-warning` In

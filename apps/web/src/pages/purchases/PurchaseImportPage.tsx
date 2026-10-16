@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { formatPaise } from '@retail-pos/shared-utils';
 import {
   listPurchaseInvoices,
@@ -35,7 +35,7 @@ const STATUS_BADGE_CLASS: Record<string, string> = {
 
 export function PurchaseImportPage({ onReviewPending, onOpenSaved }: PurchaseImportPageProps) {
   const token = getAccessToken();
-  const [dragging, setDragging] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -123,15 +123,58 @@ export function PurchaseImportPage({ onReviewPending, onOpenSaved }: PurchaseImp
   );
 
   return (
-    <div className="dashboard-page">
+    <div
+      className="dashboard-page"
+      onDragOver={(event) => event.preventDefault()}
+      onDrop={(event) => {
+        event.preventDefault();
+        onFile(event.dataTransfer.files[0]);
+      }}
+    >
       <div className="dashboard-header">
         <div>
           <h2>Purchase</h2>
-          <p className="muted">
-            Upload a Credence Pharma PDF. Nothing is stored until you click Confirm import.
-          </p>
+          <p className="muted">Import a supplier invoice PDF, review it, then confirm. Nothing is saved until you confirm.</p>
+        </div>
+        <div className="header-actions">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="application/pdf,.pdf"
+            hidden
+            disabled={uploading}
+            onChange={(event) => {
+              onFile(event.target.files?.[0]);
+              event.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            disabled={uploading}
+            title="PDF only, up to 10 MB. Scanned photos can't be read."
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+              style={{ marginRight: 6, verticalAlign: '-3px' }}
+            >
+              <path d="M12 16V4" />
+              <path d="m7 9 5-5 5 5" />
+              <path d="M5 20h14" />
+            </svg>
+            {uploading ? 'Reading invoice…' : 'Upload PDF'}
+          </button>
         </div>
       </div>
+      {error ? <p className="error">{error}</p> : null}
 
       <div className="stat-grid">
         <article className="stat-card">
@@ -189,41 +232,6 @@ export function PurchaseImportPage({ onReviewPending, onOpenSaved }: PurchaseImp
             </button>
           ) : null}
         </div>
-      </section>
-
-      <section className="panel">
-        <label
-          className={`dropzone${dragging ? ' dropzone-active' : ''}${uploading ? ' dropzone-busy' : ''}`}
-          onDragOver={(event) => {
-            event.preventDefault();
-            setDragging(true);
-          }}
-          onDragLeave={() => setDragging(false)}
-          onDrop={(event) => {
-            event.preventDefault();
-            setDragging(false);
-            onFile(event.dataTransfer.files[0]);
-          }}
-        >
-          <input
-            type="file"
-            accept="application/pdf,.pdf"
-            disabled={uploading}
-            onChange={(event) => {
-              onFile(event.target.files?.[0]);
-              event.target.value = '';
-            }}
-          />
-          {uploading ? (
-            <p>Reading invoice…</p>
-          ) : (
-            <>
-              <p>Drop a PDF here, or click to choose a file</p>
-              <p className="muted">Maximum 10MB. Text PDFs only — scanned images cannot be parsed.</p>
-            </>
-          )}
-        </label>
-        {error ? <p className="error">{error}</p> : null}
       </section>
 
       <section className="panel">
