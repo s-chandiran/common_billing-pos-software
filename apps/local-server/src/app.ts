@@ -23,8 +23,11 @@ import { registerUsersRoutes } from './routes/users.routes.js';
 import { SqliteSalesRepository } from './infrastructure/database/repositories/sales.repository.js';
 import { loadInvoiceView } from './application/invoice-view.service.js';
 import { startBackgroundDrain } from './application/notification-dispatcher.js';
-import { startDailyReportSchedule } from './application/email-report.service.js';
-import { assertSignupDeliveryReady } from './application/platform-notification-settings.service.js';
+// TEMP(disabled for local build): email/SMTP code commented out to unblock `docker compose up --build`.
+// Re-enable both the import and the call sites below before any deployment that needs signup emails
+// or the daily MD report.
+// import { startDailyReportSchedule } from './application/email-report.service.js';
+// import { assertSignupDeliveryReady } from './application/platform-notification-settings.service.js';
 import { registerErrorHandler } from './shared/middleware/error-handler.js';
 
 export async function buildApp() {
@@ -163,19 +166,19 @@ export async function buildApp() {
 export async function startServer() {
   const { app, config, db } = await buildApp();
 
-  // Mail is optional at boot (here, not in buildApp(), so tests never dial SMTP).
-  // A self-signed chain, a bad password, or missing SMTP_* must not exit the process.
-  // Signup codes stay undelivered until this check would succeed.
-  if (config.nodeEnv === 'production') {
-    try {
-      await assertSignupDeliveryReady(db.db, config, app.log);
-    } catch (error) {
-      app.log.error(
-        { err: error },
-        'Signup email is not ready — the API will start, but verification codes will not be delivered',
-      );
-    }
-  }
+  // TEMP(disabled for local build): email/SMTP startup check commented out to unblock
+  // `docker compose up --build`. Re-enable (and restore the import above) before any
+  // deployment that needs signup emails.
+  // if (config.nodeEnv === 'production') {
+  //   try {
+  //     await assertSignupDeliveryReady(db.db, config, app.log);
+  //   } catch (error) {
+  //     app.log.error(
+  //       { err: error },
+  //       'Signup email is not ready — the API will start, but verification codes will not be delivered',
+  //     );
+  //   }
+  // }
 
   // Notification outbox drain. Started here and NOT in buildApp() on purpose: tests
   // build the app directly, and a 60s interval plus a kick() on every sale would leave
@@ -187,7 +190,9 @@ export async function startServer() {
     loadInvoiceView: (shopId, saleId) =>
       loadInvoiceView(db.db, salesRepo, config.shopLogoDir, shopId, saleId),
   });
-  startDailyReportSchedule(db.db, app.log);
+  // TEMP(disabled for local build): daily MD email scheduler commented out along with the
+  // signup-delivery check above. Re-enable (and restore the import) before relying on it.
+  // startDailyReportSchedule(db.db, app.log);
 
   const shutdown = async (signal: string) => {
     app.log.info({ signal }, 'graceful_shutdown_started');
