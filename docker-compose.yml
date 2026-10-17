@@ -95,6 +95,14 @@ services:
       # this deployment. Leave unset/false unless this stack is a single-operator,
       # non-SaaS install. See config/index.ts and the CLAUDE.md licensing gotcha.
       LICENSE_ENFORCEMENT_DISABLED: ${LICENSE_ENFORCEMENT_DISABLED:-false}
+      # Trusts one extra CA for outbound TLS (SMTP, WhatsApp Cloud API) without disabling
+      # certificate verification. Needed when the platform SMTP host's chain is signed by an
+      # internal/corporate CA, or something between the container and the mail host re-signs
+      # TLS (a proxy or antivirus) — both surface as "self-signed certificate in certificate
+      # chain" from assertSignupDeliveryReady() at startup. Unset by default (no extra CA
+      # trusted). Put the CA's PEM at ./certs/mail/ca.pem on the host and point this at the
+      # path below; see certs/mail/README.md.
+      NODE_EXTRA_CA_CERTS: ${NODE_EXTRA_CA_CERTS:-}
     ports:
       # Loopback only: browsers and phones reach the API through the web container's nginx
       # (/api/ and /v1/ on 3080/3443). Publishing it on 0.0.0.0 let anyone on the network skip
@@ -106,6 +114,9 @@ services:
       - retail_pos_backups:/app/apps/local-server/data/backups
       - retail_pos_purchase_invoices:/app/apps/local-server/data/purchase-invoices
       - retail_pos_shop_logos:/app/apps/local-server/data/shop-logos
+      # Host directory for an optional extra CA cert (see NODE_EXTRA_CA_CERTS above).
+      # Always mounted — empty by default and harmless when NODE_EXTRA_CA_CERTS is unset.
+      - ./certs/mail:/app/certs/mail:ro
 
   web:
     build:
