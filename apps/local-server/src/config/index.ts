@@ -130,15 +130,9 @@ export function loadConfig(): ServerConfig {
   // also documents the key-rotation procedure and the backup implications of losing it.
   assertEncryptionKeyValid();
 
-  // Fail closed: in production, public signup depends on delivered one-time codes. With the
-  // global switch in sandbox no code is ever delivered (and none is logged in production), so
-  // the deployment would silently accept no new pharmacies. The provider itself is checked at
-  // startup (assertSignupDeliveryReady in startServer), because credentials may live in the DB.
-  if (nodeEnv === 'production' && (process.env.NOTIFY_MODE ?? '').trim().toLowerCase() !== 'live') {
-    throw new Error(
-      'NOTIFY_MODE must be "live" when NODE_ENV=production — signup verification codes cannot be delivered otherwise',
-    );
-  }
+  // NOTIFY_MODE other than `live` (including unset, `sandbox`, or `Production`) sends nothing.
+  // It does not stop startup: a pharmacy install must boot even when mail is not configured.
+  // startServer() logs a failed SMTP login and continues.
 
   const dbUser = process.env.DB_USER;
   const dbPassword = process.env.DB_PASSWORD;

@@ -163,9 +163,18 @@ export async function buildApp() {
 export async function startServer() {
   const { app, config, db } = await buildApp();
 
-  // Fail-closed production check (here, not in buildApp(), so tests never dial SMTP).
+  // Mail is optional at boot (here, not in buildApp(), so tests never dial SMTP).
+  // A self-signed chain, a bad password, or missing SMTP_* must not exit the process.
+  // Signup codes stay undelivered until this check would succeed.
   if (config.nodeEnv === 'production') {
-    await assertSignupDeliveryReady(db.db, config, app.log);
+    try {
+      await assertSignupDeliveryReady(db.db, config, app.log);
+    } catch (error) {
+      app.log.error(
+        { err: error },
+        'Signup email is not ready — the API will start, but verification codes will not be delivered',
+      );
+    }
   }
 
   // Notification outbox drain. Started here and NOT in buildApp() on purpose: tests

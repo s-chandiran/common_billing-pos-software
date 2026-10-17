@@ -65,8 +65,9 @@ services:
       # requesting host) is right for the usual LAN setup; set it when the API sits behind
       # a domain or a port the phone cannot infer.
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
-      # Notifications. NOTIFY_MODE defaults to live (production boot requires it); delivery still needs
-      # working SMTP and the vendor-portal toggles. SETTINGS_ENCRYPTION_KEY is unset by
+      # Notifications. NOTIFY_MODE defaults to live. Any other value sends nothing and does not
+      # stop the API. A failed SMTP login is logged at startup; delivery still needs working
+      # SMTP and the vendor-portal toggles. SETTINGS_ENCRYPTION_KEY is unset by
       # default: absent means the WhatsApp channel reports "not configured", while a
       # malformed value fails startup. Generate one with
       #   node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"

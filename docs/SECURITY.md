@@ -251,9 +251,9 @@ Status: fixed in code, not yet run against a database or on a VPS.
   mail-bomb an address or drain its quota with undelivered sends.
 - **OTP values are never logged in production** (`logCodes` is false when `NODE_ENV=production`;
   the closed-gate path logs only the reason; failure logs carry a redacted provider error, never
-  the code). Production boot is fail-closed: `NOTIFY_MODE` must be `live`, an email provider must
-  resolve (env or vendor-portal credentials), WhatsApp too when `SIGNUP_VERIFY_PHONE=true`, and the
-  SMTP account must pass a handshake/login check. Vendor-portal toggles cannot be checked at boot
+  the code). Production boot logs, and does not exit, when `NOTIFY_MODE` is not `live` or when
+  the SMTP handshake/login fails (no provider, WhatsApp missing while `SIGNUP_VERIFY_PHONE=true`,
+  or a rejected certificate). Vendor-portal toggles cannot be checked as a hard gate at boot
   (they are set from a running server); a closed gate is logged as an error and, while closed,
   signup cannot complete.
 - **Shop settings saves are atomic with their audit row** (one transaction, shop row locked).

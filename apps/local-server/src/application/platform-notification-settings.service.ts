@@ -217,7 +217,8 @@ export async function resolveGate(
  *  - an email provider must resolve (environment SMTP_* or complete vendor-portal credentials);
  *  - when SIGNUP_VERIFY_PHONE is on, a WhatsApp provider must resolve too;
  *  - the SMTP account must complete a handshake + login (verifySmtp; no message is sent).
- * Any failure throws and the server does not start. The vendor-portal toggles (channel enabled /
+ * Any failure throws. startServer() logs that error and continues, so a missing or
+ * unreachable mailbox does not stop the API. The vendor-portal toggles (channel enabled /
  * live / event) are NOT enforced here — they can only be switched on from a running server — so a
  * closed gate is logged as an error instead; while it is closed, codes are neither sent nor logged.
  */
