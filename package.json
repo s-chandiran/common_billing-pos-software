@@ -8,6 +8,8 @@
   ],
   "scripts": {
     "build": "npm run build -w @retail-pos/shared-types && npm run build -w @retail-pos/shared-validation && npm run build -w @retail-pos/shared-utils && npm run build -w @retail-pos/domain-core && npm run build -w @retail-pos/domain-pharmacy && npm run build -w @retail-pos/web && npm run build -w @retail-pos/local-server",
+    "build:frontend": "npm run build -w @retail-pos/shared-utils && npm run build -w @retail-pos/web",
+    "build:api": "npm run build -w @retail-pos/shared-types && npm run build -w @retail-pos/shared-validation && npm run build -w @retail-pos/shared-utils && npm run build -w @retail-pos/domain-core && npm run build -w @retail-pos/domain-pharmacy && npm run build -w @retail-pos/local-server",
     "dev": "npm run dev -w @retail-pos/local-server",
     "dev:web": "npm run dev -w @retail-pos/web",
     "dev:all": "concurrently -n api,web -c cyan,green \"npm run dev -w @retail-pos/local-server\" \"npm run dev -w @retail-pos/web\"",
