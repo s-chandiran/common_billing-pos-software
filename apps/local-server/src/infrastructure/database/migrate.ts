@@ -79,10 +79,21 @@ if (process.argv[1]?.replace(/\\/g, '/').endsWith('migrate.ts')) {
     password: process.env.DB_PASSWORD ?? '',
     database: process.env.DB_NAME ?? 'pos',
   };
-  const applied = await runMigrations(config);
-  console.log(
-    applied.length > 0
-      ? `Applied migrations: ${applied.join(', ')}`
-      : 'No pending migrations',
-  );
+  // No top-level await: some Node hosts (e.g. Hostinger's lsnode.js) load this file
+  // with require(), which cannot load an ESM module with top-level await anywhere in
+  // its graph (ERR_REQUIRE_ASYNC_MODULE) — even on a branch that only runs when this
+  // file is executed directly as a CLI script. Mirrors the .then()/.catch() pattern
+  // already used by the equivalent block in seed.ts.
+  runMigrations(config)
+    .then((applied) => {
+      console.log(
+        applied.length > 0
+          ? `Applied migrations: ${applied.join(', ')}`
+          : 'No pending migrations',
+      );
+    })
+    .catch((err) => {
+      console.error('Migration failed:', err);
+      process.exit(1);
+    });
 }
