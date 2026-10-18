@@ -41,6 +41,30 @@ export class SqliteUserRepository implements UserRepository {
     return this.toAuthUser(rows[0]!);
   }
 
+  async findByEmailGlobal(email: string): Promise<AuthUser | null> {
+    const row = await this.db.get<{
+      id: string;
+      shop_id: string;
+      tenant_id: string;
+      username: string;
+      display_name: string;
+      role_id: string;
+      is_active: number;
+      role_name: string;
+    }>(
+      `SELECT u.id, u.shop_id, s.tenant_id, u.username, u.display_name, u.role_id, u.is_active,
+              r.name as role_name
+       FROM users u
+       JOIN shops s ON s.id = u.shop_id
+       JOIN roles r ON r.id = u.role_id
+       WHERE u.email = ? AND u.is_active = 1`,
+      email,
+    );
+
+    if (!row) return null;
+    return this.toAuthUser(row);
+  }
+
   async findById(id: string): Promise<AuthUser | null> {
     const row = await this.db.get<{
       id: string;

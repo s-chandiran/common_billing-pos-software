@@ -58,6 +58,7 @@ export class AuthService {
      *  check, so "no such account" is not faster than "wrong password". */
     burnPasswordCheck?: (password: string) => Promise<void>;
   }): Promise<LoginResult> {
+    const invalidMessage = 'Invalid pharmacy code, username, or password';
     const tenant = await this.resolveActiveTenant(input.tenantCode).catch(
       async (error: unknown): Promise<never> => {
         if (error instanceof DomainError && error.code === 'UNAUTHORIZED') {
@@ -70,18 +71,61 @@ export class AuthService {
     const user = await this.deps.userRepo.findByUsernameInTenant(tenant.id, input.username);
     if (!user || !user.isActive) {
       await input.burnPasswordCheck?.(input.password);
-      throw new DomainError('UNAUTHORIZED', 'Invalid pharmacy code, username, or password');
+      throw new DomainError('UNAUTHORIZED', invalidMessage);
     }
 
+    return this.finishLogin(user, tenant, input.password, input.verifyPassword, invalidMessage, input.burnPasswordCheck);
+  }
+
+  /** Email-first login for self-signed-up pharmacy owners: `users.email` is globally
+   *  unique (migration 027), so the matched row's own shop/tenant resolves the pharmacy
+   *  instead of a separately-typed Pharmacy Code. `input.email` must already be
+   *  normalized (trimmed/lowercased) by the caller, matching how it was stored at signup. */
+  async loginWithEmail(input: {
+    email: string;
+    password: string;
+    verifyPassword: (password: string, hash: string) => Promise<boolean>;
+    burnPasswordCheck?: (password: string) => Promise<void>;
+  }): Promise<LoginResult> {
+    const invalidMessage = 'Invalid email or password';
+    const user = await this.deps.userRepo.findByEmailGlobal(input.email);
+    if (!user || !user.isActive) {
+      await input.burnPasswordCheck?.(input.password);
+      throw new DomainError('UNAUTHORIZED', invalidMessage);
+    }
+
+    const tenant = await this.resolveActiveTenant(user.tenantId, { byId: true }).catch(
+      async (error: unknown): Promise<never> => {
+        if (error instanceof DomainError && error.code === 'UNAUTHORIZED') {
+          await input.burnPasswordCheck?.(input.password);
+        }
+        throw error;
+      },
+    );
+
+    return this.finishLogin(user, tenant, input.password, input.verifyPassword, invalidMessage, input.burnPasswordCheck);
+  }
+
+  /** Shared tail of login()/loginWithEmail(): real password verification, terminal lookup,
+   *  and session creation. Both callers have already resolved a matching active user and an
+   *  active tenant — this only re-verifies the password and never shortcuts that check. */
+  private async finishLogin(
+    user: AuthUser,
+    tenant: TenantRecord & { licenseWarning?: { daysRemaining: number; message: string }; license?: LicenseSummary },
+    password: string,
+    verifyPassword: (password: string, hash: string) => Promise<boolean>,
+    invalidMessage: string,
+    burnPasswordCheck?: (password: string) => Promise<void>,
+  ): Promise<LoginResult> {
     const passwordHash = await this.deps.userRepo.getPasswordHash(user.id);
     if (!passwordHash) {
-      await input.burnPasswordCheck?.(input.password);
-      throw new DomainError('UNAUTHORIZED', 'Invalid pharmacy code, username, or password');
+      await burnPasswordCheck?.(password);
+      throw new DomainError('UNAUTHORIZED', invalidMessage);
     }
 
-    const valid = await input.verifyPassword(input.password, passwordHash);
+    const valid = await verifyPassword(password, passwordHash);
     if (!valid) {
-      throw new DomainError('UNAUTHORIZED', 'Invalid pharmacy code, username, or password');
+      throw new DomainError('UNAUTHORIZED', invalidMessage);
     }
 
     // Terminal identity is derived from the user's own shop. Taking it from

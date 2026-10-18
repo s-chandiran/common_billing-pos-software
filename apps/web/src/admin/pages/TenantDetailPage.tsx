@@ -122,6 +122,9 @@ export function TenantDetailPage({ tenantId, onBack, onRenew }: TenantDetailPage
       <button type="button" onClick={onBack} style={{ marginBottom: 16 }}>← Back to tenants</button>
       <h1 style={{ fontSize: 20 }}>{tenant.displayName}</h1>
       <p style={{ color: '#64748b' }}>Pharmacy Code: {tenant.tenantCode}</p>
+      <p style={{ color: '#64748b', margin: '4px 0' }}>Contact: {tenant.contactName || '—'}</p>
+      <p style={{ color: '#64748b', margin: '4px 0' }}>Email: {tenant.contactEmail || '—'}</p>
+      <p style={{ color: '#64748b', margin: '4px 0 12px' }}>Phone: {tenant.contactPhone || '—'}</p>
       <p>Status: {tenant.isActive ? 'Active' : 'Disabled'}</p>
 
       {error ? <p style={{ color: '#b91c1c' }}>{error}</p> : null}

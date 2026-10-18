@@ -32,12 +32,15 @@ One single form (the former Account → Shop stepper, Next and Back were removed
 **Basic details:** Full name; Phone number (fixed `+91` prefix; Verify only when
 `SIGNUP_VERIFY_PHONE` is on); Email + **Verify** (OTP — the only mandatory verification by default).
 
-**Shop details:** Shop name; Shop username (the admin username); Shop password (min 8, Show/Hide, live
-"At least 8 characters" hint); Confirm password (must match, shares the Show/Hide toggle).
+**Shop details:** Shop name; Shop password (min 8, Show/Hide, live "At least 8 characters" hint);
+Confirm password (must match, shares the Show/Hide toggle). There is no username field — the
+admin account logs in with the verified email above, and `users.username` is set server-side to
+that same email (see Business rules below).
 
 The single primary button is **Create Account**. While something is missing it is disabled and names
 the first gap ("Enter your full name", "Verify your email first", "Passwords must match", …). There is
-no Pharmacy Code field. The welcome email carries the Pharmacy Code and username — never the password.
+no Pharmacy Code field. The welcome email tells the owner to sign in with their email and password,
+and names the Pharmacy Code as support-reference only.
 
 Each Verify control (`VerifyField`): Verify → code box appears (6 digits) + Confirm; Verify becomes a
 **Resend** button with a 60 s countdown; success shows **Verified ✓** and locks the input. **Editing
@@ -51,13 +54,16 @@ specific address.
 2. `POST /v1/auth/signup/verify-code` `{ channel, target, code }` → `verifySignupCode()`; `400
    INVALID_CODE` for a wrong, expired, superseded or exhausted code.
 3. `POST /v1/auth/signup/check-availability` `{ email, phone }` -> `{ emailTaken, phoneTaken }`, called when **Create Account** is clicked, **before** `POST /v1/auth/signup`. If either is taken the page stays put and shows "That email/mobile number is already used by another account. Sign in instead, or use password reset." under the matching field (cleared when that field is edited). A request error shows a generic message and does not submit.
-4. `POST /v1/auth/signup` {, adminUsername, adminPassword, contactName, contactEmail,
-   contactPhone }` → `signupPharmacy()`. Returns the normal `LoginResult`; the Pharmacy Code is
+4. `POST /v1/auth/signup { displayName, adminPassword, contactName, contactEmail, contactPhone }`
+   → `signupPharmacy()`. No `adminUsername` — the admin account's `users.username` is set to the
+   verified `contactEmail` server-side. Returns the normal `LoginResult`; the Pharmacy Code is
    `result.tenant.code`.
 
 Server-side order inside `signupPharmacy()` (**one transaction**): lock + check both verification
-rows → mark both consumed → `provisionTenant()` (tenant, shop, admin user, `TRIAL` license). Then,
-after commit: `authService.login()`, then the welcome email / WhatsApp (fire-and-forget).
+rows → mark both consumed → `provisionTenant()` (tenant, shop, admin user with `username = email`,
+`TRIAL` license). Then, after commit: `authService.loginWithEmail()` (email + password — no
+Pharmacy Code/username needed, since the tenant resolves from the matched user row), then the
+welcome email / WhatsApp (fire-and-forget).
 
 ## Business rules and behaviour
 
@@ -100,7 +106,10 @@ after commit: `authService.login()`, then the welcome email / WhatsApp (fire-and
   works. Delivery failures are logged, never shown to the caller.
 - **The already-registered check is independent of that gate.** `sendSignupCode()` looks the email/phone
   up in `users` first and returns `409` before any code is created, whether notifications are on or off.
-- **Welcome message:** after commit, email (and WhatsApp if a welcome template is set) carries the Pharmacy Code and the **username**, and says to sign in with the password the owner created. **The password is never sent** — the app only stores its hash; recovery is a future reset flow, not an emailed password.
+- **Welcome message:** after commit, email (and WhatsApp if a welcome template is set) tells the
+  owner to sign in with their email and the password they created, and names the Pharmacy Code
+  for support reference only — not needed to sign in. **The password is never sent** — the app
+  only stores its hash; recovery is the existing forgot-password flow (see [Login](login.md)).
 - **Trial is always exactly 14 days** from `license_plans.TRIAL.duration_days`, never client-supplied.
 
 ## Edge cases

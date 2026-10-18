@@ -49,7 +49,7 @@ never the tenant summary.
 
 ## UI structure
 
-Back button, pharmacy name, Pharmacy Code, Status line, an error line, then a tab row: **Overview**,
+Back button, pharmacy name, Pharmacy Code, then Contact, Email, and Phone (blank values render as "—"), a Status line, an error line, then a tab row: **Overview**,
 **Users**, **Sales**, **Purchase Invoices**, **Activity**. All inline-styled, no CSS framework, no
 router — tab selection is local `useState`, not a URL or `AdminView` change.
 

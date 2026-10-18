@@ -4,6 +4,9 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { AuthService, normalizeTenantCode } from '@retail-pos/domain-core';
 import {
   checkSignupAvailabilitySchema,
+  emailLoginSchema,
+  forgotConfirmSchema,
+  forgotContactSchema,
   loginSchema,
   sendSignupCodeSchema,
   signupTenantSchema,
@@ -34,9 +37,15 @@ import { signupPharmacy } from '../application/signup.service.js';
 import {
   SEND_CODE_MESSAGE,
   checkSignupAvailability,
+  normalizeTarget,
   sendSignupCode,
   verifySignupCode,
 } from '../application/signup-verification.service.js';
+import {
+  confirmForgotPassword,
+  lookupForgotContact,
+  sendForgotCode,
+} from '../application/password-reset.service.js';
 import { buildSignupNotifier } from '../application/platform-notification-settings.service.js';
 import type { ServerConfig } from '../config/index.js';
 import { AppError } from '../shared/errors/app-error.js';
@@ -138,6 +147,50 @@ export async function registerAuthRoutes(
   // NAT'd IP. Normalised exactly as the lookup will: tenant codes trimmed + upper-cased, and
   // MySQL's case-/trailing-space-insensitive collation treats "Admin" and "admin " as one user.
   app.post('/v1/auth/login', async (request, reply) => {
+    // Email-first (self-signed-up owners, no Pharmacy Code): tried first because its
+    // schema requires `email`, which the legacy body never sends. Falls through to the
+    // legacy Pharmacy Code + Username path for every existing/legacy account.
+    const emailAttempt = emailLoginSchema.safeParse(request.body);
+
+    if (emailAttempt.success) {
+      const email = normalizeTarget('email', emailAttempt.data.email);
+      const limiterKey = LoginFailureLimiter.key(request.ip, '', email);
+      if (!loginLimiter.acquire(limiterKey)) {
+        reply.header('Retry-After', String(loginLimiter.retryAfterSeconds(limiterKey)));
+        throw new AppError('TOO_MANY_ATTEMPTS', 'Too many login attempts. Please wait before trying again.', 429);
+      }
+
+      const result = await authService
+        .loginWithEmail({
+          email,
+          password: emailAttempt.data.password,
+          verifyPassword,
+          burnPasswordCheck,
+        })
+        .catch((error: unknown) => {
+          const code = error instanceof Error && 'code' in error ? (error as { code?: unknown }).code : undefined;
+          if (code !== 'UNAUTHORIZED') loginLimiter.refund(limiterKey);
+          request.log.warn(
+            { event: 'LOGIN_FAILED', email: safeLogField(email), ip: request.ip, code: typeof code === 'string' ? code : undefined },
+            'login_failed',
+          );
+          throw error;
+        });
+      loginLimiter.reset(limiterKey);
+
+      await writeAuditLog(db.db, {
+        shopId: result.shop.id,
+        userId: result.user.id,
+        action: 'LOGIN_SUCCESS',
+        entityType: 'session',
+        entityId: null,
+        metadata: { username: result.user.username },
+      });
+
+      reply.status(200).send({ success: true, data: result, requestId: request.id });
+      return;
+    }
+
     const body = loginSchema.parse(request.body);
     const tenantCode = normalizeTenantCode(
       body.tenantCode && body.tenantCode.trim() !== '' ? body.tenantCode : DEFAULT_TENANT_CODE,
@@ -260,6 +313,44 @@ export async function registerAuthRoutes(
     },
   );
 
+  // Public. `{ found }` is the only answer — the username is not returned until a code
+  // is confirmed. Zero matches and a shared phone (more than one active user) are both
+  // `found: false`, so the reset option stays hidden.
+  app.post(
+    '/v1/auth/forgot/lookup',
+    { config: { rateLimit: codeRouteRateLimit(20) } },
+    async (request, reply) => {
+      const body = forgotContactSchema.parse(request.body);
+      const data = await lookupForgotContact(db.db, body.contact);
+      reply.status(200).send({ success: true, data, requestId: request.id });
+    },
+  );
+
+  app.post(
+    '/v1/auth/forgot/send-code',
+    { config: { rateLimit: codeRouteRateLimit(10) } },
+    async (request, reply) => {
+      const body = forgotContactSchema.parse(request.body);
+      await sendForgotCode(db.pool, signupNotifier, { contact: body.contact });
+      reply.status(200).send({
+        success: true,
+        data: { sent: true, message: SEND_CODE_MESSAGE },
+        requestId: request.id,
+      });
+    },
+  );
+
+  // Sets the password and returns the username. Does not issue a session.
+  app.post(
+    '/v1/auth/forgot/confirm',
+    { config: { rateLimit: codeRouteRateLimit(10) } },
+    async (request, reply) => {
+      const body = forgotConfirmSchema.parse(request.body);
+      const data = await confirmForgotPassword(db.pool, db.db, body);
+      reply.status(200).send({ success: true, data, requestId: request.id });
+    },
+  );
+
   app.post(
     '/v1/auth/signup/verify-code',
     { config: { rateLimit: codeRouteRateLimit(30) } },
@@ -310,9 +401,9 @@ export async function registerAuthRoutes(
       const created = await signupPharmacy(db.pool, body, verifyOptions);
 
       // Log the new pharmacy straight in, same result shape as /v1/auth/login. After commit.
-      const result = await authService.login({
-        tenantCode: created.tenantCode,
-        username: body.adminUsername,
+      // The owner account logs in with email + password — no Pharmacy Code/username needed.
+      const result = await authService.loginWithEmail({
+        email: normalizeTarget('email', body.contactEmail),
         password: body.adminPassword,
         verifyPassword,
       });
@@ -322,7 +413,7 @@ export async function registerAuthRoutes(
       void signupNotifier
         .sendWelcome({
           ownerName: body.contactName,
-          adminUsername: body.adminUsername,
+          loginEmail: created.contactEmail ?? body.contactEmail,
           pharmacyName: body.displayName,
           tenantCode: created.tenantCode,
           email: created.contactEmail ?? body.contactEmail,
