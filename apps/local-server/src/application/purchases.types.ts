@@ -58,6 +58,9 @@ export interface PurchaseInvoiceItemRecord {
   cgstPaise: number;
   sgstPercent: number;
   sgstPaise: number;
+  igstPercent: number;
+  igstPaise: number;
+  sourceCells: Record<string, string> | null;
   totalPaise: number;
   productId: string | null;
   matchStatus: PurchaseMatchStatus;
@@ -145,6 +148,9 @@ export interface InsertInvoiceItemInput {
   cgstPaise: number;
   sgstPercent: number;
   sgstPaise: number;
+  igstPercent: number;
+  igstPaise: number;
+  sourceCells: Record<string, string> | null;
   totalPaise: number;
   productId: string | null;
   matchStatus: PurchaseMatchStatus;

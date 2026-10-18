@@ -68,6 +68,9 @@ type ItemRow = {
   cgst_paise: number;
   sgst_percent: number;
   sgst_paise: number;
+  igst_percent: number;
+  igst_paise: number;
+  source_cells: string | null;
   total_paise: number;
   product_id: string | null;
   match_status: PurchaseMatchStatus;
@@ -637,9 +640,10 @@ async function insertItemRows(db: DbClient, items: InsertInvoiceItemInput[]): Pr
         id, invoice_id, s_no, hsn_code, product_name, batch_no, exp_date,
         mrp_paise, sale_rate_paise, purchase_cost_paise, quantity,
         amount_paise, taxable_paise, cgst_percent, cgst_paise, sgst_percent, sgst_paise,
+        igst_percent, igst_paise, source_cells,
         total_paise, product_id, match_status, parse_status,
         free_qty, scheme, scheme_percent, discount_percent, barcode_value, is_manual
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       item.id,
       item.invoiceId,
       item.sNo,
@@ -657,6 +661,9 @@ async function insertItemRows(db: DbClient, items: InsertInvoiceItemInput[]): Pr
       item.cgstPaise,
       item.sgstPercent,
       item.sgstPaise,
+      item.igstPercent,
+      item.igstPaise,
+      item.sourceCells ? JSON.stringify(item.sourceCells) : null,
       item.totalPaise,
       item.productId,
       item.matchStatus,
@@ -710,6 +717,21 @@ function mapInvoice(row: InvoiceRow): PurchaseInvoiceRecord {
   };
 }
 
+function parseSourceCells(value: string | null): Record<string, string> | null {
+  if (!value) return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const cells: Record<string, string> = {};
+    for (const [key, cell] of Object.entries(parsed)) {
+      if (typeof cell === 'string') cells[key] = cell;
+    }
+    return cells;
+  } catch {
+    return null;
+  }
+}
+
 function mapItem(row: ItemRow): PurchaseInvoiceItemRecord {
   return {
     id: row.id,
@@ -738,6 +760,9 @@ function mapItem(row: ItemRow): PurchaseInvoiceItemRecord {
     cgstPaise: Number(row.cgst_paise),
     sgstPercent: Number(row.sgst_percent),
     sgstPaise: Number(row.sgst_paise),
+    igstPercent: Number(row.igst_percent ?? 0),
+    igstPaise: Number(row.igst_paise ?? 0),
+    sourceCells: parseSourceCells(row.source_cells),
     totalPaise: Number(row.total_paise),
     productId: row.product_id,
     matchStatus: row.match_status,

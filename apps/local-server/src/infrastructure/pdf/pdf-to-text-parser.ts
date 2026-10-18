@@ -16,7 +16,11 @@ export interface ParsedInvoiceItem {
   cgstPaise: number;
   sgstPercent: number;
   sgstPaise: number;
+  igstPercent: number;
+  igstPaise: number;
   totalPaise: number;
+  /** Printed cell text, rupees as on the PDF. Null when the row could not be split. */
+  sourceCells: Record<string, string> | null;
   parseStatus: 'OK' | 'REVIEW_REQUIRED';
 }
 
@@ -36,6 +40,7 @@ const ROW_START = /^(\d{1,4})\s+(\d{4,12})\s+(.*)$/;
 const HSN_EXPECTED = /^\d{5,9}$/;
 const EXPIRY = /(\d{2})-(\d{2})-(\d{4})/;
 const GSTIN = /\d{2}[A-Z]{5}\d{4}[A-Z][A-Z0-9]Z[A-Z0-9]/g;
+const LABELED_BILL_NO = /(?:bill|invoice)\s*(?:no\.?|number|#)\s*[:.\-]?\s*([A-Z0-9][A-Z0-9/\-]{2,})/i;
 const BILL_NO = /\b(CP\/\d{2}-\d{2}\/\d+)\b/i;
 const NUMERIC = /^-?\d+(?:\.\d+)?$/;
 const TABLE_HEADER = /s\s*no/i;
@@ -60,8 +65,8 @@ function isDecimalToken(token: string): boolean {
   return isNumericOnlyToken(token) && token.replace(/,/g, '').includes('.');
 }
 
-/** Number of table columns the extractor reconstructs, per HEADER_LABEL_COLUMNS. */
-const COLUMN_COUNT = 15;
+/** Number of table columns the Credence extractor reconstructs. An IGST bill has 13. */
+const CGST_COLUMN_COUNT = 15;
 
 function isoDateFromDdMmYyyy(day: string, month: string, year: string): string | null {
   const d = Number(day);
@@ -159,7 +164,7 @@ function extractHeader(text: string): Pick<
   'billNo' | 'billDate' | 'supplierName' | 'supplierGst' | 'buyerGst' | 'grandTotalPaise'
 > {
   const gstins = text.match(GSTIN) ?? [];
-  const billMatch = text.match(BILL_NO) ?? text.match(/invoice\s*(?:no\.?|number|#)\s*[:.\-]?\s*([A-Z0-9][A-Z0-9\/\-]{3,})/i);
+  const billMatch = text.match(LABELED_BILL_NO) ?? text.match(BILL_NO);
   const numericDateMatch =
     text.match(/(?:bill|invoice|dated?)\s*(?:date)?\s*[:.\-]?\s*(\d{1,2})-(\d{1,2})-(\d{4})/i) ??
     text.match(/\b(\d{1,2})-(\d{1,2})-(\d{4})\b/);
@@ -182,14 +187,53 @@ function extractHeader(text: string): Pick<
     ? rupeesToPaise(Number(grandMatch[1]!.replace(/,/g, '')))
     : extractFooterTotal(text);
 
+  const buyerLabeled = text.match(/buyer\s*gstin\s*[:\-]?\s*(\d{2}[A-Z]{5}\d{4}[A-Z][A-Z0-9]Z[A-Z0-9])/i);
+  const supplierGst = gstins.find((gstin) => gstin !== buyerLabeled?.[1]) ?? gstins[0] ?? '';
+  const buyerGst = buyerLabeled?.[1] ?? gstins.find((gstin) => gstin !== supplierGst) ?? '';
+
   return {
     billNo: (billMatch?.[1] ?? '').trim().toUpperCase(),
     billDate,
-    supplierName: 'Credence Pharma',
-    supplierGst: gstins[0] ?? '',
-    buyerGst: gstins[1] ?? '',
+    supplierName: extractSupplierName(text),
+    supplierGst,
+    buyerGst,
     grandTotalPaise,
   };
+}
+
+/** First company-like line above "Bill To", or the first lines of the page.
+ *  Credence keeps the name the existing bills already use. */
+function extractSupplierName(text: string): string {
+  const labeled = text.match(/(?:seller|supplier)\s*[:\-]\s*([^\n]{3,80})/i);
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
+  const billTo = lines.findIndex((line) => /^bill to\b/i.test(line));
+  const head = billTo > 0 ? lines.slice(0, billTo) : lines.slice(0, 6);
+  const candidate = (labeled?.[1] ?? head.find((line) => looksLikeSupplierLine(line)) ?? '').trim();
+  if (/credence pharma/i.test(candidate)) return 'Credence Pharma';
+  return candidate;
+}
+
+function looksLikeSupplierLine(line: string): boolean {
+  if (line.length < 3 || line.length > 80) return false;
+  if (!/[A-Za-z]/.test(line)) return false;
+  return !/gstin|invoice|bill no|bill date|^date\b|phone|email|dated|s no|hsn/i.test(line);
+}
+
+function sourceFromCells(cells: string[], tax: 'cgst' | 'igst'): Record<string, string> {
+  const [sNo = '', hsn = '', product = '', batch = '', exp = '', mrp = '', rate = '', qty = '', amount = '', taxable = ''] = cells;
+  const base: Record<string, string> = { sNo, hsn, product, batch, exp, mrp, rate, qty, amount, taxable };
+  if (tax === 'igst') {
+    base.igstPercent = cells[10] ?? '';
+    base.igstAmount = cells[11] ?? '';
+    base.total = cells[12] ?? '';
+  } else {
+    base.cgstPercent = cells[10] ?? '';
+    base.cgstAmount = cells[11] ?? '';
+    base.sgstPercent = cells[12] ?? '';
+    base.sgstAmount = cells[13] ?? '';
+    base.total = cells[14] ?? '';
+  }
+  return base;
 }
 
 function reviewItem(rawLine: string, partial: Partial<ParsedInvoiceItem>): ParsedInvoiceItem {
@@ -209,6 +253,9 @@ function reviewItem(rawLine: string, partial: Partial<ParsedInvoiceItem>): Parse
     cgstPaise: 0,
     sgstPercent: 0,
     sgstPaise: 0,
+    igstPercent: 0,
+    igstPaise: 0,
+    sourceCells: null,
     totalPaise: 0,
     parseStatus: 'REVIEW_REQUIRED',
     ...partial,
@@ -244,30 +291,51 @@ function parseColumnRow(cells: string[]): ParsedInvoiceItem {
   const base = { sNo, hsnCode, productName, batchNo, expDate };
 
   const numericTokens = trimmed.slice(5).map(parseNumericToken);
-  if (!productName || numericTokens.length !== COLUMN_COUNT - 5 || numericTokens.some((v) => v === null)) {
+  const igstLayout = trimmed.length === 13;
+  const expectedNumbers = igstLayout ? 8 : 10;
+  if (!productName || numericTokens.length !== expectedNumbers || numericTokens.some((v) => v === null)) {
     return review(base);
   }
 
-  const [mrp, saleRate, qty, amount, taxable, cgstPct, cgstAmt, sgstPct, sgstAmt, total] =
-    numericTokens as number[];
-  if (!Number.isInteger(qty!) || qty! <= 0) return review(base);
+  const saleRatePaise = rupeesToPaise(numericTokens[1]!);
+  const quantity = numericTokens[2]!;
+  if (!Number.isInteger(quantity) || quantity <= 0) return review(base);
 
-  const saleRatePaise = rupeesToPaise(saleRate!);
-  return {
+  const priced = {
     ...base,
-    mrpPaise: rupeesToPaise(mrp!),
+    mrpPaise: rupeesToPaise(numericTokens[0]!),
     saleRatePaise,
     purchaseCostPaise: saleRatePaise,
-    quantity: qty!,
-    amountPaise: rupeesToPaise(amount!),
-    taxablePaise: rupeesToPaise(taxable!),
-    cgstPercent: cgstPct!,
-    cgstPaise: rupeesToPaise(cgstAmt!),
-    sgstPercent: sgstPct!,
-    sgstPaise: rupeesToPaise(sgstAmt!),
-    totalPaise: rupeesToPaise(total!),
+    quantity,
+    amountPaise: rupeesToPaise(numericTokens[3]!),
+    taxablePaise: rupeesToPaise(numericTokens[4]!),
+    totalPaise: rupeesToPaise(numericTokens.at(-1)!),
     parseStatus:
-      HSN_EXPECTED.test(hsnCode) && Boolean(batchNo) && expDate !== '' ? 'OK' : 'REVIEW_REQUIRED',
+      HSN_EXPECTED.test(hsnCode) && Boolean(batchNo) && expDate !== '' ? 'OK' as const : 'REVIEW_REQUIRED' as const,
+  };
+
+  if (igstLayout) {
+    return {
+      ...priced,
+      cgstPercent: 0,
+      cgstPaise: 0,
+      sgstPercent: 0,
+      sgstPaise: 0,
+      igstPercent: numericTokens[5]!,
+      igstPaise: rupeesToPaise(numericTokens[6]!),
+      sourceCells: sourceFromCells(trimmed, 'igst'),
+    };
+  }
+
+  return {
+    ...priced,
+    cgstPercent: numericTokens[5]!,
+    cgstPaise: rupeesToPaise(numericTokens[6]!),
+    sgstPercent: numericTokens[7]!,
+    sgstPaise: rupeesToPaise(numericTokens[8]!),
+    igstPercent: 0,
+    igstPaise: 0,
+    sourceCells: sourceFromCells(trimmed, 'cgst'),
   };
 }
 
@@ -316,11 +384,19 @@ function parseItemRow(rawLine: string): ParsedInvoiceItem {
     expDate,
   };
 
-  if (!productName || numericTokens.length !== 10) {
+  if (!productName || (numericTokens.length !== 10 && numericTokens.length !== 8)) {
     return review(base);
   }
 
-  const [mrp, saleRate, qty, amount, taxable, cgstPct, cgstAmt, sgstPct, sgstAmt, total] = numericTokens;
+  const igstLayout = numericTokens.length === 8;
+  const [mrp, saleRate, qty, amount, taxable] = numericTokens;
+  const cgstPct = igstLayout ? 0 : numericTokens[5];
+  const cgstAmt = igstLayout ? 0 : numericTokens[6];
+  const sgstPct = igstLayout ? 0 : numericTokens[7];
+  const sgstAmt = igstLayout ? 0 : numericTokens[8];
+  const igstPct = igstLayout ? numericTokens[5] : 0;
+  const igstAmt = igstLayout ? numericTokens[6] : 0;
+  const total = numericTokens.at(-1);
   if (
     mrp == null ||
     saleRate == null ||
@@ -331,6 +407,8 @@ function parseItemRow(rawLine: string): ParsedInvoiceItem {
     cgstAmt == null ||
     sgstPct == null ||
     sgstAmt == null ||
+    igstPct == null ||
+    igstAmt == null ||
     total == null
   ) {
     return review(base);
@@ -355,6 +433,25 @@ function parseItemRow(rawLine: string): ParsedInvoiceItem {
     cgstPaise: rupeesToPaise(cgstAmt),
     sgstPercent: sgstPct,
     sgstPaise: rupeesToPaise(sgstAmt),
+    igstPercent: igstPct,
+    igstPaise: rupeesToPaise(igstAmt),
+    sourceCells: {
+      product: productName,
+      batch: batchNo,
+      exp: expDate,
+      mrp: String(mrp),
+      rate: String(saleRate),
+      qty: String(quantity),
+      ...(igstLayout
+        ? { igstPercent: String(igstPct), igstAmount: String(igstAmt) }
+        : {
+            cgstPercent: String(cgstPct),
+            cgstAmount: String(cgstAmt),
+            sgstPercent: String(sgstPct),
+            sgstAmount: String(sgstAmt),
+          }),
+      total: String(total),
+    },
     totalPaise: rupeesToPaise(total),
     parseStatus: hsnOk && batchOk && expDateOk ? 'OK' : 'REVIEW_REQUIRED',
   };
@@ -393,7 +490,7 @@ export class PurchaseInvoicePdfParser {
 
     const items = rowChunks.map((chunk) => {
       const cells = chunk.split(TABLE_COLUMN_DELIMITER);
-      return cells.length === COLUMN_COUNT ? parseColumnRow(cells) : parseItemRow(chunk.replace(/\t/g, ' '));
+      return cells.length === CGST_COLUMN_COUNT || cells.length === 13 ? parseColumnRow(cells) : parseItemRow(chunk.replace(/\t/g, ' '));
     });
     const itemTotalSum = items.reduce((sum, item) => sum + item.totalPaise, 0);
     const validationWarnings: string[] = [];

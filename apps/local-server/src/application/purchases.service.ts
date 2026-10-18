@@ -4,6 +4,7 @@ import { DomainError } from '@retail-pos/domain-core';
 import type { ConfirmPurchaseUploadInput, UpdatePurchaseInvoiceItemsInput } from '@retail-pos/shared-validation';
 import { PurchaseInvoicePdfParser } from '../infrastructure/pdf/pdf-to-text-parser.js';
 import { extractPdfText } from '../infrastructure/pdf/extract-pdf-text.js';
+import { fillHeaderFromOcr } from '../infrastructure/pdf/ocr-header.js';
 import { PurchasesRepository } from '../infrastructure/database/repositories/purchases.repository.js';
 import { groupProductsByNormalizedName, normalizeProductName } from './purchases-matching.js';
 import type {
@@ -81,6 +82,14 @@ function isPdf(fileName: string, mimeType: string): boolean {
   return mimeType === 'application/pdf' || fileName.toLowerCase().endsWith('.pdf');
 }
 
+/** A header value the PDF actually contained must match the review screen.
+ *  A blank parse means the user typed it, so the typed value is accepted. */
+function headerAgrees(parsedValue: string, submittedValue: string): boolean {
+  const parsed = parsedValue.trim();
+  if (!parsed) return true;
+  return parsed.toUpperCase() === submittedValue.trim().toUpperCase();
+}
+
 function matchSummary(items: Array<{ matchStatus: PurchaseMatchStatus }>) {
   return {
     matched: items.filter((item) => item.matchStatus === 'MATCHED').length,
@@ -110,21 +119,23 @@ export class PurchasesService {
     buffer: Buffer;
   }): Promise<PurchaseInvoiceView> {
     const parsed = await this.readPdf(input);
-    const supplierName = (parsed.supplierName || 'Credence Pharma').trim();
+    const supplierName = parsed.supplierName.trim();
     const billNo = parsed.billNo.trim();
-    if (!billNo || !parsed.billDate || parsed.items.length === 0) {
+    if (parsed.items.length === 0) {
       throw new DomainError(
         'VALIDATION_ERROR',
         parsed.validationWarnings.join(' ') || 'Invoice could not be parsed',
       );
     }
 
-    const existing = await this.repo.findBySupplierAndBill(input.shopId, supplierName, billNo);
-    if (existing) {
-      throw new DomainError(
-        'CONFLICT',
-        `Invoice ${billNo} was already imported on ${formatImportedOn(existing.createdAt)}.`,
-      );
+    if (billNo && supplierName) {
+      const existing = await this.repo.findBySupplierAndBill(input.shopId, supplierName, billNo);
+      if (existing) {
+        throw new DomainError(
+          'CONFLICT',
+          `Invoice ${billNo} was already imported on ${formatImportedOn(existing.createdAt)}.`,
+        );
+      }
     }
 
     const now = new Date().toISOString();
@@ -161,6 +172,9 @@ export class PurchasesService {
         cgstPaise: item.cgstPaise,
         sgstPercent: item.sgstPercent,
         sgstPaise: item.sgstPaise,
+        igstPercent: item.igstPercent,
+        igstPaise: item.igstPaise,
+        sourceCells: item.sourceCells,
         totalPaise: item.totalPaise,
         productId,
         matchStatus: uniqueMatch ? 'MATCHED' : 'UNMATCHED',
@@ -227,9 +241,19 @@ export class PurchasesService {
     body: ConfirmPurchaseUploadInput;
   }): Promise<ConfirmSummary & { importId: string }> {
     const parsed = await this.readPdf(input);
-    const supplierName = (parsed.supplierName || 'Credence Pharma').trim();
+    const parsedSupplier = parsed.supplierName.trim();
     const submitted = input.body.invoice;
-    if (!parsed.billNo.trim() || parsed.billNo.trim() !== submitted.billNo || supplierName !== submitted.supplierName) {
+    const supplierName = parsedSupplier || submitted.supplierName.trim();
+    if (!headerAgrees(parsed.billNo, submitted.billNo)) {
+      throw new DomainError('VALIDATION_ERROR', 'This PDF is not the invoice you reviewed.');
+    }
+    if (!headerAgrees(parsed.billDate, submitted.billDate)) {
+      throw new DomainError('VALIDATION_ERROR', 'This PDF is not the invoice you reviewed.');
+    }
+    if (parsedSupplier && parsedSupplier !== submitted.supplierName.trim()) {
+      throw new DomainError('VALIDATION_ERROR', 'This PDF is not the invoice you reviewed.');
+    }
+    if (parsed.grandTotalPaise > 0 && parsed.grandTotalPaise !== submitted.grandTotalPaise) {
       throw new DomainError('VALIDATION_ERROR', 'This PDF is not the invoice you reviewed.');
     }
     // Every parsed line must still be present (no silently dropped row), but extra sNo values
@@ -300,6 +324,7 @@ export class PurchasesService {
         }
       }
 
+      const fromPdf = parsed.items.find((row) => row.sNo === item.sNo);
       return {
         id,
         invoiceId,
@@ -318,6 +343,9 @@ export class PurchasesService {
         cgstPaise: item.cgstPaise,
         sgstPercent: item.sgstPercent,
         sgstPaise: item.sgstPaise,
+        igstPercent: fromPdf?.igstPercent ?? 0,
+        igstPaise: fromPdf?.igstPaise ?? 0,
+        sourceCells: fromPdf?.sourceCells ?? null,
         totalPaise: item.totalPaise,
         productId,
         matchStatus,
@@ -383,6 +411,9 @@ export class PurchasesService {
           cgstPaise: item.cgstPaise,
           sgstPercent: item.sgstPercent,
           sgstPaise: item.sgstPaise,
+          igstPercent: item.igstPercent,
+          igstPaise: item.igstPaise,
+          sourceCells: item.sourceCells,
           totalPaise: item.totalPaise,
           productId: item.productId,
           matchStatus: item.matchStatus,
@@ -455,7 +486,7 @@ export class PurchasesService {
     } catch {
       throw new DomainError('VALIDATION_ERROR', 'Could not read PDF text. Use a text-based invoice, not a scanned image.');
     }
-    return PurchaseInvoicePdfParser.parse(text);
+    return fillHeaderFromOcr(input.buffer, PurchaseInvoicePdfParser.parse(text));
   }
 
   private allocateFilePath(fileName: string): string {
@@ -634,6 +665,9 @@ export class PurchasesService {
           cgstPaise: 0,
           sgstPercent: item.sgstPercent,
           sgstPaise: 0,
+          igstPercent: 0,
+          igstPaise: 0,
+          sourceCells: null,
           totalPaise: 0,
           productId,
           matchStatus: item.matchStatus,

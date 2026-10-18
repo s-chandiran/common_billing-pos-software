@@ -245,4 +245,28 @@ describe('PurchaseInvoicePdfParser', () => {
     expect(parsed.items[1]?.hsnCode).toBe('3004909901');
     expect(parsed.items[1]?.productName).toMatch(/Ten Digit HSN/i);
   });
+
+  it('reads a Bill No that is not a Credence number, and an IGST line', () => {
+    const text = [
+      'GENERIC AADHAAR',
+      'Bill No: GAR/26-27/4527',
+      'DATE 13-Oct-2026',
+      'Bill To:',
+      'Buyer GSTIN: 34BBVPT2438L1ZW',
+      'S No HSN Code Product Name Batch No. Exp. Date MRP (Pack) Rate Quantity Amount Taxable Amount IGST % IGST Amount Total',
+      '1 30049099 Ambroxol Hydrochloride UBL26278 30-05-2028 62.80 12.38 10 123.80 123.80 5.00 6.19 129.99',
+    ].join('\n');
+    const parsed = PurchaseInvoicePdfParser.parse(text);
+    expect(parsed.billNo).toBe('GAR/26-27/4527');
+    expect(parsed.billDate).toBe('2026-10-13');
+    expect(parsed.supplierName).toBe('GENERIC AADHAAR');
+    expect(parsed.buyerGst).toBe('34BBVPT2438L1ZW');
+    expect(parsed.items).toHaveLength(1);
+    expect(parsed.items[0]?.batchNo).toBe('UBL26278');
+    expect(parsed.items[0]?.quantity).toBe(10);
+    expect(parsed.items[0]?.igstPercent).toBe(5);
+    expect(parsed.items[0]?.igstPaise).toBe(619);
+    expect(parsed.items[0]?.cgstPaise).toBe(0);
+    expect(parsed.items[0]?.totalPaise).toBe(12999);
+  });
 });

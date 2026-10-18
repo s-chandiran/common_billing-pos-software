@@ -252,6 +252,67 @@ function rowReady(item: PurchaseInvoiceItemView): boolean {
   );
 }
 
+function rupeesInputToPaise(value: string): number {
+  const amount = Number(value);
+  if (!Number.isFinite(amount) || amount <= 0) return 0;
+  return Math.round(amount * 100);
+}
+
+function HeaderFields({
+  billNo,
+  billDate,
+  supplierName,
+  grandTotalPaise,
+  lockedBillNo,
+  lockedBillDate,
+  lockedSupplier,
+  lockedTotal,
+  onBillNo,
+  onBillDate,
+  onSupplier,
+  onGrandTotal,
+  typedGrandTotal,
+}: {
+  billNo: string;
+  billDate: string;
+  supplierName: string;
+  grandTotalPaise: number;
+  lockedBillNo: boolean;
+  lockedBillDate: boolean;
+  lockedSupplier: boolean;
+  lockedTotal: boolean;
+  onBillNo: (value: string) => void;
+  onBillDate: (value: string) => void;
+  onSupplier: (value: string) => void;
+  onGrandTotal: (value: string) => void;
+  typedGrandTotal: string;
+}) {
+  return (
+    <div className="review-header-fields">
+      <label>
+        Bill number
+        <input value={billNo} disabled={lockedBillNo} onChange={(e) => onBillNo(e.target.value)} />
+      </label>
+      <label>
+        Bill date
+        <input type="date" value={billDate} disabled={lockedBillDate} onChange={(e) => onBillDate(e.target.value)} />
+      </label>
+      <label>
+        Supplier name
+        <input value={supplierName} disabled={lockedSupplier} onChange={(e) => onSupplier(e.target.value)} />
+      </label>
+      <label>
+        Grand total (₹)
+        {lockedTotal ? (
+          <input value={(grandTotalPaise / 100).toFixed(2)} disabled />
+        ) : (
+          <input value={typedGrandTotal} inputMode="decimal" onChange={(e) => onGrandTotal(e.target.value)} />
+        )}
+      </label>
+    </div>
+  );
+}
+
 export function PurchaseImportReviewPage({
   pending,
   savedImportId,
@@ -267,6 +328,10 @@ export function PurchaseImportReviewPage({
   const seenPendingId = useRef(pending?.view.invoice.id ?? null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [typedBillNo, setTypedBillNo] = useState('');
+  const [typedBillDate, setTypedBillDate] = useState('');
+  const [typedSupplier, setTypedSupplier] = useState('');
+  const [typedGrandTotal, setTypedGrandTotal] = useState('');
   const [status, setStatus] = useState<string | null>(null);
   const [page, setPage] = useState(0);
   // One row is editable at a time; every other row is read-only text.
@@ -546,11 +611,25 @@ export function PurchaseImportReviewPage({
     [items],
   );
 
+  const headerBillNo = view?.invoice.billNo || typedBillNo;
+  const headerBillDate = view?.invoice.billDate || typedBillDate;
+  const headerSupplier = view?.invoice.supplierName || typedSupplier;
+  const headerGrandTotalPaise =
+    view && view.invoice.grandTotalPaise > 0
+      ? view.invoice.grandTotalPaise
+      : rupeesInputToPaise(typedGrandTotal);
+  const headerReady =
+    headerBillNo.trim().length > 0 &&
+    /^\d{4}-\d{2}-\d{2}$/.test(headerBillDate.trim()) &&
+    headerSupplier.trim().length > 0 &&
+    headerGrandTotalPaise > 0;
+
   const canConfirm =
     view?.invoice.status === 'REVIEW' &&
     blockers.review === 0 &&
     blockers.unresolvedMatch === 0 &&
-    items.every(rowReady);
+    items.every(rowReady) &&
+    headerReady;
 
   // The 4 catalog-snapshot columns (SKU/Pack/GST %/Pharmacy) are only ever
   // filled once matching to an existing product ships; until then every row
@@ -648,12 +727,12 @@ export function PurchaseImportReviewPage({
       if (pending) {
         const summary = await confirmUploadedPurchase(token, pending.file, {
           invoice: {
-            billNo: view.invoice.billNo,
-            billDate: view.invoice.billDate,
-            supplierName: view.invoice.supplierName,
+            billNo: headerBillNo,
+            billDate: headerBillDate,
+            supplierName: headerSupplier,
             supplierGst: view.invoice.supplierGst ?? null,
             buyerGst: view.invoice.buyerGst ?? null,
-            grandTotalPaise: view.invoice.grandTotalPaise,
+            grandTotalPaise: headerGrandTotalPaise,
             billDiscountPaise,
             netAmountPaise,
             validationWarnings: view.invoice.validationWarnings,
@@ -735,10 +814,21 @@ export function PurchaseImportReviewPage({
       <div className="dashboard-header">
         <div>
           <h2>Review import</h2>
-          <p className="muted">
-            {view.invoice.supplierName} · {view.invoice.billNo} · {view.invoice.billDate} ·{' '}
-            {formatPaise(view.invoice.grandTotalPaise)}
-          </p>
+          <HeaderFields
+            billNo={headerBillNo}
+            billDate={headerBillDate}
+            supplierName={headerSupplier}
+            grandTotalPaise={headerGrandTotalPaise}
+            lockedBillNo={Boolean(view.invoice.billNo)}
+            lockedBillDate={Boolean(view.invoice.billDate)}
+            lockedSupplier={Boolean(view.invoice.supplierName)}
+            lockedTotal={view.invoice.grandTotalPaise > 0}
+            onBillNo={setTypedBillNo}
+            onBillDate={setTypedBillDate}
+            onSupplier={setTypedSupplier}
+            onGrandTotal={setTypedGrandTotal}
+            typedGrandTotal={typedGrandTotal}
+          />
         </div>
         <div className="header-actions">
           <button type="button" className="ghost" onClick={onBack} disabled={saving}>

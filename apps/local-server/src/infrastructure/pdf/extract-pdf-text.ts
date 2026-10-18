@@ -37,21 +37,34 @@ interface PositionedItem {
  * distinct positioned text item though, so we rebuild spacing/columns from
  * item coordinates instead of trusting the flattened string.
  */
-const HEADER_LABEL_COLUMNS: string[][] = [
+const SHARED_HEADER_LABELS: string[][] = [
   ['S No'],
-  ['HSN', 'Code'],
+  ['HSN', 'Code', 'HSN Code'],
   ['Product Name'],
-  ['Batch No.'],
-  ['Exp.', 'Date'],
-  ['MRP', '(Pack)'],
+  ['Batch No.', 'Batch No'],
+  ['Exp.', 'Date', 'Exp. Date'],
+  ['MRP', '(Pack)', 'MRP (Pack)'],
   ['Sale', 'Rate'],
   ['Quantity'],
   ['Amount'],
   ['Taxable Amount'],
+];
+
+/** Credence-style bills: CGST and SGST are separate columns. */
+const HEADER_LABEL_COLUMNS: string[][] = [
+  ...SHARED_HEADER_LABELS,
   ['CGST %'],
   ['CGST Amount'],
   ['SGST %'],
   ['SGST Amount'],
+  ['Total'],
+];
+
+/** Interstate bills print one IGST pair instead of CGST+SGST. Product Name stays at index 2. */
+const IGST_HEADER_LABEL_COLUMNS: string[][] = [
+  ...SHARED_HEADER_LABELS,
+  ['IGST %'],
+  ['IGST Amount'],
   ['Total'],
 ];
 
@@ -69,18 +82,22 @@ const FOOTER_MARKER = /^(total|grand total|amount in words|gst summary|invoice t
  */
 export const TABLE_COLUMN_DELIMITER = '\t';
 
-function findColumnBoundaries(items: PositionedItem[]): number[] | null {
+function findColumnBoundaries(items: PositionedItem[], labels: string[][]): number[] | null {
   const sNoItem = items.find((it) => it.text === 'S No');
   if (!sNoItem) return null;
 
   const band = items.filter((it) => Math.abs(it.y - sNoItem.y) <= 15);
   const starts: number[] = [];
-  for (const labels of HEADER_LABEL_COLUMNS) {
-    const match = band.find((it) => labels.includes(it.text));
+  for (const group of labels) {
+    const match = band.find((it) => group.includes(it.text));
     if (!match) return null;
     starts.push(match.x);
   }
   return starts;
+}
+
+function resolveColumnBoundaries(items: PositionedItem[]): number[] | null {
+  return findColumnBoundaries(items, HEADER_LABEL_COLUMNS) ?? findColumnBoundaries(items, IGST_HEADER_LABEL_COLUMNS);
 }
 
 function assignColumn(x: number, boundaries: number[]): number {
@@ -228,7 +245,7 @@ async function renderPage(pageData: PdfPageData, state: { columnBoundaries: numb
     .filter((it) => it.text.trim().length > 0);
 
   if (!state.columnBoundaries) {
-    state.columnBoundaries = findColumnBoundaries(items);
+    state.columnBoundaries = resolveColumnBoundaries(items);
   }
   if (!state.columnBoundaries) {
     return joinItemsByLine(items).join('\n');

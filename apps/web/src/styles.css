@@ -2685,6 +2685,21 @@ button.ghost:active:not(:disabled) {
   max-width: 100%;
 }
 
+.purchase-review .review-header-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.purchase-review .review-header-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  min-width: 160px;
+}
+
 .purchase-review > * {
   min-width: 0;
   max-width: 100%;
