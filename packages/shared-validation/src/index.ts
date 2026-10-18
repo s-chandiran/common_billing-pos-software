@@ -44,6 +44,17 @@ export const loginSchema = z.object({
 
 export type LoginInput = z.infer<typeof loginSchema>;
 
+/** Email-first login (self-signed-up pharmacy owners): no Pharmacy Code, no username —
+ *  `users.email` is globally unique, so the email alone resolves the account and its
+ *  tenant. The legacy `loginSchema` above stays unchanged for existing accounts without
+ *  an email. `password` deliberately stays `min(1)`, same reasoning as `loginSchema`. */
+export const emailLoginSchema = z.object({
+  email: z.string().email().max(255),
+  password: z.string().min(1).max(200),
+});
+
+export type EmailLoginInput = z.infer<typeof emailLoginSchema>;
+
 export const createTenantSchema = z.object({
   tenantCode: tenantCodeSchema,
   displayName: z.string().min(1).max(255),
@@ -58,10 +69,12 @@ export type CreateTenantInput = z.infer<typeof createTenantSchema>;
 
 /** Self-service pharmacy signup. Email and phone are REQUIRED and must each have been
  *  verified with a one-time code (signup_verifications) — the server checks that, not
- *  this schema. There is no tenantCode: the system generates the Pharmacy Code. */
+ *  this schema. There is no tenantCode: the system generates the Pharmacy Code. There is
+ *  also no adminUsername: the admin account's `users.username` is server-derived from
+ *  the verified `contactEmail` (see signup.service.ts), since this account logs in with
+ *  email + password, not a separately-chosen username. */
 export const signupTenantSchema = z.object({
   displayName: z.string().min(1).max(255),
-  adminUsername: z.string().min(1).max(100),
   adminPassword: newPasswordSchema,
   contactName: z.string().min(1).max(255),
   contactPhone: z.string().min(1).max(32),
@@ -112,6 +125,23 @@ export const verifySignupCodeSchema = z.object({
   target: z.string().min(1).max(255),
   code: z.string().regex(/^\d{6}$/, 'Enter the 6-digit code'),
 });
+
+/** Self-service username/password recovery. One field: an email (contains @) or a phone.
+ *  The server decides which, normalises it, and looks it up. The response is only
+ *  whether a reset may be offered — never the username. */
+export const forgotContactSchema = z.object({
+  contact: z.string().trim().min(1).max(255),
+});
+
+export type ForgotContactInput = z.infer<typeof forgotContactSchema>;
+
+/** Proves the one-time code and sets a new password. Does not sign the person in. */
+export const forgotConfirmSchema = forgotContactSchema.extend({
+  code: z.string().regex(/^\d{6}$/, 'Enter the 6-digit code'),
+  newPassword: newPasswordSchema,
+});
+
+export type ForgotConfirmInput = z.infer<typeof forgotConfirmSchema>;
 
 export const setTenantActiveSchema = z.object({
   isActive: z.boolean(),

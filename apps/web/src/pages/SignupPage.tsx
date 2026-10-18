@@ -216,7 +216,6 @@ export function SignupPage({ onSignedUp, onBackToLogin }: SignupPageProps) {
   // enforces the real rule either way.
   const [verifyPhone, setVerifyPhone] = useState(false);
   const [displayName, setDisplayName] = useState('');
-  const [adminUsername, setAdminUsername] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [resetNonce, setResetNonce] = useState(0);
@@ -251,7 +250,6 @@ export function SignupPage({ onSignedUp, onBackToLogin }: SignupPageProps) {
     emailVerified &&
     phoneReady &&
     displayName.trim().length > 0 &&
-    adminUsername.trim().length > 0 &&
     password.length >= 8 &&
     confirmPassword.length > 0 &&
     passwordsMatch;
@@ -263,7 +261,6 @@ export function SignupPage({ onSignedUp, onBackToLogin }: SignupPageProps) {
     if (!phoneReady) return verifyPhone ? 'Verify your mobile number' : 'Enter your 10-digit mobile number';
     if (!emailVerified) return 'Verify your email first';
     if (displayName.trim().length === 0) return 'Enter your pharmacy name';
-    if (adminUsername.trim().length === 0) return 'Choose a username';
     if (password.length < 8) return 'Choose a password (8+ characters)';
     if (!passwordsMatch || confirmPassword.length === 0) return 'Passwords must match';
     return 'Create Account';
@@ -299,7 +296,6 @@ export function SignupPage({ onSignedUp, onBackToLogin }: SignupPageProps) {
     try {
       const result = await signup({
         displayName: displayName.trim(),
-        adminUsername: adminUsername.trim(),
         adminPassword: password,
         contactName: fullName.trim(),
         contactEmail: trimmedEmail,
@@ -354,7 +350,7 @@ export function SignupPage({ onSignedUp, onBackToLogin }: SignupPageProps) {
               <p>14-day free trial started</p>
             </div>
           </div>
-          <p className="signup-hint">Your Pharmacy Code — you need it, with your username and password, every time you sign in:</p>
+          <p className="signup-hint">Sign in with your email and the password you created. Your Pharmacy Code is for support reference only — you don't need it to sign in:</p>
           <div className="signup-code-display" aria-label="Pharmacy Code">
             {created.tenantCode}
           </div>
@@ -439,7 +435,6 @@ export function SignupPage({ onSignedUp, onBackToLogin }: SignupPageProps) {
 
         <fieldset className="signup-section">
           <legend className="signup-section-title">Shop details</legend>
-            <div className="signup-row-2">
             <div className="signup-field">
               <label className="signup-label" htmlFor="signup-pharmacy">
                 Shop name
@@ -452,20 +447,6 @@ export function SignupPage({ onSignedUp, onBackToLogin }: SignupPageProps) {
                 placeholder="e.g. City Care Pharmacy"
                 disabled={loading}
               />
-            </div>
-            <div className="signup-field">
-              <label className="signup-label" htmlFor="signup-username">
-                Shop username
-              </label>
-              <input
-                id="signup-username"
-                value={adminUsername}
-                onChange={(e) => setAdminUsername(e.target.value)}
-                autoComplete="username"
-                placeholder="Used to sign in"
-                disabled={loading}
-              />
-            </div>
             </div>
 
             <div className="signup-row-2">
@@ -513,7 +494,8 @@ export function SignupPage({ onSignedUp, onBackToLogin }: SignupPageProps) {
         </fieldset>
 
         <p className="signup-hint">
-          Your Pharmacy Code is generated for you after sign-up. We email it to you with your username — use the password you chose above.
+          You'll sign in with this email and the password you choose above. A Pharmacy Code is
+          also generated for you (for support reference only) and emailed to you.
         </p>
 
         {error ? <p className="error">{error}</p> : null}

@@ -81,7 +81,6 @@ describe.skipIf(!dbConfig)('signup verification', () => {
 
   const signupInput = (email: string, phone: string, extra: Partial<{ displayName: string }> = {}) => ({
     displayName: extra.displayName ?? 'Test Pharmacy',
-    adminUsername: 'owner',
     adminPassword: 'password123',
     contactName: 'Owner',
     contactEmail: email,

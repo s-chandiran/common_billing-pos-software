@@ -23,8 +23,10 @@ export type NotificationGate = (
 
 export interface WelcomeInput {
   ownerName: string;
-  /** The admin's login username. The password is never part of any message — the app only has its hash. */
-  adminUsername: string;
+  /** The admin's login identifier — the verified signup email, since the owner account logs in
+   *  with email + password, not a separately-chosen username. The password is never part of any
+   *  message — the app only has its hash. */
+  loginEmail: string;
   pharmacyName: string;
   tenantCode: string;
   email: string;
@@ -182,8 +184,8 @@ export function createSignupNotifier(
           await sendSmtpMail(providers.mail, {
             to: input.email,
             subject: `Welcome to ${SIGNUP_BRAND} — your Pharmacy Code is ${input.tenantCode}`,
-            text: `Hi ${input.ownerName},\n\n${input.pharmacyName} is ready.\n\nPharmacy Code: ${input.tenantCode}\nUsername: ${input.adminUsername}\n\nSign in with the Pharmacy Code, this username and the password you created when you signed up. We never email your password. Keep the Pharmacy Code safe.\n`,
-            html: `<p>Hi ${escapeHtml(input.ownerName)},</p><p><strong>${name}</strong> is ready.</p><p>Pharmacy Code: <strong style="font-size:20px;letter-spacing:2px">${code}</strong><br>Username: <strong>${escapeHtml(input.adminUsername)}</strong></p><p>Sign in with the Pharmacy Code, this username and the password you created when you signed up. We never email your password. Keep the Pharmacy Code safe.</p>`,
+            text: `Hi ${input.ownerName},\n\n${input.pharmacyName} is ready.\n\nSign in with this email (${input.loginEmail}) and the password you created when you signed up. We never email your password.\n\nPharmacy Code: ${input.tenantCode} (for support reference only — not needed to sign in).\n`,
+            html: `<p>Hi ${escapeHtml(input.ownerName)},</p><p><strong>${name}</strong> is ready.</p><p>Sign in with this email (<strong>${escapeHtml(input.loginEmail)}</strong>) and the password you created when you signed up. We never email your password.</p><p>Pharmacy Code: <strong style="font-size:20px;letter-spacing:2px">${code}</strong> <em>(for support reference only — not needed to sign in)</em></p>`,
           });
         } catch (error) {
           log.error(

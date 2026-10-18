@@ -35,6 +35,11 @@ export interface UserRepository {
    *  tenant's shops). Throws if more than one shop in the tenant has a user
    *  with this username — see AMBIGUOUS_USER_SHOP in auth.service.ts. */
   findByUsernameInTenant(tenantId: string, username: string): Promise<AuthUser | null>;
+  /** Looks up an active user by email across every tenant. `users.email` is globally
+   *  unique (migration 027), so this never needs the AMBIGUOUS_USER_SHOP guard that
+   *  findByUsernameInTenant has. `email` must already be normalized (trimmed/lowercased)
+   *  by the caller — see normalizeTarget() in signup-verification.service.ts. */
+  findByEmailGlobal(email: string): Promise<AuthUser | null>;
   findById(id: string): Promise<AuthUser | null>;
   getPasswordHash(userId: string): Promise<string | null>;
 }

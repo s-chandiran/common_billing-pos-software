@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { login } from '../api/pos-api.js';
+import { confirmForgotPassword, login, loginWithEmail, lookupForgotContact, sendForgotCode } from '../api/pos-api.js';
 import { ApiError } from '../api/client.js';
 import { saveSession } from '../lib/session.js';
 
@@ -13,34 +13,57 @@ interface LoginPageProps {
 
 export function LoginPage({ onLoggedIn, onSignUp, sessionExpired = false }: LoginPageProps) {
   // Never prefill credentials outside a dev build: these strings ship inside the
-  // production bundle, and the seeded account they name exists on every install.
-  // import.meta.env.DEV is false in anything Vite builds for production.
-  const [tenantCode, setTenantCode] = useState('');
-  const [username, setUsername] = useState(import.meta.env.DEV ? 'admin' : '');
-  const [password, setPassword] = useState(import.meta.env.DEV ? 'admin123' : '');
+  // production bundle. The seeded `admin` account has no email, so the convenience
+  // prefill lives on the legacy (Pharmacy Code + Username) form below, not here.
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  // Legacy sign-in (Pharmacy Code + Username + Password) — collapsed by default. Existing
+  // accounts created before email-based login (seeded admin/vendor-admin, any pharmacy that
+  // signed up earlier) have no email on file and must keep using this path.
+  const [legacyOpen, setLegacyOpen] = useState(false);
+  const [tenantCode, setTenantCode] = useState('');
+  const [username, setUsername] = useState(import.meta.env.DEV ? 'admin' : '');
+  const [legacyPassword, setLegacyPassword] = useState(import.meta.env.DEV ? 'admin123' : '');
+  const [legacyError, setLegacyError] = useState<string | null>(null);
+  const [legacyLoading, setLegacyLoading] = useState(false);
+
+  const [forgotOpen, setForgotOpen] = useState(false);
+  const [contact, setContact] = useState('');
+  const [found, setFound] = useState<boolean | null>(null);
+  const [codeSent, setCodeSent] = useState(false);
+  const [sentMessage, setSentMessage] = useState<string | null>(null);
+  const [code, setCode] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [recovered, setRecovered] = useState<{ username: string; loginMode: 'EMAIL' | 'LEGACY' } | null>(null);
+  const [forgotError, setForgotError] = useState<string | null>(null);
+  const [forgotLoading, setForgotLoading] = useState(false);
+
+  function applyLoginResult(result: Awaited<ReturnType<typeof loginWithEmail>>) {
+    saveSession(
+      result.accessToken,
+      result.refreshToken,
+      {
+        id: result.user.id,
+        username: result.user.username,
+        displayName: result.user.displayName,
+        roleName: result.user.roleName,
+        permissions: result.user.permissions,
+      },
+      { id: result.tenant.id, code: result.tenant.code, displayName: result.tenant.displayName },
+      result.license,
+    );
+    onLoggedIn(result.licenseWarning);
+  }
 
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
     setError(null);
     setLoading(true);
     try {
-      const result = await login(tenantCode, username, password);
-      saveSession(
-        result.accessToken,
-        result.refreshToken,
-        {
-          id: result.user.id,
-          username: result.user.username,
-          displayName: result.user.displayName,
-          roleName: result.user.roleName,
-          permissions: result.user.permissions,
-        },
-        { id: result.tenant.id, code: result.tenant.code, displayName: result.tenant.displayName },
-        result.license,
-      );
-      onLoggedIn(result.licenseWarning);
+      applyLoginResult(await loginWithEmail(email, password));
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Login failed');
     } finally {
@@ -48,58 +71,255 @@ export function LoginPage({ onLoggedIn, onSignUp, sessionExpired = false }: Logi
     }
   }
 
+  async function handleLegacySubmit(event: FormEvent) {
+    event.preventDefault();
+    setLegacyError(null);
+    setLegacyLoading(true);
+    try {
+      applyLoginResult(await login(tenantCode, username, legacyPassword));
+    } catch (err) {
+      setLegacyError(err instanceof ApiError ? err.message : 'Login failed');
+    } finally {
+      setLegacyLoading(false);
+    }
+  }
+
+  function resetForgotProgress() {
+    setFound(null);
+    setCodeSent(false);
+    setSentMessage(null);
+    setCode('');
+    setNewPassword('');
+    setRecovered(null);
+    setForgotError(null);
+  }
+
+  async function handleLookup() {
+    setForgotError(null);
+    setForgotLoading(true);
+    setFound(null);
+    setCodeSent(false);
+    setRecovered(null);
+    try {
+      const result = await lookupForgotContact(contact);
+      setFound(result.found);
+    } catch (err) {
+      setForgotError(err instanceof ApiError ? err.message : 'Could not check that email or phone');
+    } finally {
+      setForgotLoading(false);
+    }
+  }
+
+  async function handleSendCode() {
+    setForgotError(null);
+    setForgotLoading(true);
+    try {
+      const result = await sendForgotCode(contact);
+      setCodeSent(true);
+      setSentMessage(result.message);
+    } catch (err) {
+      setForgotError(err instanceof ApiError ? err.message : 'Could not send a code');
+      if (err instanceof ApiError && err.code === 'NOT_FOUND') setFound(false);
+    } finally {
+      setForgotLoading(false);
+    }
+  }
+
+  async function handleConfirmReset(event: FormEvent) {
+    event.preventDefault();
+    if (!codeSent || recovered) return;
+    setForgotError(null);
+    setForgotLoading(true);
+    try {
+      const result = await confirmForgotPassword(contact, code, newPassword);
+      setRecovered(result);
+    } catch (err) {
+      setForgotError(err instanceof ApiError ? err.message : 'Could not reset the password');
+    } finally {
+      setForgotLoading(false);
+    }
+  }
+
   return (
     <div className="login-shell">
-      <form className="login-card" onSubmit={handleSubmit}>
-        <div className="brand">
-          <span className="brand-mark">Rx</span>
-          <div>
-            <h1>SRP Web Solutions</h1>
-            <p>Pharmacy counter sign-in</p>
+      <div className="login-card">
+        <form onSubmit={handleSubmit}>
+          <div className="brand">
+            <span className="brand-mark">Rx</span>
+            <div>
+              <h1>SRP Web Solutions</h1>
+              <p>Pharmacy counter sign-in</p>
+            </div>
           </div>
+
+          {sessionExpired ? (
+            <p className="session-expired-note">Your session expired. Please sign in again.</p>
+          ) : null}
+
+          <label>
+            Email
+            <input
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              autoComplete="email"
+              disabled={loading}
+            />
+          </label>
+
+          <label>
+            Password
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              autoComplete="current-password"
+              disabled={loading}
+            />
+          </label>
+
+          {error ? <p className="error">{error}</p> : null}
+
+          <button type="submit" disabled={loading}>
+            {loading ? 'Signing in…' : 'Sign in'}
+          </button>
+        </form>
+
+        <div className="legacy-login">
+          <button type="button" className="link-button" onClick={() => setLegacyOpen((open) => !open)}>
+            Sign in with Pharmacy Code instead
+          </button>
+
+          {legacyOpen ? (
+            <form className="legacy-login-form" onSubmit={handleLegacySubmit}>
+              <label>
+                Pharmacy Code
+                <input
+                  value={tenantCode}
+                  onChange={(e) => setTenantCode(e.target.value)}
+                  placeholder="Leave blank for the default pharmacy"
+                  autoComplete="off"
+                  disabled={legacyLoading}
+                />
+              </label>
+
+              <label>
+                Username
+                <input
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  autoComplete="username"
+                  disabled={legacyLoading}
+                />
+              </label>
+
+              <label>
+                Password
+                <input
+                  type="password"
+                  value={legacyPassword}
+                  onChange={(e) => setLegacyPassword(e.target.value)}
+                  autoComplete="current-password"
+                  disabled={legacyLoading}
+                />
+              </label>
+
+              {legacyError ? <p className="error">{legacyError}</p> : null}
+
+              <button type="submit" disabled={legacyLoading}>
+                {legacyLoading ? 'Signing in…' : 'Sign in'}
+              </button>
+            </form>
+          ) : null}
         </div>
 
-        {sessionExpired ? (
-          <p className="session-expired-note">Your session expired. Please sign in again.</p>
-        ) : null}
+        <div className="forgot-reset">
+          <button
+            type="button"
+            className="link-button"
+            onClick={() => {
+              setForgotOpen((open) => !open);
+              resetForgotProgress();
+            }}
+          >
+            Forgot username or password?
+          </button>
 
-        <label>
-          Pharmacy Code
-          <input
-            value={tenantCode}
-            onChange={(e) => setTenantCode(e.target.value)}
-            placeholder="Leave blank for the default pharmacy"
-            autoComplete="off"
-            disabled={loading}
-          />
-        </label>
+          {forgotOpen ? (
+            <form className="forgot-reset-form" onSubmit={handleConfirmReset}>
+              <label>
+                Email or phone number
+                <input
+                  value={contact}
+                  onChange={(e) => {
+                    setContact(e.target.value);
+                    resetForgotProgress();
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key !== 'Enter') return;
+                    e.preventDefault();
+                    if (contact.trim() !== '' && !forgotLoading) void handleLookup();
+                  }}
+                  autoComplete="off"
+                  disabled={forgotLoading}
+                />
+              </label>
 
-        <label>
-          Username
-          <input
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-            autoComplete="username"
-            disabled={loading}
-          />
-        </label>
+              <button type="button" onClick={() => void handleLookup()} disabled={forgotLoading || contact.trim() === ''}>
+                {forgotLoading && found === null && !codeSent ? 'Checking…' : 'Check'}
+              </button>
 
-        <label>
-          Password
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            autoComplete="current-password"
-            disabled={loading}
-          />
-        </label>
+              {found === false ? (
+                <p className="muted">No reset is available for that email or phone.</p>
+              ) : null}
 
-        {error ? <p className="error">{error}</p> : null}
+              {found === true && !codeSent && !recovered ? (
+                <button type="button" onClick={() => void handleSendCode()} disabled={forgotLoading}>
+                  {forgotLoading ? 'Sending…' : 'Send code'}
+                </button>
+              ) : null}
 
-        <button type="submit" disabled={loading}>
-          {loading ? 'Signing in…' : 'Sign in'}
-        </button>
+              {codeSent && !recovered ? (
+                <>
+                  {sentMessage ? <p className="status">{sentMessage}</p> : null}
+                  <label>
+                    Code
+                    <input
+                      value={code}
+                      onChange={(e) => setCode(e.target.value)}
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      disabled={forgotLoading}
+                    />
+                  </label>
+                  <label>
+                    New password
+                    <input
+                      type="password"
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      autoComplete="new-password"
+                      disabled={forgotLoading}
+                    />
+                  </label>
+                  <button type="submit" disabled={forgotLoading || code.trim() === '' || newPassword === ''}>
+                    {forgotLoading ? 'Resetting…' : 'Reset password'}
+                  </button>
+                </>
+              ) : null}
+
+              {recovered ? (
+                <p className="status">
+                  {recovered.loginMode === 'EMAIL'
+                    ? 'Your password has been reset. Sign in with your email and the new password.'
+                    : `Your username is ${recovered.username}. Sign in with your Pharmacy Code, that username, and the new password.`}
+                </p>
+              ) : null}
+
+              {forgotError ? <p className="error">{forgotError}</p> : null}
+            </form>
+          ) : null}
+        </div>
 
         <p>
           <a
@@ -112,7 +332,7 @@ export function LoginPage({ onLoggedIn, onSignUp, sessionExpired = false }: Logi
             New pharmacy? Start your 14-day free trial
           </a>
         </p>
-      </form>
+      </div>
     </div>
   );
 }

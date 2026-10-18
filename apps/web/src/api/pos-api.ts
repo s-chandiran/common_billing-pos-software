@@ -221,11 +221,47 @@ export function login(tenantCode: string, username: string, password: string) {
   });
 }
 
-/** No tenantCode: the server generates the Pharmacy Code. Email and phone must already be
- *  verified through sendSignupCode()/verifySignupCode(). */
+/** Email-first login (self-signed-up pharmacy owners): no Pharmacy Code, no username.
+ *  `users.email` is globally unique, so the email alone resolves the account and tenant. */
+export function loginWithEmail(email: string, password: string) {
+  return apiRequest<LoginResult>('/v1/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email, password }),
+  });
+}
+
+/** `{ found: true }` only when exactly one active user has this email or phone.
+ *  The username is not included. */
+export function lookupForgotContact(contact: string) {
+  return apiRequest<{ found: boolean }>('/v1/auth/forgot/lookup', {
+    method: 'POST',
+    body: JSON.stringify({ contact }),
+  });
+}
+
+export function sendForgotCode(contact: string) {
+  return apiRequest<{ sent: true; message: string }>('/v1/auth/forgot/send-code', {
+    method: 'POST',
+    body: JSON.stringify({ contact }),
+  });
+}
+
+/** Sets a new password. Returns the username and the account's loginMode ('EMAIL' for
+ *  self-signup owners, 'LEGACY' for Pharmacy Code + Username accounts) so the UI can tell
+ *  the person how to sign in. Does not return a session. */
+export function confirmForgotPassword(contact: string, code: string, newPassword: string) {
+  return apiRequest<{ username: string; loginMode: 'EMAIL' | 'LEGACY' }>('/v1/auth/forgot/confirm', {
+    method: 'POST',
+    body: JSON.stringify({ contact, code, newPassword }),
+  });
+}
+
+/** No tenantCode: the server generates the Pharmacy Code. No adminUsername: the admin
+ *  account logs in with email + password, and `users.username` is server-derived from
+ *  contactEmail. Email and phone must already be verified through
+ *  sendSignupCode()/verifySignupCode(). */
 export interface SignupInput {
   displayName: string;
-  adminUsername: string;
   adminPassword: string;
   contactName: string;
   contactPhone: string;

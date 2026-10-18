@@ -21,22 +21,41 @@ None — this is the pre-auth screen. The API decides what the credentials are w
 
 ## Fields
 
+The default form is **Email + Password** — the login identifier for self-signed-up pharmacy
+owners, since `users.email` is globally unique and resolves the owner's own tenant with no
+separate Pharmacy Code needed.
+
+| Field | Required | Notes |
+| --- | --- | --- |
+| Email | Yes (by API) | Empty by default, including in a dev build — the seeded `admin` account has no email (see Legacy sign-in below). |
+| Password | Yes (by API) | Empty by default. |
+
+A collapsed **"Sign in with Pharmacy Code instead"** link reveals the legacy three-field form
+(Pharmacy Code / Username / Password) for every account created before email-based login —
+seeded `admin`/`vendor-admin`, and any pharmacy that signed up earlier:
+
 | Field | Required | Notes |
 | --- | --- | --- |
 | Pharmacy Code | No | Tenant code. Sent as `tenantCode`; omitted entirely from the request body when blank, in which case the API resolves the `DEFAULT` tenant. |
 | Username | Yes (by API) | Pre-filled with `admin` **in a dev build only** (`import.meta.env.DEV`); empty in a production bundle. |
 | Password | Yes (by API) | Pre-filled with `admin123` **in a dev build only**; empty in a production bundle. |
 
-Neither field is marked `required` in the markup, so an empty submit reaches the API and fails
+No field is marked `required` in the markup, so an empty submit reaches the API and fails
 server-side validation.
 
 ## Data flow
 
-`POST /v1/auth/login` → `login()` in
-[pos-api.ts:135](../../apps/web/src/api/pos-api.ts:135).
+`POST /v1/auth/login` → `loginWithEmail()` (default form) or `login()` (legacy collapsed form),
+both in [pos-api.ts](../../apps/web/src/api/pos-api.ts).
 
-Request body is `{ tenantCode, username, password }`, or `{ username, password }` when the
-Pharmacy Code box is empty.
+The email-mode request body is `{ email, password }` — the server tries this shape first
+(`emailLoginSchema`), since the legacy body never includes `email`. Falling that, the legacy
+request body is `{ tenantCode, username, password }`, or `{ username, password }` when the
+Pharmacy Code box is empty. `AuthService.loginWithEmail()` looks the user up by email across every
+tenant (`findByEmailGlobal`, email is globally unique since migration 027) and resolves the tenant
+from that matched row's own `shop_id → tenant_id` — every authorization check after that
+(`is_active`, license state, password verification, terminal lookup, one-active-session) is
+identical to the legacy path; only how the account and tenant are first located differs.
 
 Response (`LoginResult`) carries `accessToken`, `refreshToken`, `expiresInSeconds`, `user`
 (with `permissions`), `tenant`, `shop`, `terminal`, and an optional `licenseWarning`. The page
@@ -84,11 +103,12 @@ checkout will fail with `409 NO_ACTIVE_TERMINAL`; nothing on this screen surface
   `ALREADY_LOGGED_IN`. **Closing the tab or browser still does not log out** — it leaves the
   account locked for up to 15 idle minutes (see Known gaps).
 - **Login rate limit** is 5 **failed** attempts / 15 min, keyed by a SHA-256 of IP + trimmed
-  upper-cased pharmacy code + trimmed lower-cased username, so spelling variants of one account
-  share a bucket. Only a bad credential counts: successful logins clear the key, and
-  `ALREADY_LOGGED_IN` / licence / disabled-tenant rejections are refunded, so a cashier signing in
-  and out repeatedly is never locked out by their own correct password. Exceeding it returns
-  `429 TOO_MANY_ATTEMPTS` with `Retry-After`. Per API process (see `docs/API.md` § Rate limiting).
+  upper-cased pharmacy code + trimmed lower-cased username (legacy form), or IP + the normalized
+  email alone (email form — same `LoginFailureLimiter.key()`, just no tenant-code segment). Only a
+  bad credential counts: successful logins clear the key, and `ALREADY_LOGGED_IN` / licence /
+  disabled-tenant rejections are refunded, so a cashier signing in and out repeatedly is never
+  locked out by their own correct password. Exceeding it returns `429 TOO_MANY_ATTEMPTS` with
+  `Retry-After`. Per API process (see `docs/API.md` § Rate limiting).
 - **Failed logins are logged, not audited in the DB.** `auth.routes.ts` emits a `login_failed`
   warning (`event: LOGIN_FAILED`, tenant code, username, IP, error code; never the password)
   because `audit_logs.shop_id` is NOT NULL and an unknown pharmacy/user has no shop. Tenant code
@@ -116,7 +136,11 @@ checkout will fail with `409 NO_ACTIVE_TERMINAL`; nothing on this screen surface
   operator out. A user cannot force-logout their own account (409), and a pharmacy whose only
   account is the SUPER_ADMIN has no one to press the button — that user waits out the window.
 - No client-side "field required" validation, no caps-lock or rate-limit feedback.
-- No "remember tenant code" — it must be retyped every session.
+- No "remember tenant code" — it must be retyped every session (legacy form only).
+- The post-reset message (see [README.md](README.md)'s forgot-password flow, unchanged by this)
+  branches on the server-returned `loginMode` (`'EMAIL'` vs `'LEGACY'`, derived from whether
+  `users.email` is set) to tell the person which form to use next — never inferred from the
+  username string.
 - There is no terminal picker. Login always binds the session to the shop's oldest active terminal,
   so a multi-counter shop cannot tell its counters apart in `sales.terminal_id`. The server side is
   ready for one (`TerminalRepository.findDefaultTerminalForShop()` becomes the fallback); the UI is

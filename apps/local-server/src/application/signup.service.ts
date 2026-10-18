@@ -22,7 +22,6 @@ export function generatePharmacyCode(): string {
 
 export interface SignupInput {
   displayName: string;
-  adminUsername: string;
   adminPassword: string;
   contactName: string;
   contactEmail: string;
@@ -77,13 +76,16 @@ export async function signupPharmacy(
           const taken = await tx.get<{ id: string }>('SELECT id FROM users WHERE phone = ? LIMIT 1', contacts.phone);
           if (taken) throw new ContactTakenError();
         }
+        // The admin account logs in with email + password (see AuthService.loginWithEmail),
+        // not a separately-chosen username, so `users.username` is set to the verified,
+        // already-normalized email rather than taking one from the request.
         return provisionTenant(tx, {
           tenantCode,
           displayName: input.displayName,
           contactName: input.contactName,
           contactEmail: contacts.email,
           contactPhone: contacts.phone,
-          adminUsername: input.adminUsername,
+          adminUsername: contacts.email,
           adminDisplayName: input.contactName,
           adminEmail: contacts.email,
           adminPhone: contacts.phone,

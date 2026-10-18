@@ -28,6 +28,7 @@ function buildService(existing: SessionRecord[], isSystemTenant = false) {
   const service = new AuthService({
     userRepo: {
       findByUsernameInTenant: async () => user,
+      findByEmailGlobal: async () => null,
       findById: async () => user,
       getPasswordHash: async () => 'hash',
     },
@@ -42,7 +43,9 @@ function buildService(existing: SessionRecord[], isSystemTenant = false) {
       resolveTenantByCode: async () => ({
         id: 't1', tenantCode: 'ABC', displayName: 'ABC', isActive: true, isSystemTenant,
       }),
-      resolveTenantById: async () => null,
+      resolveTenantById: async () => ({
+        id: 't1', tenantCode: 'ABC', displayName: 'ABC', isActive: true, isSystemTenant,
+      }),
       getCurrentLicense: async () => null,
     },
     terminalRepo: { findDefaultTerminalForShop: async () => null },
@@ -95,6 +98,7 @@ describe('AuthService.login timing equaliser and logout', () => {
     const service = new AuthService({
       userRepo: {
         findByUsernameInTenant: async () => opts.user,
+        findByEmailGlobal: async () => opts.user,
         findById: async () => opts.user,
         getPasswordHash: async () => 'hash',
       },
@@ -110,7 +114,10 @@ describe('AuthService.login timing equaliser and logout', () => {
           opts.tenantFound === false
             ? null
             : { id: 't1', tenantCode: 'ABC', displayName: 'ABC', isActive: true, isSystemTenant: false },
-        resolveTenantById: async () => null,
+        resolveTenantById: async () =>
+          opts.tenantFound === false
+            ? null
+            : { id: 't1', tenantCode: 'ABC', displayName: 'ABC', isActive: true, isSystemTenant: false },
         getCurrentLicense: async () => null,
       },
       terminalRepo: { findDefaultTerminalForShop: async () => null },
@@ -165,6 +172,7 @@ describe('AuthService.login license enforcement', () => {
     const service = new AuthService({
       userRepo: {
         findByUsernameInTenant: async () => user,
+        findByEmailGlobal: async () => user,
         findById: async () => user,
         getPasswordHash: async () => 'hash',
       },
@@ -179,7 +187,9 @@ describe('AuthService.login license enforcement', () => {
         resolveTenantByCode: async () => ({
           id: 't1', tenantCode: 'ABC', displayName: 'ABC', isActive: true, isSystemTenant: false,
         }),
-        resolveTenantById: async () => null,
+        resolveTenantById: async () => ({
+          id: 't1', tenantCode: 'ABC', displayName: 'ABC', isActive: true, isSystemTenant: false,
+        }),
         getCurrentLicense: async () => license,
       },
       terminalRepo: { findDefaultTerminalForShop: async () => null },
@@ -215,6 +225,92 @@ describe('AuthService.login license enforcement', () => {
       planName: 'Trial (14 days)',
     });
     await expect(login()).rejects.toMatchObject({ code: 'LICENSE_EXPIRED' });
+  });
+});
+
+describe('AuthService.loginWithEmail', () => {
+  const user: AuthUser = {
+    id: 'u1', tenantId: 't1', shopId: 'shop1', username: 'owner@example.com', displayName: 'Owner',
+    roleId: 'role-super-admin', roleName: 'SUPER_ADMIN', permissions: ['*'], isActive: true,
+  };
+
+  function build(opts: {
+    userByEmail?: AuthUser | null;
+    tenant?: { id: string; tenantCode: string; displayName: string; isActive: boolean; isSystemTenant: boolean } | null;
+    passwordHash?: string | null;
+  }) {
+    const service = new AuthService({
+      userRepo: {
+        findByUsernameInTenant: async () => null,
+        findByEmailGlobal: async () => (opts.userByEmail === undefined ? user : opts.userByEmail),
+        findById: async () => user,
+        getPasswordHash: async () => (opts.passwordHash === undefined ? 'hash' : opts.passwordHash),
+      },
+      sessionRepo: {
+        create: async () => {},
+        findByTokenHash: async () => null,
+        findActiveByUserId: async () => [],
+        revoke: async () => {},
+        touch: async () => {},
+      },
+      tenantRepo: {
+        resolveTenantByCode: async () => null,
+        resolveTenantById: async () =>
+          opts.tenant === undefined
+            ? { id: 't1', tenantCode: 'ABC', displayName: 'ABC', isActive: true, isSystemTenant: false }
+            : opts.tenant,
+        getCurrentLicense: async () => null,
+      },
+      terminalRepo: { findDefaultTerminalForShop: async () => null },
+      tokenSigner: { signAccessToken: () => 'access', verifyAccessToken: () => null },
+      hashRefreshToken: (t) => t,
+      now: () => NOW,
+      generateId: () => 'new-session',
+      licenseEnforcementDisabled: true,
+    });
+    return service;
+  }
+
+  it('logs in by email alone, resolving the tenant from the matched user', async () => {
+    const service = build({});
+    const result = await service.loginWithEmail({
+      email: 'owner@example.com', password: 'x', verifyPassword: async () => true,
+    });
+    expect(result.tenant.id).toBe('t1');
+    expect(result.user.username).toBe('owner@example.com');
+  });
+
+  it('rejects an unknown email with the generic message, after burning the password check', async () => {
+    const service = build({ userByEmail: null });
+    let burned = 0;
+    await expect(
+      service.loginWithEmail({
+        email: 'nobody@example.com', password: 'x', verifyPassword: async () => true,
+        burnPasswordCheck: async () => { burned += 1; },
+      }),
+    ).rejects.toMatchObject({ code: 'UNAUTHORIZED', message: 'Invalid email or password' });
+    expect(burned).toBe(1);
+  });
+
+  it('rejects an inactive user the same as an unknown one', async () => {
+    const service = build({ userByEmail: { ...user, isActive: false } });
+    await expect(
+      service.loginWithEmail({ email: 'owner@example.com', password: 'x', verifyPassword: async () => true }),
+    ).rejects.toMatchObject({ code: 'UNAUTHORIZED', message: 'Invalid email or password' });
+  });
+
+  it('rejects a wrong password with the same generic message and code', async () => {
+    const service = build({});
+    await expect(
+      service.loginWithEmail({ email: 'owner@example.com', password: 'wrong', verifyPassword: async () => false }),
+    ).rejects.toMatchObject({ code: 'UNAUTHORIZED', message: 'Invalid email or password' });
+  });
+
+  it('propagates a disabled-tenant failure untouched, not collapsed to UNAUTHORIZED', async () => {
+    const service = build({ tenant: { id: 't1', tenantCode: 'ABC', displayName: 'ABC', isActive: false, isSystemTenant: false } });
+    await expect(
+      service.loginWithEmail({ email: 'owner@example.com', password: 'x', verifyPassword: async () => true }),
+    ).rejects.toMatchObject({ code: 'TENANT_DISABLED' });
   });
 });
 

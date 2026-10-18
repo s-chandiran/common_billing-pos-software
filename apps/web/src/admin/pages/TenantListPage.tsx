@@ -46,6 +46,8 @@ export function TenantListPage({ onSelectTenant, onCreateTenant }: TenantListPag
           <thead>
             <tr style={{ textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
               <th style={{ padding: 8 }}>Pharmacy</th>
+              <th style={{ padding: 8 }}>Contact</th>
+              <th style={{ padding: 8 }}>Email</th>
               <th style={{ padding: 8 }}>Code</th>
               <th style={{ padding: 8 }}>Status</th>
               <th style={{ padding: 8 }}>License</th>
@@ -57,6 +59,8 @@ export function TenantListPage({ onSelectTenant, onCreateTenant }: TenantListPag
               .map((t) => (
                 <tr key={t.id} onClick={() => onSelectTenant(t.id)} style={{ cursor: 'pointer', borderBottom: '1px solid #f1f5f9' }}>
                   <td style={{ padding: 8 }} data-label="Pharmacy">{t.displayName}</td>
+                  <td style={{ padding: 8 }} data-label="Contact">{t.contactName || '—'}</td>
+                  <td style={{ padding: 8 }} data-label="Email">{t.contactEmail || '—'}</td>
                   <td style={{ padding: 8 }} data-label="Code">{t.tenantCode}</td>
                   <td style={{ padding: 8 }} data-label="Status">{t.isActive ? 'Active' : 'Disabled'}</td>
                   <td style={{ padding: 8 }} data-label="License">{licenseLabel(t)}</td>

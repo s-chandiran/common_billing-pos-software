@@ -27,7 +27,8 @@ Each `TenantSummary`: `id`, `tenantCode`, `displayName`, contact fields, `isActi
 
 ## UI structure
 
-Header ("Tenants" + **New tenant**) over a four-column table: Pharmacy, Code, Status, License.
+Header ("Tenants" + **New tenant**) over a six-column table: Pharmacy, Contact, Email, Code, Status, License.
+Contact and email come from `contactName` and `contactEmail`. A blank value renders as "—".
 Rows are clickable (`cursor: pointer`) but are plain `<tr>` elements. Loading and error render as
 single lines above the table.
 
@@ -62,6 +63,6 @@ single lines above the table.
 
 - No search, filter, sort or pagination — every tenant renders at once.
 - Rows are not keyboard accessible (no `role="button"`, `tabIndex`, or Enter handling).
-- No column for contact name/phone/email even though the API returns them.
+- No column for contact phone even though the API returns it. Contact name and email are shown.
 - No visual emphasis (colour/badge) on expired or revoked licenses — they read as plain text.
 - No bulk actions.
