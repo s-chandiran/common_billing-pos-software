@@ -18,6 +18,8 @@
     "typecheck": "npm run typecheck --workspaces --if-present",
     "db:generate": "npm run db:generate -w @retail-pos/local-server",
     "db:migrate": "npm run db:migrate -w @retail-pos/local-server",
+    "db:seed": "npm run db:seed -w @retail-pos/local-server",
+    "build:api:seed": "npm run build:api && npm run db:seed -w @retail-pos/local-server",
     "docker:up": "docker compose up --build -d",
     "docker:down": "docker compose down"
   },
