@@ -16,9 +16,20 @@ import {
 
 function mapDomainError(err: unknown): never {
   if (err instanceof DomainError) throw err;
-  const msg = String(err);
-  if (msg.includes('CONFLICT:')) {
-    throw AppError.conflict(msg.replace('CONFLICT:', '').trim());
+  // purchases.repository.ts throws plain Errors with one of these three prefixes instead of a
+  // DomainError. Every prefix must be handled here, or the unmatched ones fall through to
+  // Fastify's generic error handler, which turns them into an opaque "An unexpected error
+  // occurred" 500 — exactly what happened in production for a VALIDATION_ERROR: barcode
+  // collision and a NOT_FOUND: invoice, neither of which was mapped before this fix.
+  const msg = err instanceof Error ? err.message : String(err);
+  if (msg.startsWith('CONFLICT:')) {
+    throw AppError.conflict(msg.slice('CONFLICT:'.length).trim());
+  }
+  if (msg.startsWith('NOT_FOUND:')) {
+    throw AppError.notFound(msg.slice('NOT_FOUND:'.length).trim());
+  }
+  if (msg.startsWith('VALIDATION_ERROR:')) {
+    throw AppError.validation(msg.slice('VALIDATION_ERROR:'.length).trim());
   }
   throw err;
 }
