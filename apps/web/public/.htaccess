@@ -1,0 +1,13 @@
+# SPA fallback for static hosting (Hostinger's shared Apache/LiteSpeed hosting included).
+# A client-side route like /scan/:id has no matching file on disk, so without this the
+# web server 404s before React ever loads and reads window.location to handle it.
+# admin.html (and every other real file — assets, index.html itself) is served as-is
+# because the -f/-d checks below only redirect requests that don't already match a file.
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteBase /
+  RewriteRule ^index\.html$ - [L]
+  RewriteCond %{REQUEST_FILENAME} !-f
+  RewriteCond %{REQUEST_FILENAME} !-d
+  RewriteRule . /index.html [L]
+</IfModule>
