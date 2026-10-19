@@ -120,11 +120,15 @@ async function applyBalanceDelta(
       );
     }
   } else if (delta > 0) {
+    // VALUES(col) (not the `AS alias` row-alias form added in MySQL 8.0.19) — MariaDB never
+    // implemented the alias syntax, and a shared-hosting "MySQL" database (Hostinger included)
+    // is frequently actually MariaDB under the hood. VALUES(col) works identically on both and
+    // on every MySQL version; MySQL 8.0.20+ only deprecates it with a warning, it still runs.
     await db.run(
       `INSERT INTO inventory_balances (shop_id, product_id, quantity, updated_at)
-       VALUES (?, ?, ?, ?) AS new_balance
-       ON DUPLICATE KEY UPDATE quantity = inventory_balances.quantity + new_balance.quantity,
-         updated_at = new_balance.updated_at`,
+       VALUES (?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE quantity = inventory_balances.quantity + VALUES(quantity),
+         updated_at = VALUES(updated_at)`,
       shopId,
       productId,
       delta,
