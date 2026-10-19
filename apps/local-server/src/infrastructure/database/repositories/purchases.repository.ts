@@ -388,183 +388,201 @@ async function confirmWithin(
       let batchesUpdated = 0;
 
       for (const item of items) {
-        let productId = item.productId;
-        // Same bounded-rounding precedent as costPerBase/mrpPerBase below: only the initial
-        // default is derived this way. Once a reviewer has typed an explicit Tablet Price,
-        // item.unitSellingPricePaise carries that value and this division never runs again.
-        const unitSellingPrice =
-          item.unitSellingPricePaise ?? Math.round(item.sellingPricePaise / item.packSize);
-        if (item.matchStatus === 'NEW') {
-          productId = crypto.randomUUID();
-          let barcode: string;
-          if (item.barcodeValue) {
-            if (usedBarcodes.has(item.barcodeValue)) {
-              throw new Error(`VALIDATION_ERROR:Barcode ${item.barcodeValue} is already in use`);
+        try {
+          let productId = item.productId;
+          // Same bounded-rounding precedent as costPerBase/mrpPerBase below: only the initial
+          // default is derived this way. Once a reviewer has typed an explicit Tablet Price,
+          // item.unitSellingPricePaise carries that value and this division never runs again.
+          const unitSellingPrice =
+            item.unitSellingPricePaise ?? Math.round(item.sellingPricePaise / item.packSize);
+          if (item.matchStatus === 'NEW') {
+            productId = crypto.randomUUID();
+            let barcode: string;
+            if (item.barcodeValue) {
+              if (usedBarcodes.has(item.barcodeValue)) {
+                throw new Error(`VALIDATION_ERROR:Barcode ${item.barcodeValue} is already in use`);
+              }
+              barcode = item.barcodeValue;
+            } else {
+              barcode = generateEan13(usedBarcodes);
             }
-            barcode = item.barcodeValue;
-          } else {
-            barcode = generateEan13(usedBarcodes);
-          }
-          usedBarcodes.add(barcode);
-          const sku = generateSku(usedSkus);
-          usedSkus.add(sku);
-          const gstRate = item.cgstPercent + item.sgstPercent;
-          const packLabel = `${item.packSize} ${item.baseUnit}`;
-          await tx.run(
-            `INSERT INTO products (
-              id, shop_id, category_id, name, sku, selling_price_paise, is_active, is_pharmacy,
-              gst_rate_percent, hsn_code, pack_size, units_per_pack, unit_selling_price_paise,
-              created_at, updated_at
-            ) VALUES (?, ?, NULL, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?)`,
-            productId,
-            shopId,
-            item.productName,
-            sku,
-            item.sellingPricePaise,
-            gstRate,
-            item.hsnCode,
-            packLabel,
-            item.packSize,
-            unitSellingPrice,
-            confirmedAt,
-            confirmedAt,
-          );
-          await tx.run(
-            `INSERT INTO product_barcodes (id, product_id, barcode, created_at) VALUES (?, ?, ?, ?)`,
-            crypto.randomUUID(),
-            productId,
-            barcode,
-            confirmedAt,
-          );
-          await tx.run(
-            `INSERT INTO medicine_details (
-              product_id, generic_name, manufacturer, composition, prescription_required,
-              drug_schedule, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, 0, 'NONE', ?, ?)`,
-            productId,
-            item.productName,
-            'Credence Pharma',
-            item.productName,
-            confirmedAt,
-            confirmedAt,
-          );
-          productsCreated += 1;
-        }
-
-        if (!productId) throw new Error('VALIDATION_ERROR:product is required');
-
-        // Bounded rounding (≤0.5 paise per base unit), not float drift: a per-unit paise value
-        // can't always divide the line amount exactly. `purchase_invoice_items.purchase_cost_paise`
-        // and `amount_paise` stay the imported figures — never rebuild the line total from
-        // cost_per_base_unit_paise * base_quantity.
-        const baseQuantity = item.quantity * item.packSize;
-        const stripToTablet = item.purchaseUnit === 'STRIP' && item.baseUnit === 'TABLET';
-        const costPerBase = stripToTablet
-          ? Math.round(item.amountPaise / baseQuantity)
-          : Math.round(item.purchaseCostPaise / item.packSize);
-        const mrpPerBase = Math.round(item.mrpPaise / item.packSize);
-
-        // Existing products (MATCHED rows) may predate strip pricing — keep their
-        // units_per_pack/unit_selling_price_paise in step with this invoice's review values.
-        // Strip rows also store the whole-strip selling price (tablet price × tablets per strip).
-        if (item.matchStatus === 'MATCHED') {
-          if (stripToTablet) {
+            usedBarcodes.add(barcode);
+            const sku = generateSku(usedSkus);
+            usedSkus.add(sku);
+            const gstRate = item.cgstPercent + item.sgstPercent;
+            const packLabel = `${item.packSize} ${item.baseUnit}`;
             await tx.run(
-              `UPDATE products SET selling_price_paise = ?, units_per_pack = ?, unit_selling_price_paise = ? WHERE id = ?`,
+              `INSERT INTO products (
+                id, shop_id, category_id, name, sku, selling_price_paise, is_active, is_pharmacy,
+                gst_rate_percent, hsn_code, pack_size, units_per_pack, unit_selling_price_paise,
+                created_at, updated_at
+              ) VALUES (?, ?, NULL, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?)`,
+              productId,
+              shopId,
+              item.productName,
+              sku,
               item.sellingPricePaise,
+              gstRate,
+              item.hsnCode,
+              packLabel,
               item.packSize,
               unitSellingPrice,
-              productId,
+              confirmedAt,
+              confirmedAt,
             );
-          } else {
             await tx.run(
-              `UPDATE products SET units_per_pack = ?, unit_selling_price_paise = ? WHERE id = ?`,
-              item.packSize,
-              unitSellingPrice,
+              `INSERT INTO product_barcodes (id, product_id, barcode, created_at) VALUES (?, ?, ?, ?)`,
+              crypto.randomUUID(),
               productId,
+              barcode,
+              confirmedAt,
             );
+            await tx.run(
+              `INSERT INTO medicine_details (
+                product_id, generic_name, manufacturer, composition, prescription_required,
+                drug_schedule, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, 0, 'NONE', ?, ?)`,
+              productId,
+              item.productName,
+              'Credence Pharma',
+              item.productName,
+              confirmedAt,
+              confirmedAt,
+            );
+            productsCreated += 1;
           }
-        }
 
-        const existingBatch = await tx.get<{ id: string }>(
-          `SELECT id FROM product_batches
-           WHERE shop_id = ? AND product_id = ? AND batch_number = ?`,
-          shopId,
-          productId,
-          item.batchNo,
-        );
+          if (!productId) throw new Error('VALIDATION_ERROR:product is required');
 
-        let batchId: string;
-        if (existingBatch) {
-          batchId = existingBatch.id;
-          await tx.run(
-            `UPDATE product_batches
-             SET purchase_price_paise = ?, selling_price_paise = ?, mrp_paise = ?,
-                 units_per_pack = ?, unit_selling_price_paise = ?, updated_at = ?
-             WHERE id = ?`,
-            costPerBase,
-            item.sellingPricePaise,
-            mrpPerBase,
-            item.packSize,
-            unitSellingPrice,
-            confirmedAt,
-            batchId,
-          );
-          batchesUpdated += 1;
-        } else {
-          batchId = crypto.randomUUID();
-          await tx.run(
-            `INSERT INTO product_batches (
-              id, shop_id, product_id, batch_number, expiry_date,
-              purchase_price_paise, selling_price_paise, mrp_paise, quantity,
-              units_per_pack, unit_selling_price_paise, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
-            batchId,
+          // Bounded rounding (≤0.5 paise per base unit), not float drift: a per-unit paise value
+          // can't always divide the line amount exactly. `purchase_invoice_items.purchase_cost_paise`
+          // and `amount_paise` stay the imported figures — never rebuild the line total from
+          // cost_per_base_unit_paise * base_quantity.
+          const baseQuantity = item.quantity * item.packSize;
+          const stripToTablet = item.purchaseUnit === 'STRIP' && item.baseUnit === 'TABLET';
+          const costPerBase = stripToTablet
+            ? Math.round(item.amountPaise / baseQuantity)
+            : Math.round(item.purchaseCostPaise / item.packSize);
+          const mrpPerBase = Math.round(item.mrpPaise / item.packSize);
+
+          // Existing products (MATCHED rows) may predate strip pricing — keep their
+          // units_per_pack/unit_selling_price_paise in step with this invoice's review values.
+          // Strip rows also store the whole-strip selling price (tablet price × tablets per strip).
+          if (item.matchStatus === 'MATCHED') {
+            if (stripToTablet) {
+              await tx.run(
+                `UPDATE products SET selling_price_paise = ?, units_per_pack = ?, unit_selling_price_paise = ? WHERE id = ?`,
+                item.sellingPricePaise,
+                item.packSize,
+                unitSellingPrice,
+                productId,
+              );
+            } else {
+              await tx.run(
+                `UPDATE products SET units_per_pack = ?, unit_selling_price_paise = ? WHERE id = ?`,
+                item.packSize,
+                unitSellingPrice,
+                productId,
+              );
+            }
+          }
+
+          const existingBatch = await tx.get<{ id: string }>(
+            `SELECT id FROM product_batches
+             WHERE shop_id = ? AND product_id = ? AND batch_number = ?`,
             shopId,
             productId,
             item.batchNo,
-            item.expDate,
-            costPerBase,
-            item.sellingPricePaise,
-            mrpPerBase,
-            item.packSize,
-            unitSellingPrice,
-            confirmedAt,
-            confirmedAt,
           );
-          batchesCreated += 1;
+
+          let batchId: string;
+          if (existingBatch) {
+            batchId = existingBatch.id;
+            await tx.run(
+              `UPDATE product_batches
+               SET purchase_price_paise = ?, selling_price_paise = ?, mrp_paise = ?,
+                   units_per_pack = ?, unit_selling_price_paise = ?, updated_at = ?
+               WHERE id = ?`,
+              costPerBase,
+              item.sellingPricePaise,
+              mrpPerBase,
+              item.packSize,
+              unitSellingPrice,
+              confirmedAt,
+              batchId,
+            );
+            batchesUpdated += 1;
+          } else {
+            batchId = crypto.randomUUID();
+            await tx.run(
+              `INSERT INTO product_batches (
+                id, shop_id, product_id, batch_number, expiry_date,
+                purchase_price_paise, selling_price_paise, mrp_paise, quantity,
+                units_per_pack, unit_selling_price_paise, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+              batchId,
+              shopId,
+              productId,
+              item.batchNo,
+              item.expDate,
+              costPerBase,
+              item.sellingPricePaise,
+              mrpPerBase,
+              item.packSize,
+              unitSellingPrice,
+              confirmedAt,
+              confirmedAt,
+            );
+            batchesCreated += 1;
+          }
+
+          await recordStockMovement(tx, {
+            movementId: crypto.randomUUID(),
+            shopId,
+            productId,
+            batchId,
+            movementType: 'PURCHASE',
+            quantityChange: baseQuantity,
+            referenceType: 'PURCHASE_INVOICE',
+            referenceId: invoiceId,
+            createdBy: userId,
+            createdAt: confirmedAt,
+          });
+
+          await tx.run(
+            `UPDATE purchase_invoice_items
+             SET product_id = ?, cost_per_base_unit_paise = ?, base_quantity = ?,
+                 selling_price_paise = ?, purchase_cost_paise = ?, unit_selling_price_paise = ?
+             WHERE id = ?`,
+            productId,
+            costPerBase,
+            baseQuantity,
+            item.sellingPricePaise,
+            item.purchaseCostPaise,
+            unitSellingPrice,
+            item.id,
+          );
+
+          // Runs after the product exists: for matchStatus 'NEW' it was inserted moments ago
+          // in this same transaction.
+          await applyProductSnapshot(tx, item.id, productId);
+        } catch (err: unknown) {
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          // A well-formed CONFLICT:/NOT_FOUND:/VALIDATION_ERROR: error (thrown above in this
+          // same try block) already carries all the context it needs — pass it through
+          // unchanged rather than double-wrapping it. Anything else (a raw mysql2 error, a
+          // duplicate-key violation on a constraint not checked up front, or any other
+          // unexpected exception) previously propagated completely untyped, surfacing to the
+          // client as an opaque "An unexpected error occurred" with no indication of which of
+          // the invoice's many lines caused it — only visible by reading the server's own logs.
+          // Tag it with the item instead, so Confirm always reports a real, actionable message
+          // naming the exact line.
+          if (/^(CONFLICT|NOT_FOUND|VALIDATION_ERROR):/.test(rawMsg)) throw err;
+          const detail = isDuplicateKeyError(err)
+            ? `duplicate value conflicts with an existing record (${(err as { sqlMessage?: string }).sqlMessage ?? rawMsg})`
+            : rawMsg;
+          throw new Error(`VALIDATION_ERROR:Item ${item.sNo} (${item.productName}): ${detail}`);
         }
-
-        await recordStockMovement(tx, {
-          movementId: crypto.randomUUID(),
-          shopId,
-          productId,
-          batchId,
-          movementType: 'PURCHASE',
-          quantityChange: baseQuantity,
-          referenceType: 'PURCHASE_INVOICE',
-          referenceId: invoiceId,
-          createdBy: userId,
-          createdAt: confirmedAt,
-        });
-
-        await tx.run(
-          `UPDATE purchase_invoice_items
-           SET product_id = ?, cost_per_base_unit_paise = ?, base_quantity = ?,
-               selling_price_paise = ?, purchase_cost_paise = ?, unit_selling_price_paise = ?
-           WHERE id = ?`,
-          productId,
-          costPerBase,
-          baseQuantity,
-          item.sellingPricePaise,
-          item.purchaseCostPaise,
-          unitSellingPrice,
-          item.id,
-        );
-
-        // Runs after the product exists: for matchStatus 'NEW' it was inserted moments ago
-        // in this same transaction.
-        await applyProductSnapshot(tx, item.id, productId);
       }
 
       const locked = await tx.run(
