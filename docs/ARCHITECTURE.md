@@ -50,7 +50,7 @@ Mandatory chain: `React → HTTP API → Controller → Domain Service → Repos
 
 1. **Money** — integer paise only (`₹125.50` → `12550`). Never `float` in storage or arithmetic.
 2. **Inventory** — `stock_movements` is source of truth; `inventory_balances` is a projection.
-3. **Sales** — one HTTP request → one `BEGIN IMMEDIATE` transaction → all or nothing.
+3. **Sales** — one HTTP request → one MySQL transaction (`runInTransaction`, `apps/local-server/src/infrastructure/database/connection.ts`) → all or nothing.
 4. **Idempotency** — same `clientTransactionId` + same request body → return cached result.
 
 ## Monorepo layout
@@ -225,18 +225,18 @@ Append-only — no UPDATE/DELETE API. Never store password, refresh token, full 
 
 | Requirement | Notes |
 |-------------|-------|
-| Single SQLite writer | One server process; multiple readers via HTTP |
-| `BEGIN IMMEDIATE` on sales | Already implemented — critical for concurrent counters |
-| Terminal registration | API to register `terminals` per shop — not yet implemented |
-| JWT includes `terminalId` | Pass from login, store on sale — not yet implemented |
-| Network bind | `HOST=0.0.0.0` with firewall rules |
-| Discovery | mDNS or static IP config in desktop app — TBD — needs confirmation |
+| MySQL transaction per sale | Already implemented — `runInTransaction` wraps each sale, critical for concurrent counters |
+| Terminal registration | Implemented — `POST /v1/terminals/register`, see POS terminal licensing in `.claude/CLAUDE.md` |
+| JWT includes `terminalId` | Implemented — terminal resolved at login, carried in the JWT, re-signed on refresh |
+| Network bind | `HOST=0.0.0.0` with firewall rules, or behind nginx (see Deployment section) |
+| Discovery | Static per-shop deployment; no mDNS/auto-discovery — TBD — needs confirmation |
 
-## SQLite concurrency limits
+## MySQL concurrency model
 
-- WAL mode supports multiple readers + one writer
-- Expect `busy_timeout=5000` retries under load
-- Do not mount DB on network share (SMB) — server must be local to the DB file
+- One shared `mysql2/promise` connection pool per API process (`connection.ts`, `connectionLimit: 10`); every tenant and terminal shares this pool — not sized per tenant count.
+- A sale's FEFO batch candidates are row-locked with `SELECT ... FOR UPDATE` inside the sale's transaction (`loadBuildContext()` in `sales.repository.ts`), so two concurrent sales touching the same product's batches serialize instead of racing.
+- `withNamedLock()` (`connection.ts`) takes a MySQL named lock (`GET_LOCK`) for cases where no row exists yet to lock pessimistically (e.g. signup verification send).
+- This has not been load-tested at scale — see the capacity review discussion in `.claude/CLAUDE.md` and the project's own notes for what remains unverified (shared pool sizing, several per-process in-memory caches that block horizontal scaling, missing `shop_id` columns on `sale_items`/`inventory_balances`).
 
 ## Desktop changes needed
 
