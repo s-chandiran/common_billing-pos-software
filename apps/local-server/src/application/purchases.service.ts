@@ -851,6 +851,7 @@ function buildConfirmItems(items: ConfirmSource[]): ConfirmItemInput[] {
 
     confirmItems.push({
       id: item.id,
+      sNo: item.sNo,
       productId: matchStatus === 'MATCHED' ? item.productId : null,
       matchStatus,
       productName: item.productName,

@@ -193,6 +193,9 @@ export interface ItemPatch {
 
 export interface ConfirmItemInput {
   id: string;
+  /** The invoice's own line number — used only to name the line in an error message
+   *  (confirmWithin()'s per-item catch), never as a lookup key. */
+  sNo: number;
   productId: string | null;
   matchStatus: 'MATCHED' | 'NEW';
   productName: string;
