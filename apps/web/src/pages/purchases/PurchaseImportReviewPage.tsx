@@ -17,6 +17,7 @@ import { ApiError } from '../../api/client.js';
 import { getAccessToken } from '../../lib/session.js';
 import {
   deriveStripPricing,
+  gstFactor,
   isStripTabletRow,
   isUsableBatch,
   isUsableExpiry,
@@ -28,7 +29,9 @@ import {
   type IssueField,
   type SaleRateUnit,
 } from '../../lib/purchase-line.js';
+import { IconCheck, IconPencil } from '../../components/ActionIcons.js';
 import { ProductQrLabel } from '../../components/ProductQrLabel.js';
+import { TooltipButton } from '../../components/TooltipButton.js';
 
 const PAGE_SIZE = 10;
 
@@ -40,11 +43,27 @@ const DEFAULT_RATE_BASIS: RateBasis = 'FLAT';
 
 /** The grid columns a reviewer can show via the "Columns" button, persisted per browser (a UI
  *  convenience, not shared state — see apps/web/src/lib/theme.ts for the same localStorage
- *  pattern). The always-visible core is Product Name, Match, Batch No., Exp. Date, Quantity,
- *  Tablets / strip, Sale Rate, Purchase Cost, Status and Actions. Everything here is hidden by
- *  default; the three derived totals are read-only (computed from the typed inputs) and are also
- *  in the footer row and the "Invoice details" drawer, so hiding them hides nothing. MRP/HSN stay
- *  in that drawer — a second top-level edit point for the same field would be a correctness risk. */
+ *  pattern). The always-visible core is S No, Product Name, Match, MRP, Purchase Rate, Quantity,
+ *  Sale Rate, Tablets / strip and Actions (which holds the Edit/Done toggle, plus an Accept
+ *  checkbox on rows still needing review) — in that column order. S No through Purchase Rate
+ *  still follows the printed supplier invoice's own layout (S No, HSN, Product, Batch, Exp, MRP,
+ *  their rate — our Purchase Rate); Sale Rate — what WE charge, which never appears on a
+ *  supplier's bill — sits right after Quantity (v6) rather than at the end, so the reviewer's own
+ *  price decision is visible without scrolling past every invoice-matching column; Tablet Price,
+ *  Profit and Margin (everything else derived from Sale Rate) stay grouped at the very end. HSN
+ *  Code, Batch No. and Exp. Date rarely change on a given invoice and moved from always-visible to
+ *  optional once the GST/MRP columns alongside them made the table wide, but (v6) default back to
+ *  visible — same for Amount, Taxable Amount, IGST % and IGST Amt — to match a reference vendor
+ *  invoice layout; reopen/hide any of them via Columns per invoice. Purchase total and Sales total
+ *  also default to visible (so the headline financial figures are on screen without an extra
+ *  click); Profit and Margin default to hidden — they're rounding-sensitive (see
+ *  lineSalesPaise() in purchase-line.ts) and easier to misread as "wrong" at a glance than the two
+ *  totals they're derived from. Everything else here also defaults to hidden, including the
+ *  catalog-snapshot fields (SKU/Pack/GST %/Pharmacy), which replaced the old "Invoice details"
+ *  accordion — every field on this screen now lives in a real column, either always-visible or
+ *  opt-in via Columns; there is no hidden drawer any more. All four totals/margin figures are
+ *  read-only derived totals also shown in the footer row (the three totals), so hiding them hides
+ *  nothing. */
 type OptionalColumn =
   | 'free'
   | 'scheme'
@@ -52,37 +71,92 @@ type OptionalColumn =
   | 'discPercent'
   | 'margin'
   | 'barcode'
+  | 'hsnCode'
+  | 'batchNo'
+  | 'expDate'
   | 'purchaseUnit'
   | 'baseUnit'
   | 'tabletPrice'
   | 'purchaseTotal'
   | 'salesTotal'
-  | 'profit';
+  | 'profit'
+  | 'cgstPercent'
+  | 'sgstPercent'
+  | 'cgstAmount'
+  | 'sgstAmount'
+  | 'taxType'
+  | 'igstPercent'
+  | 'igstAmount'
+  | 'amount'
+  | 'taxableAmount'
+  | 'sku'
+  | 'catalogPack'
+  | 'catalogGstPercent'
+  | 'pharmacy';
 
 const OPTIONAL_COLUMNS: Array<{ key: OptionalColumn; label: string }> = [
   { key: 'barcode', label: 'Barcode' },
+  { key: 'hsnCode', label: 'HSN Code' },
+  { key: 'batchNo', label: 'Batch No.' },
+  { key: 'expDate', label: 'Exp. Date' },
   { key: 'free', label: 'Free' },
   { key: 'purchaseUnit', label: 'Purchase Unit' },
   { key: 'baseUnit', label: 'Base Unit' },
+  { key: 'amount', label: 'Amount' },
+  { key: 'taxableAmount', label: 'Taxable Amount' },
+  { key: 'cgstPercent', label: 'CGST %' },
+  { key: 'sgstPercent', label: 'SGST %' },
+  { key: 'cgstAmount', label: 'CGST Amt' },
+  { key: 'sgstAmount', label: 'SGST Amt' },
+  { key: 'taxType', label: 'Tax Type' },
+  { key: 'igstPercent', label: 'IGST %' },
+  { key: 'igstAmount', label: 'IGST Amt' },
   { key: 'tabletPrice', label: 'Tablet Price' },
   { key: 'scheme', label: 'Scheme' },
   { key: 'schPercent', label: 'Sch %' },
   { key: 'discPercent', label: 'Disc %' },
-  { key: 'purchaseTotal', label: 'Purchase total' },
-  { key: 'salesTotal', label: 'Sales total' },
+  { key: 'sku', label: 'SKU' },
+  { key: 'catalogPack', label: 'Pack' },
+  { key: 'catalogGstPercent', label: 'GST % (catalog)' },
+  { key: 'pharmacy', label: 'Pharmacy' },
+  { key: 'purchaseTotal', label: 'Purchase total (incl. GST)' },
+  { key: 'salesTotal', label: 'Sales total (incl. GST)' },
   { key: 'profit', label: 'Profit' },
   { key: 'margin', label: 'Margin' },
 ];
 
 // v2: the default flipped from "all on" to "all off", so a v1 value saved while everything was
-// visible must not be read back.
-const COLUMNS_STORAGE_KEY = 'pos.purchaseReview.columns.v2';
+// visible must not be read back. v3: Purchase total / Sales total / Profit / Margin flipped back
+// to default-visible (the rest stay default-hidden). v4: Profit and Margin flipped back to
+// default-hidden again — the user found their rounding-sensitive values confusing until the
+// underlying Sales Total rounding issue was fixed (see lineSalesPaise() in purchase-line.ts);
+// Purchase total and Sales total stay default-visible. v5: HSN Code / Batch No. / Exp. Date moved
+// from always-visible columns to optional ones (default hidden), and Tax Type / IGST % / IGST Amt
+// were added (also default hidden) — a v4 value has no entries for any of these six keys, so they
+// fall back to loadVisibleColumns()'s defaults either way, but the key is still bumped per this
+// file's established convention. v6: HSN Code / Batch No. / Exp. Date / Amount / Taxable Amount /
+// IGST % / IGST Amt flipped to default-visible (joining Purchase total / Sales total), to match a
+// reference vendor-invoice layout the user circled; Sale Rate and Sales total also moved earlier
+// in column order, from the very end to right after Quantity (see OPTIONAL_COLUMNS comment and
+// the <thead>/ReviewRow/<tfoot> column order below). Bumped each time so a value saved under the
+// old default doesn't mask the new one for existing users.
+const COLUMNS_STORAGE_KEY = 'pos.purchaseReview.columns.v6';
+const DEFAULT_VISIBLE_COLUMNS: OptionalColumn[] = [
+  'hsnCode',
+  'batchNo',
+  'expDate',
+  'amount',
+  'taxableAmount',
+  'igstPercent',
+  'igstAmount',
+  'purchaseTotal',
+  'salesTotal',
+];
 
 function loadVisibleColumns(): Record<OptionalColumn, boolean> {
-  const defaults = Object.fromEntries(OPTIONAL_COLUMNS.map((c) => [c.key, false])) as Record<
-    OptionalColumn,
-    boolean
-  >;
+  const defaults = Object.fromEntries(
+    OPTIONAL_COLUMNS.map((c) => [c.key, DEFAULT_VISIBLE_COLUMNS.includes(c.key)]),
+  ) as Record<OptionalColumn, boolean>;
   try {
     const raw = localStorage.getItem(COLUMNS_STORAGE_KEY);
     if (!raw) return defaults;
@@ -128,6 +202,18 @@ function rupees(paise: number | null | undefined): string {
 // in lib/purchase-line.ts (pure, unit-tested). Which unit a strip/tablet row's "Sale Rate" was
 // quoted in is a per-row reviewer choice — the PDF parser can't know it.
 const DEFAULT_SALE_RATE_UNIT: SaleRateUnit = 'STRIP';
+
+/** A row is either intrastate (CGST+SGST) or interstate (IGST) — never both at once. Unlike
+ *  saleRateUnits (a fixed default, since the PDF never states a unit), the tax type has a real
+ *  signal in the data: the PDF parser already detects an "IGST layout" invoice and fills
+ *  igstPercent, zeroing cgstPercent/sgstPercent (see pdf-to-text-parser.ts). So the default here
+ *  is derived from the row itself — igstPercent > 0 means IGST — not a fixed constant, with the
+ *  reviewer able to override it per row via the Tax Type column when the parser gets it wrong. */
+type TaxType = 'CGST_SGST' | 'IGST';
+
+function rowTaxType(item: PurchaseInvoiceItemView, overrides: Record<string, TaxType>): TaxType {
+  return overrides[item.id] ?? (item.igstPercent > 0 ? 'IGST' : 'CGST_SGST');
+}
 
 function withImportDefaults(item: PurchaseInvoiceItemView): PurchaseInvoiceItemView {
   // Unit fields must be resolved to their defaults *before* checking whether
@@ -179,10 +265,15 @@ function withImportDefaults(item: PurchaseInvoiceItemView): PurchaseInvoiceItemV
 }
 
 /** Margin % on the line, computed and displayed only — never sent to the server (same rule as
- *  the existing Profit column). null when there's nothing to divide by yet. */
+ *  the existing Profit column). `sellingPricePaise` is GST-inclusive (Sale Rate/MRP are shelf
+ *  prices); `purchaseCostPaise` is ex-GST — converted to the same ex-GST basis before comparing,
+ *  same reasoning as `lineProfitPaise()` in purchase-line.ts. null when there's nothing to divide
+ *  by yet. */
 function marginPercent(item: PurchaseInvoiceItemView): number | null {
   if (item.sellingPricePaise == null || item.sellingPricePaise <= 0 || item.purchaseCostPaise == null) return null;
-  return ((item.sellingPricePaise - item.purchaseCostPaise) / item.sellingPricePaise) * 100;
+  const exGstSellingPricePaise = Math.round(item.sellingPricePaise / gstFactor(item));
+  if (exGstSellingPricePaise <= 0) return null;
+  return ((exGstSellingPricePaise - item.purchaseCostPaise) / exGstSellingPricePaise) * 100;
 }
 
 /** A blank row for the reviewer to fill in by hand — see the "+ New medicine" button. Starts in
@@ -213,6 +304,8 @@ function blankManualItem(nextSno: number): PurchaseInvoiceItemView {
     cgstPaise: 0,
     sgstPercent: 0,
     sgstPaise: 0,
+    igstPercent: 0,
+    igstPaise: 0,
     totalPaise: 0,
     productId: null,
     matchStatus: 'NEW',
@@ -340,6 +433,9 @@ export function PurchaseImportReviewPage({
   // per-row reviewer choice, since the PDF never states this. Missing entry means the default
   // (DEFAULT_SALE_RATE_UNIT, 'STRIP'), matching what withImportDefaults() already assumed.
   const [saleRateUnits, setSaleRateUnits] = useState<Record<string, SaleRateUnit>>({});
+  // Per-row CGST+SGST vs IGST override — missing entry means "trust the auto-detection" (see
+  // rowTaxType()). Only present once a reviewer has manually flipped a row's Tax Type.
+  const [taxTypeOverrides, setTaxTypeOverrides] = useState<Record<string, TaxType>>({});
   const [showLabels, setShowLabels] = useState(false);
   // How each row's typed Purchase Cost is interpreted (flat vs GST-inclusive) — UI-only.
   const [rateBasisById, setRateBasisById] = useState<Record<string, RateBasis>>({});
@@ -445,6 +541,7 @@ export function PurchaseImportReviewPage({
     | 'quantity'
     | 'cgstPercent'
     | 'sgstPercent'
+    | 'igstPercent'
     | 'purchaseUnit'
     | 'baseUnit'
     | 'packSize'
@@ -511,7 +608,13 @@ export function PurchaseImportReviewPage({
         // never typed. confirm() sends these figures and the server prices stock from
         // amountPaise, so a stale value here would import the wrong cost. Untouched rows keep
         // their parsed amounts.
-        if ('quantity' in patch || 'purchaseCostPaise' in patch || 'cgstPercent' in patch || 'sgstPercent' in patch) {
+        if (
+          'quantity' in patch ||
+          'purchaseCostPaise' in patch ||
+          'cgstPercent' in patch ||
+          'sgstPercent' in patch ||
+          'igstPercent' in patch
+        ) {
           const amounts = recalcLineAmounts(next);
           if (amounts) Object.assign(next, amounts);
         }
@@ -536,6 +639,13 @@ export function PurchaseImportReviewPage({
     setStatus(null);
   }
 
+  /** Flips a row's CGST+SGST / IGST tax type and zeroes out whichever side is no longer in use,
+   *  so the two never both carry a non-zero value after a manual switch. */
+  function setRowTaxType(id: string, type: TaxType) {
+    setTaxTypeOverrides((current) => ({ ...current, [id]: type }));
+    editReviewField(id, type === 'IGST' ? { cgstPercent: 0, sgstPercent: 0 } : { igstPercent: 0 });
+  }
+
   /** Appends a blank row the reviewer fills in by hand, and opens it for editing immediately —
    *  reuses the existing edit-mode machinery rather than a separate mode system. */
   function addManualRow() {
@@ -555,9 +665,9 @@ export function PurchaseImportReviewPage({
         if (item.id !== id || item.purchaseCostPaise == null) return item;
         const from = rateBasisById[id] ?? DEFAULT_RATE_BASIS;
         if (from === basis) return item;
-        const gstFactor = 1 + (item.cgstPercent + item.sgstPercent) / 100;
-        const flatPaise = from === 'NET' ? Math.round(item.purchaseCostPaise * gstFactor) : item.purchaseCostPaise;
-        const nextPaise = basis === 'NET' ? Math.round(flatPaise / gstFactor) : flatPaise;
+        const factor = gstFactor(item);
+        const flatPaise = from === 'NET' ? Math.round(item.purchaseCostPaise * factor) : item.purchaseCostPaise;
+        const nextPaise = basis === 'NET' ? Math.round(flatPaise / factor) : flatPaise;
         const next = { ...item, purchaseCostPaise: nextPaise };
         return { ...next, ...recalcLineAmounts(next) };
       }),
@@ -586,6 +696,7 @@ export function PurchaseImportReviewPage({
       taxablePaise: items.reduce((sum, item) => sum + item.taxablePaise, 0),
       cgstPaise: items.reduce((sum, item) => sum + item.cgstPaise, 0),
       sgstPaise: items.reduce((sum, item) => sum + item.sgstPaise, 0),
+      igstPaise: items.reduce((sum, item) => sum + item.igstPaise, 0),
       totalPaise: items.reduce((sum, item) => sum + item.totalPaise, 0),
       salesPaise: items.reduce((sum, item) => sum + (lineSalesPaise(item) ?? 0), 0),
       profitPaise: items.reduce((sum, item) => sum + (lineProfitPaise(item) ?? 0), 0),
@@ -631,23 +742,6 @@ export function PurchaseImportReviewPage({
     items.every(rowReady) &&
     headerReady;
 
-  // The 4 catalog-snapshot columns (SKU/Pack/GST %/Pharmacy) are only ever
-  // filled once matching to an existing product ships; until then every row
-  // is always blank ('—') here, so hide the whole group rather than show 4
-  // dead columns. Checked against the full item list, not just the current
-  // page, so the columns don't appear/disappear while paging.
-  const showCatalogSnapshot = useMemo(
-    () =>
-      items.some(
-        (item) =>
-          item.productSku != null ||
-          item.productPackLabel != null ||
-          item.productGstRatePercent != null ||
-          item.productIsPharmacy != null,
-      ),
-    [items],
-  );
-
   // Read from the freshly fetched view, not the locally-defaulted `items`
   // state (withImportDefaults blanks productId/matchedProduct on every
   // load so pre-confirm editing always treats a row as a new product).
@@ -679,6 +773,7 @@ export function PurchaseImportReviewPage({
       saleRatePaise: item.saleRatePaise,
       cgstPercent: item.cgstPercent,
       sgstPercent: item.sgstPercent,
+      igstPercent: item.igstPercent,
       purchaseCostPaise: item.purchaseCostPaise,
       quantity: item.quantity,
       purchaseUnit: item.purchaseUnit ? (item.purchaseUnit as PurchaseUnit) : null,
@@ -749,6 +844,7 @@ export function PurchaseImportReviewPage({
             saleRatePaise: item.saleRatePaise,
             cgstPercent: item.cgstPercent,
             sgstPercent: item.sgstPercent,
+            igstPercent: item.igstPercent,
             purchaseCostPaise: item.purchaseCostPaise,
             quantity: item.quantity,
             purchaseUnit: item.purchaseUnit ? (item.purchaseUnit as PurchaseUnit) : null,
@@ -767,6 +863,7 @@ export function PurchaseImportReviewPage({
             taxablePaise: item.taxablePaise,
             cgstPaise: item.cgstPaise,
             sgstPaise: item.sgstPaise,
+            igstPaise: item.igstPaise,
             totalPaise: item.totalPaise,
           })),
         });
@@ -841,7 +938,7 @@ export function PurchaseImportReviewPage({
           ) : null}
           {!confirmed ? (
             <button type="button" onClick={() => void handleConfirm()} disabled={!canConfirm || saving}>
-              {saving ? 'Working…' : 'Confirm import'}
+              {saving ? 'Working…' : `Add ${items.length} item${items.length === 1 ? '' : 's'} to stock`}
             </button>
           ) : null}
           {confirmed && printLabelItems.length > 0 ? (
@@ -862,19 +959,18 @@ export function PurchaseImportReviewPage({
 
       <div className="muted review-help">
         <p>
-          Check the details read from your PDF. Click <strong>Edit</strong> on a row to fix anything.
+          Review the details extracted from your PDF. Click the pencil icon to edit a row.
         </p>
         {pending ? (
           <>
-            <p>Same product name already in your stock? We add to it. New name? We create a new product.</p>
+            <p>Existing medicines will be updated with the purchased stock. New medicines will be added to your inventory.</p>
             <p>
-              Nothing is saved until you click <strong>Confirm import</strong>. If you leave this page, the bill is
-              discarded.
+              Nothing is saved until you click <strong>Confirm</strong> below. Leaving this page will discard the import.
             </p>
           </>
         ) : (
           <p>
-            Edit a row, then click <strong>Save draft</strong> or <strong>Confirm import</strong>.
+            Edit a row, then click <strong>Save draft</strong> or <strong>Confirm</strong> below.
           </p>
         )}
         {blockers.review > 0 ? (
@@ -957,27 +1053,51 @@ export function PurchaseImportReviewPage({
           <table className="review-table table-card-mobile label-stack">
             <thead>
               <tr>
+                {/* Columns up to and including "Purchase total" follow the printed supplier
+                    invoice's own column order (S No, HSN, Product, Batch, Exp, MRP, the
+                    supplier's rate — our Purchase Rate, Qty, Amount, Taxable, CGST/SGST, Total).
+                    Our own pricing decision — Sale Rate (what WE charge), which never appears on
+                    a supplier's bill — sits right after Quantity (v6), ahead of the
+                    quantity-adjustment columns and Tablets / strip, so it's visible without
+                    scrolling past the rest of the invoice-matching block; Tablet Price, Profit
+                    and Margin (also derived from Sale Rate) stay grouped at the very end. See
+                    CLAUDE.md for the full reasoning. */}
+                <th>S No</th>
+                {visibleColumns.hsnCode ? <th>HSN Code</th> : null}
                 <th>Product Name</th>
                 <th>Match</th>
                 {visibleColumns.barcode ? <th>Barcode</th> : null}
-                <th>Batch No.</th>
-                <th>Exp. Date</th>
+                {visibleColumns.batchNo ? <th>Batch No.</th> : null}
+                {visibleColumns.expDate ? <th>Exp. Date</th> : null}
+                <th>MRP (per unit)</th>
+                <th>Purchase Rate</th>
                 <th>Quantity</th>
-                {visibleColumns.free ? <th>Free</th> : null}
-                <th>Tablets / strip</th>
-                {visibleColumns.purchaseUnit ? <th>Purchase Unit</th> : null}
-                {visibleColumns.baseUnit ? <th>Base Unit</th> : null}
                 <th>Sale Rate</th>
-                {visibleColumns.tabletPrice ? <th>Tablet Price</th> : null}
-                <th>Purchase Cost</th>
+                {visibleColumns.salesTotal ? <th>Sales total (incl. GST)</th> : null}
+                {visibleColumns.free ? <th>Free</th> : null}
                 {visibleColumns.scheme ? <th>Scheme</th> : null}
                 {visibleColumns.schPercent ? <th>Sch %</th> : null}
                 {visibleColumns.discPercent ? <th>Disc %</th> : null}
-                {visibleColumns.purchaseTotal ? <th>Purchase total</th> : null}
-                {visibleColumns.salesTotal ? <th>Sales total</th> : null}
+                <th>Tablets / strip</th>
+                {visibleColumns.purchaseUnit ? <th>Purchase Unit</th> : null}
+                {visibleColumns.baseUnit ? <th>Base Unit</th> : null}
+                {visibleColumns.amount ? <th>Amount</th> : null}
+                {visibleColumns.taxableAmount ? <th>Taxable Amount</th> : null}
+                {visibleColumns.cgstPercent ? <th>CGST %</th> : null}
+                {visibleColumns.sgstPercent ? <th>SGST %</th> : null}
+                {visibleColumns.cgstAmount ? <th>CGST Amt</th> : null}
+                {visibleColumns.sgstAmount ? <th>SGST Amt</th> : null}
+                {visibleColumns.taxType ? <th>Tax Type</th> : null}
+                {visibleColumns.igstPercent ? <th>IGST %</th> : null}
+                {visibleColumns.igstAmount ? <th>IGST Amt</th> : null}
+                {visibleColumns.purchaseTotal ? <th>Purchase total (incl. GST)</th> : null}
+                {visibleColumns.tabletPrice ? <th>Tablet Price</th> : null}
                 {visibleColumns.profit ? <th>Profit</th> : null}
                 {visibleColumns.margin ? <th>Margin</th> : null}
-                <th>Status</th>
+                {visibleColumns.sku ? <th>SKU</th> : null}
+                {visibleColumns.catalogPack ? <th>Pack</th> : null}
+                {visibleColumns.catalogGstPercent ? <th>GST %</th> : null}
+                {visibleColumns.pharmacy ? <th>Pharmacy</th> : null}
                 <th>Actions</th>
               </tr>
             </thead>
@@ -994,39 +1114,65 @@ export function PurchaseImportReviewPage({
                   onEditField={(patch) => editReviewField(item.id, patch)}
                   onSetMatch={(productId) => setItemMatch(item.id, productId)}
                   onSetSaleRateUnit={(unit) => setSaleRateUnit(item.id, unit)}
-                  showCatalogSnapshot={showCatalogSnapshot}
                   rateBasis={rateBasisById[item.id] ?? DEFAULT_RATE_BASIS}
                   onSetRateBasis={(basis) => setRateBasis(item.id, basis)}
+                  taxType={rowTaxType(item, taxTypeOverrides)}
+                  onSetTaxType={(type) => setRowTaxType(item.id, type)}
                   visibleColumns={visibleColumns}
                 />
               ))}
             </tbody>
             <tfoot>
               <tr className="totals-row">
-                <td colSpan={visibleColumns.barcode ? 5 : 4}>
+                <td
+                  colSpan={
+                    3 +
+                    (visibleColumns.barcode ? 1 : 0) +
+                    (visibleColumns.hsnCode ? 1 : 0) +
+                    (visibleColumns.batchNo ? 1 : 0) +
+                    (visibleColumns.expDate ? 1 : 0)
+                  }
+                >
                   Total — all {items.length} rows ({totals.ok} OK, {totals.review} review
                   {blockers.unresolvedMatch > 0 ? `, ${blockers.unresolvedMatch} unresolved match` : ''})
                   <div className="muted">
-                    Purchase {rupees(totals.totalPaise)} · Sales {rupees(totals.salesPaise)} · Profit{' '}
-                    {rupees(totals.profitPaise)}
+                    Purchase (incl. GST) {rupees(totals.totalPaise)} · Sales (incl. GST){' '}
+                    {rupees(totals.salesPaise)} · Profit {rupees(totals.profitPaise)}
                   </div>
                 </td>
+                {/* MRP */}
+                <td />
+                {/* Purchase Rate */}
+                <td />
                 <td>{totals.quantity}</td>
+                {/* Sale Rate */}
+                <td />
+                {visibleColumns.salesTotal ? <td>{rupees(totals.salesPaise)}</td> : null}
                 {visibleColumns.free ? <td /> : null}
-                <td />
-                {visibleColumns.purchaseUnit ? <td /> : null}
-                {visibleColumns.baseUnit ? <td /> : null}
-                <td />
-                {visibleColumns.tabletPrice ? <td /> : null}
-                <td />
                 {visibleColumns.scheme ? <td /> : null}
                 {visibleColumns.schPercent ? <td /> : null}
                 {visibleColumns.discPercent ? <td /> : null}
+                {/* Tablets / strip */}
+                <td />
+                {visibleColumns.purchaseUnit ? <td /> : null}
+                {visibleColumns.baseUnit ? <td /> : null}
+                {visibleColumns.amount ? <td>{rupees(totals.amountPaise)}</td> : null}
+                {visibleColumns.taxableAmount ? <td>{rupees(totals.taxablePaise)}</td> : null}
+                {visibleColumns.cgstPercent ? <td /> : null}
+                {visibleColumns.sgstPercent ? <td /> : null}
+                {visibleColumns.cgstAmount ? <td>{rupees(totals.cgstPaise)}</td> : null}
+                {visibleColumns.sgstAmount ? <td>{rupees(totals.sgstPaise)}</td> : null}
+                {visibleColumns.taxType ? <td /> : null}
+                {visibleColumns.igstPercent ? <td /> : null}
+                {visibleColumns.igstAmount ? <td>{rupees(totals.igstPaise)}</td> : null}
                 {visibleColumns.purchaseTotal ? <td>{rupees(totals.totalPaise)}</td> : null}
-                {visibleColumns.salesTotal ? <td>{rupees(totals.salesPaise)}</td> : null}
+                {visibleColumns.tabletPrice ? <td /> : null}
                 {visibleColumns.profit ? <td>{rupees(totals.profitPaise)}</td> : null}
                 {visibleColumns.margin ? <td /> : null}
-                <td />
+                {visibleColumns.sku ? <td /> : null}
+                {visibleColumns.catalogPack ? <td /> : null}
+                {visibleColumns.catalogGstPercent ? <td /> : null}
+                {visibleColumns.pharmacy ? <td /> : null}
                 <td />
               </tr>
             </tfoot>
@@ -1089,7 +1235,7 @@ export function PurchaseImportReviewPage({
           </div>
           <div className="purchase-bill-footer-item">
             <span className="invoice-detail-label">GST</span>
-            {rupees(totals.cgstPaise + totals.sgstPaise)}
+            {rupees(totals.cgstPaise + totals.sgstPaise + totals.igstPaise)}
           </div>
           <div className="purchase-bill-footer-item">
             <span className="invoice-detail-label">Round off</span>
@@ -1286,9 +1432,10 @@ function ReviewRow({
   onEditField,
   onSetMatch,
   onSetSaleRateUnit,
-  showCatalogSnapshot,
   rateBasis,
   onSetRateBasis,
+  taxType,
+  onSetTaxType,
   visibleColumns,
 }: {
   item: PurchaseInvoiceItemView;
@@ -1300,7 +1447,6 @@ function ReviewRow({
   onAcceptParse: () => void;
   onSetMatch: (productId: string | null) => void;
   onSetSaleRateUnit: (unit: SaleRateUnit) => void;
-  showCatalogSnapshot: boolean;
   onEditField: (
     patch: Partial<
       Pick<
@@ -1315,6 +1461,7 @@ function ReviewRow({
         | 'quantity'
         | 'cgstPercent'
         | 'sgstPercent'
+        | 'igstPercent'
         | 'purchaseUnit'
         | 'baseUnit'
         | 'packSize'
@@ -1332,6 +1479,8 @@ function ReviewRow({
   ) => void;
   rateBasis: RateBasis;
   onSetRateBasis: (basis: RateBasis) => void;
+  taxType: TaxType;
+  onSetTaxType: (type: TaxType) => void;
   visibleColumns: Record<OptionalColumn, boolean>;
 }) {
   const reviewRequired = item.parseStatus === 'REVIEW_REQUIRED';
@@ -1342,10 +1491,6 @@ function ReviewRow({
   const salesPaise = lineSalesPaise(item);
   const profitPaise = lineProfitPaise(item);
   const marginPct = marginPercent(item);
-  // 10 always-visible columns (Product, Match, Batch, Exp, Qty, Tablets/strip, Sale Rate,
-  // Purchase Cost, Status, Actions) plus whichever optional ones are switched on.
-  const columnCount = 10 + Object.values(visibleColumns).filter(Boolean).length;
-  const [detailsOpen, setDetailsOpen] = useState(false);
   const rowClass = reviewRequired ? 'row-amber' : undefined;
   const rowRef = useRef<HTMLTableRowElement>(null);
   const issues = rowFieldIssues(item, saleRateUnit);
@@ -1399,8 +1544,22 @@ function ReviewRow({
   }
   const invalid = (field: IssueField) => (issues[field]?.level === 'error' ? true : undefined);
   return (
-    <>
     <tr className={rowClass} ref={rowRef} onKeyDown={handleRowKeyDown}>
+      <td data-label="S No">{item.sNo}</td>
+      {visibleColumns.hsnCode ? (
+        <td data-label="HSN Code">
+          {editing ? (
+            <input
+              value={item.hsnCode ?? ''}
+              disabled={disabled}
+              aria-label="HSN code"
+              onChange={(e) => onEditField({ hsnCode: e.target.value })}
+            />
+          ) : (
+            (item.hsnCode ?? '—')
+          )}
+        </td>
+      ) : null}
       <td className="review-name" data-label="Product Name">
         {editing && item.isManual ? (
           <MedicineAutocomplete
@@ -1471,34 +1630,85 @@ function ReviewRow({
           )}
         </td>
       ) : null}
-      <td data-label="Batch No.">
-        {editBatchExp ? (
-          <input
-            value={item.batchNo}
+      {visibleColumns.batchNo ? (
+        <td data-label="Batch No.">
+          {editBatchExp ? (
+            <input
+              value={item.batchNo}
+              disabled={disabled}
+              aria-label="Corrected batch number"
+              aria-invalid={invalid('batchNo')}
+              onChange={(e) => onEditField({ batchNo: e.target.value })}
+            />
+          ) : (
+            item.batchNo
+          )}
+          {fieldHint('batchNo')}
+        </td>
+      ) : null}
+      {visibleColumns.expDate ? (
+        <td data-label="Exp. Date">
+          {editBatchExp ? (
+            <input
+              type="date"
+              value={isUsableExpiry(item.expDate) ? item.expDate : ''}
+              disabled={disabled}
+              aria-label="Corrected expiry date"
+              aria-invalid={invalid('expDate')}
+              onChange={(e) => onEditField({ expDate: e.target.value })}
+            />
+          ) : (
+            item.expDate
+          )}
+          {fieldHint('expDate')}
+        </td>
+      ) : null}
+      <td data-label="MRP">
+        {editing ? (
+          <MoneyInput
+            paise={item.mrpPaise}
             disabled={disabled}
-            aria-label="Corrected batch number"
-            aria-invalid={invalid('batchNo')}
-            onChange={(e) => onEditField({ batchNo: e.target.value })}
+            ariaLabel="MRP"
+            onPaise={(paise) => onEditField({ mrpPaise: paise })}
           />
         ) : (
-          item.batchNo
+          rupees(item.mrpPaise)
         )}
-        {fieldHint('batchNo')}
       </td>
-      <td data-label="Exp. Date">
-        {editBatchExp ? (
-          <input
-            type="date"
-            value={isUsableExpiry(item.expDate) ? item.expDate : ''}
+      <td data-label="Purchase Rate">
+        {editing ? (
+          <MoneyInput
+            paise={item.purchaseCostPaise ?? 0}
             disabled={disabled}
-            aria-label="Corrected expiry date"
-            aria-invalid={invalid('expDate')}
-            onChange={(e) => onEditField({ expDate: e.target.value })}
+            ariaLabel="Purchase Rate"
+            minZero
+            onPaise={(paise) => onEditField({ purchaseCostPaise: paise })}
           />
         ) : (
-          item.expDate
+          rupees(item.purchaseCostPaise)
         )}
-        {fieldHint('expDate')}
+        {perTabletCostPaise != null ? <div className="muted">{rupees(perTabletCostPaise)} / tablet</div> : null}
+        {fieldHint('purchaseCost')}
+        {editing ? (
+          <div className="unit-toggle" role="group" aria-label="Rate on bill">
+            <button
+              type="button"
+              className={rateBasis === 'FLAT' ? 'active' : undefined}
+              disabled={disabled}
+              onClick={() => onSetRateBasis('FLAT')}
+            >
+              Flat rate + GST
+            </button>
+            <button
+              type="button"
+              className={rateBasis === 'NET' ? 'active' : undefined}
+              disabled={disabled}
+              onClick={() => onSetRateBasis('NET')}
+            >
+              Net rate (incl. GST)
+            </button>
+          </div>
+        ) : null}
       </td>
       <td data-label="Quantity">
         {editing ? (
@@ -1515,99 +1725,6 @@ function ReviewRow({
           item.quantity
         )}
       </td>
-      {visibleColumns.free ? (
-        <td data-label="Free">
-          {editing ? (
-            <input
-              type="number"
-              step="1"
-              min="0"
-              value={item.freeQty ?? ''}
-              disabled={disabled}
-              aria-label="Free quantity"
-              onChange={(e) => {
-                const parsed = Math.round(Number(e.target.value));
-                onEditField({ freeQty: Number.isFinite(parsed) && parsed >= 0 ? parsed : null });
-              }}
-            />
-          ) : (
-            (item.freeQty ?? '—')
-          )}
-        </td>
-      ) : null}
-      <td data-label="Tablets / strip">
-        {stripRow ? (
-          <>
-            {editing ? (
-              <input
-                type="number"
-                step="1"
-                min="1"
-                value={item.packSize ?? ''}
-                disabled={disabled}
-                aria-label="Tablets per strip"
-                aria-invalid={invalid('packSize')}
-                onChange={(e) => {
-                  const parsed = Math.round(Number(e.target.value));
-                  onEditField({ packSize: Number.isFinite(parsed) && parsed > 0 ? parsed : null });
-                }}
-              />
-            ) : (
-              (item.packSize ?? '—')
-            )}
-            {tabletQty != null ? (
-              <div className="muted">
-                {item.quantity} × {item.packSize} = {tabletQty} tablets
-              </div>
-            ) : (
-              <div className="muted">tablets in 1 strip</div>
-            )}
-            {fieldHint('packSize')}
-          </>
-        ) : (
-          '—'
-        )}
-      </td>
-      {visibleColumns.purchaseUnit ? (
-        <td data-label="Purchase Unit">
-          {editing ? (
-            <select
-              value={item.purchaseUnit ?? ''}
-              disabled={disabled}
-              aria-label="Purchase unit"
-              onChange={(e) => onEditField({ purchaseUnit: e.target.value as PurchaseUnit })}
-            >
-              {PURCHASE_UNITS.map((unit) => (
-                <option key={unit} value={unit}>
-                  {unit}
-                </option>
-              ))}
-            </select>
-          ) : (
-            (item.purchaseUnit ?? '—')
-          )}
-        </td>
-      ) : null}
-      {visibleColumns.baseUnit ? (
-        <td data-label="Base Unit">
-          {editing ? (
-            <select
-              value={item.baseUnit ?? ''}
-              disabled={disabled}
-              aria-label="Base unit"
-              onChange={(e) => onEditField({ baseUnit: e.target.value as PurchaseBaseUnit })}
-            >
-              {PURCHASE_BASE_UNITS.map((unit) => (
-                <option key={unit} value={unit}>
-                  {unit}
-                </option>
-              ))}
-            </select>
-          ) : (
-            (item.baseUnit ?? '—')
-          )}
-        </td>
-      ) : null}
       <td data-label="Sale Rate">
         {editing ? (
           <MoneyInput
@@ -1646,65 +1763,29 @@ function ReviewRow({
           <div className="muted">{rupees(item.unitSellingPricePaise)} / tablet</div>
         ) : null}
       </td>
-      {visibleColumns.tabletPrice ? (
-        <td data-label="Tablet Price" className={stripRow ? undefined : item.unitSellingPricePaise == null ? 'muted' : undefined}>
+      {visibleColumns.salesTotal ? (
+        <td data-label="Sales total (incl. GST)">{salesPaise == null ? '—' : rupees(salesPaise)}</td>
+      ) : null}
+      {visibleColumns.free ? (
+        <td data-label="Free">
           {editing ? (
-            <MoneyInput
-              paise={
-                item.unitSellingPricePaise != null
-                  ? item.unitSellingPricePaise
-                  : item.packSize
-                    ? Math.round(item.saleRatePaise / item.packSize)
-                    : item.saleRatePaise
-              }
+            <input
+              type="number"
+              step="1"
+              min="0"
+              value={item.freeQty ?? ''}
               disabled={disabled}
-              ariaLabel="Tablet price"
-              onPaise={(paise) => onEditField({ unitSellingPricePaise: paise })}
+              aria-label="Free quantity"
+              onChange={(e) => {
+                const parsed = Math.round(Number(e.target.value));
+                onEditField({ freeQty: Number.isFinite(parsed) && parsed >= 0 ? parsed : null });
+              }}
             />
-          ) : item.unitSellingPricePaise != null ? (
-            rupees(item.unitSellingPricePaise)
-          ) : item.packSize ? (
-            rupees(Math.round(item.saleRatePaise / item.packSize))
           ) : (
-            '—'
+            (item.freeQty ?? '—')
           )}
         </td>
       ) : null}
-      <td data-label="Purchase Cost">
-        {editing ? (
-          <MoneyInput
-            paise={item.purchaseCostPaise ?? 0}
-            disabled={disabled}
-            ariaLabel="Purchase cost"
-            minZero
-            onPaise={(paise) => onEditField({ purchaseCostPaise: paise })}
-          />
-        ) : (
-          rupees(item.purchaseCostPaise)
-        )}
-        {perTabletCostPaise != null ? <div className="muted">{rupees(perTabletCostPaise)} / tablet</div> : null}
-        {fieldHint('purchaseCost')}
-        {editing ? (
-          <div className="unit-toggle" role="group" aria-label="Rate on bill">
-            <button
-              type="button"
-              className={rateBasis === 'FLAT' ? 'active' : undefined}
-              disabled={disabled}
-              onClick={() => onSetRateBasis('FLAT')}
-            >
-              Flat rate + GST
-            </button>
-            <button
-              type="button"
-              className={rateBasis === 'NET' ? 'active' : undefined}
-              disabled={disabled}
-              onClick={() => onSetRateBasis('NET')}
-            >
-              Net rate (incl. GST)
-            </button>
-          </div>
-        ) : null}
-      </td>
       {visibleColumns.scheme ? (
         <td data-label="Scheme">
           {editing ? (
@@ -1761,165 +1842,239 @@ function ReviewRow({
           )}
         </td>
       ) : null}
-      {visibleColumns.purchaseTotal ? <td data-label="Purchase total">{rupees(item.totalPaise)}</td> : null}
-      {visibleColumns.salesTotal ? (
-        <td data-label="Sales total">{salesPaise == null ? '—' : rupees(salesPaise)}</td>
+      <td data-label="Tablets / strip">
+        {stripRow ? (
+          <>
+            {editing ? (
+              <input
+                type="number"
+                step="1"
+                min="1"
+                value={item.packSize ?? ''}
+                disabled={disabled}
+                aria-label="Tablets per strip"
+                aria-invalid={invalid('packSize')}
+                onChange={(e) => {
+                  const parsed = Math.round(Number(e.target.value));
+                  onEditField({ packSize: Number.isFinite(parsed) && parsed > 0 ? parsed : null });
+                }}
+              />
+            ) : (
+              (item.packSize ?? '—')
+            )}
+            {tabletQty != null ? (
+              <div className="muted">
+                {item.quantity} × {item.packSize} = {tabletQty} tablets
+              </div>
+            ) : (
+              <div className="muted">tablets in 1 strip</div>
+            )}
+            {fieldHint('packSize')}
+          </>
+        ) : editing ? (
+          <input
+            type="number"
+            step="1"
+            min="1"
+            value={item.packSize ?? ''}
+            disabled={disabled}
+            aria-label="Pack size"
+            onChange={(e) => onEditField({ packSize: Math.max(1, Math.round(Number(e.target.value) || 1)) })}
+          />
+        ) : (
+          (item.packSize ?? '—')
+        )}
+      </td>
+      {visibleColumns.purchaseUnit ? (
+        <td data-label="Purchase Unit">
+          {editing ? (
+            <select
+              value={item.purchaseUnit ?? ''}
+              disabled={disabled}
+              aria-label="Purchase unit"
+              onChange={(e) => onEditField({ purchaseUnit: e.target.value as PurchaseUnit })}
+            >
+              {PURCHASE_UNITS.map((unit) => (
+                <option key={unit} value={unit}>
+                  {unit}
+                </option>
+              ))}
+            </select>
+          ) : (
+            (item.purchaseUnit ?? '—')
+          )}
+        </td>
+      ) : null}
+      {visibleColumns.baseUnit ? (
+        <td data-label="Base Unit">
+          {editing ? (
+            <select
+              value={item.baseUnit ?? ''}
+              disabled={disabled}
+              aria-label="Base unit"
+              onChange={(e) => onEditField({ baseUnit: e.target.value as PurchaseBaseUnit })}
+            >
+              {PURCHASE_BASE_UNITS.map((unit) => (
+                <option key={unit} value={unit}>
+                  {unit}
+                </option>
+              ))}
+            </select>
+          ) : (
+            (item.baseUnit ?? '—')
+          )}
+        </td>
+      ) : null}
+      {visibleColumns.amount ? <td data-label="Amount">{rupees(item.amountPaise)}</td> : null}
+      {visibleColumns.taxableAmount ? <td data-label="Taxable Amount">{rupees(item.taxablePaise)}</td> : null}
+      {visibleColumns.cgstPercent ? (
+        <td data-label="CGST %">
+          {taxType === 'IGST' ? (
+            '—'
+          ) : editing ? (
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              value={item.cgstPercent}
+              disabled={disabled}
+              aria-label="CGST %"
+              onChange={(e) => onEditField({ cgstPercent: Number(e.target.value) || 0 })}
+            />
+          ) : (
+            item.cgstPercent
+          )}
+        </td>
+      ) : null}
+      {visibleColumns.sgstPercent ? (
+        <td data-label="SGST %">
+          {taxType === 'IGST' ? (
+            '—'
+          ) : editing ? (
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              value={item.sgstPercent}
+              disabled={disabled}
+              aria-label="SGST %"
+              onChange={(e) => onEditField({ sgstPercent: Number(e.target.value) || 0 })}
+            />
+          ) : (
+            item.sgstPercent
+          )}
+        </td>
+      ) : null}
+      {visibleColumns.cgstAmount ? (
+        <td data-label="CGST Amt">{taxType === 'IGST' ? '—' : rupees(item.cgstPaise)}</td>
+      ) : null}
+      {visibleColumns.sgstAmount ? (
+        <td data-label="SGST Amt">{taxType === 'IGST' ? '—' : rupees(item.sgstPaise)}</td>
+      ) : null}
+      {visibleColumns.taxType ? (
+        <td data-label="Tax Type">
+          {editing ? (
+            <select
+              value={taxType}
+              disabled={disabled}
+              aria-label="Tax type"
+              onChange={(e) => onSetTaxType(e.target.value as TaxType)}
+            >
+              <option value="CGST_SGST">CGST+SGST</option>
+              <option value="IGST">IGST</option>
+            </select>
+          ) : taxType === 'IGST' ? (
+            'IGST'
+          ) : (
+            'CGST+SGST'
+          )}
+        </td>
+      ) : null}
+      {visibleColumns.igstPercent ? (
+        <td data-label="IGST %">
+          {taxType !== 'IGST' ? (
+            '—'
+          ) : editing ? (
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              value={item.igstPercent}
+              disabled={disabled}
+              aria-label="IGST %"
+              onChange={(e) => onEditField({ igstPercent: Number(e.target.value) || 0 })}
+            />
+          ) : (
+            item.igstPercent
+          )}
+        </td>
+      ) : null}
+      {visibleColumns.igstAmount ? (
+        <td data-label="IGST Amt">{taxType !== 'IGST' ? '—' : rupees(item.igstPaise)}</td>
+      ) : null}
+      {visibleColumns.purchaseTotal ? (
+        <td data-label="Purchase total (incl. GST)">{rupees(item.totalPaise)}</td>
+      ) : null}
+      {visibleColumns.tabletPrice ? (
+        <td data-label="Tablet Price" className={stripRow ? undefined : item.unitSellingPricePaise == null ? 'muted' : undefined}>
+          {editing ? (
+            <MoneyInput
+              paise={
+                item.unitSellingPricePaise != null
+                  ? item.unitSellingPricePaise
+                  : item.packSize
+                    ? Math.round(item.saleRatePaise / item.packSize)
+                    : item.saleRatePaise
+              }
+              disabled={disabled}
+              ariaLabel="Tablet price"
+              onPaise={(paise) => onEditField({ unitSellingPricePaise: paise })}
+            />
+          ) : item.unitSellingPricePaise != null ? (
+            rupees(item.unitSellingPricePaise)
+          ) : item.packSize ? (
+            rupees(Math.round(item.saleRatePaise / item.packSize))
+          ) : (
+            '—'
+          )}
+        </td>
       ) : null}
       {visibleColumns.profit ? <td data-label="Profit">{profitPaise == null ? '—' : rupees(profitPaise)}</td> : null}
       {visibleColumns.margin ? (
         <td data-label="Margin">{marginPct == null ? '—' : `${marginPct.toFixed(1)}%`}</td>
       ) : null}
-      <td data-label="Status">
-        {item.parseStatus === 'REVIEW_REQUIRED' ? (
-          <label className="accept-parse">
-            <input
-              type="checkbox"
-              disabled={disabled || !isUsableBatch(item.batchNo) || !isUsableExpiry(item.expDate)}
-              checked={false}
-              onChange={onAcceptParse}
-            />
-            Accept
-          </label>
-        ) : (
-          item.parseStatus
-        )}
-      </td>
+      {visibleColumns.sku ? <td data-label="SKU">{item.productSku ?? '—'}</td> : null}
+      {visibleColumns.catalogPack ? <td data-label="Pack">{item.productPackLabel ?? '—'}</td> : null}
+      {visibleColumns.catalogGstPercent ? (
+        <td data-label="GST %">{item.productGstRatePercent == null ? '—' : item.productGstRatePercent}</td>
+      ) : null}
+      {visibleColumns.pharmacy ? (
+        <td data-label="Pharmacy">{item.productIsPharmacy == null ? '—' : item.productIsPharmacy ? 'Yes' : 'No'}</td>
+      ) : null}
       <td className="review-actions" data-label="Actions">
-        <button
-          type="button"
-          className="ghost"
-          aria-expanded={detailsOpen}
-          onClick={() => setDetailsOpen((open) => !open)}
-        >
-          {detailsOpen ? 'Hide invoice details' : 'Invoice details'}
-        </button>
-        <button type="button" className="ghost" disabled={disabled} onClick={onToggleEdit}>
-          {editing ? 'Done' : 'Edit'}
-        </button>
+        <div className="row-actions">
+          {item.parseStatus === 'REVIEW_REQUIRED' ? (
+            <label className="accept-parse">
+              <input
+                type="checkbox"
+                disabled={disabled || !isUsableBatch(item.batchNo) || !isUsableExpiry(item.expDate)}
+                checked={false}
+                onChange={onAcceptParse}
+              />
+              Accept
+            </label>
+          ) : null}
+          <TooltipButton
+            type="button"
+            className={editing ? 'ghost icon-btn done' : 'ghost icon-btn edit'}
+            tooltip={editing ? 'Done' : 'Edit'}
+            disabled={disabled}
+            onClick={onToggleEdit}
+          >
+            {editing ? <IconCheck /> : <IconPencil />}
+          </TooltipButton>
+        </div>
       </td>
     </tr>
-    {detailsOpen ? (
-      <tr className={`invoice-details-row${rowClass ? ` ${rowClass}` : ''}`}>
-        <td colSpan={columnCount}>
-          <div className="invoice-details">
-            <div>
-              <span className="invoice-detail-label">S No</span>
-              {item.sNo}
-            </div>
-            <div>
-              <span className="invoice-detail-label">HSN</span>
-              {editing ? (
-                <input
-                  value={item.hsnCode ?? ''}
-                  disabled={disabled}
-                  aria-label="HSN code"
-                  onChange={(e) => onEditField({ hsnCode: e.target.value })}
-                />
-              ) : (
-                (item.hsnCode ?? '—')
-              )}
-            </div>
-            <div>
-              <span className="invoice-detail-label">MRP</span>
-              {editing ? (
-                <MoneyInput
-                  paise={item.mrpPaise}
-                  disabled={disabled}
-                  ariaLabel="MRP"
-                  onPaise={(paise) => onEditField({ mrpPaise: paise })}
-                />
-              ) : (
-                rupees(item.mrpPaise)
-              )}
-            </div>
-            <div>
-              <span className="invoice-detail-label">Pack size</span>
-              {stripRow ? (
-                (item.packSize ?? '—')
-              ) : editing ? (
-                <input
-                  type="number"
-                  step="1"
-                  min="1"
-                  value={item.packSize ?? ''}
-                  disabled={disabled}
-                  aria-label="Pack size"
-                  onChange={(e) => onEditField({ packSize: Math.max(1, Math.round(Number(e.target.value) || 1)) })}
-                />
-              ) : (
-                (item.packSize ?? '—')
-              )}
-            </div>
-            <div>
-              <span className="invoice-detail-label">Amount</span>
-              {rupees(item.amountPaise)}
-            </div>
-            <div>
-              <span className="invoice-detail-label">Taxable amount</span>
-              {rupees(item.taxablePaise)}
-            </div>
-            <div>
-              <span className="invoice-detail-label">CGST %</span>
-              {editing ? (
-                <input
-                  type="number"
-                  step="0.01"
-                  value={item.cgstPercent}
-                  disabled={disabled}
-                  aria-label="CGST %"
-                  onChange={(e) => onEditField({ cgstPercent: Number(e.target.value) || 0 })}
-                />
-              ) : (
-                item.cgstPercent
-              )}
-            </div>
-            <div>
-              <span className="invoice-detail-label">CGST amount</span>
-              {rupees(item.cgstPaise)}
-            </div>
-            <div>
-              <span className="invoice-detail-label">SGST %</span>
-              {editing ? (
-                <input
-                  type="number"
-                  step="0.01"
-                  value={item.sgstPercent}
-                  disabled={disabled}
-                  aria-label="SGST %"
-                  onChange={(e) => onEditField({ sgstPercent: Number(e.target.value) || 0 })}
-                />
-              ) : (
-                item.sgstPercent
-              )}
-            </div>
-            <div>
-              <span className="invoice-detail-label">SGST amount</span>
-              {rupees(item.sgstPaise)}
-            </div>
-            {showCatalogSnapshot ? (
-              <>
-                <div>
-                  <span className="invoice-detail-label">SKU</span>
-                  {item.productSku ?? '—'}
-                </div>
-                <div>
-                  <span className="invoice-detail-label">Pack</span>
-                  {item.productPackLabel ?? '—'}
-                </div>
-                <div>
-                  <span className="invoice-detail-label">GST %</span>
-                  {item.productGstRatePercent == null ? '—' : item.productGstRatePercent}
-                </div>
-                <div>
-                  <span className="invoice-detail-label">Pharmacy</span>
-                  {item.productIsPharmacy == null ? '—' : item.productIsPharmacy ? 'Yes' : 'No'}
-                </div>
-              </>
-            ) : null}
-          </div>
-        </td>
-      </tr>
-    ) : null}
-    </>
   );
 }

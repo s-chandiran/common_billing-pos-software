@@ -486,6 +486,11 @@ export const pharmacyImportLineSchema = z.object({
   expiryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Must be YYYY-MM-DD'),
   mrp: z.number().positive(),
   saleRate: z.number().nonnegative(),
+  /** What we charge the customer (selling price). Optional for backward compatibility with
+   *  existing bulk-import JSON that never set it; omitted, it falls back to `mrp` (zero margin),
+   *  same default as Purchase Import Review. Named distinctly from `saleRate` above, which
+   *  (confusingly) is actually the purchase cost — see catalog.routes.ts's mapping. */
+  sellingPrice: z.number().positive().optional(),
   quantity: z.number().int().positive(),
   freeQuantity: z.number().int().nonnegative().optional(),
   hsnCode: z.string().max(16).optional(),
@@ -516,6 +521,9 @@ export const updatePurchaseInvoiceItemSchema = z
     saleRatePaise: paiseSchema,
     cgstPercent: z.number().nonnegative().max(100),
     sgstPercent: z.number().nonnegative().max(100),
+    /** Interstate purchases only — mutually exclusive with CGST/SGST on a given row (one pair is
+     *  always 0). Defaults to 0 for every existing caller that doesn't send it. */
+    igstPercent: z.number().nonnegative().max(100).optional().default(0),
     purchaseCostPaise: paiseSchema.optional().nullable(),
     quantity: z.number().int().positive(),
     purchaseUnit: purchaseUnitSchema.optional().nullable(),
@@ -570,6 +578,7 @@ export const confirmPurchaseUploadItemSchema = updatePurchaseInvoiceItemSchema.a
     taxablePaise: paiseSchema,
     cgstPaise: paiseSchema,
     sgstPaise: paiseSchema,
+    igstPaise: paiseSchema.optional().default(0),
     totalPaise: paiseSchema,
   }),
 );

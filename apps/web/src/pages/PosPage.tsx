@@ -17,6 +17,7 @@ import { ApiError } from '../api/client.js';
 import { CameraScannerModal } from '../components/CameraScannerModal.js';
 import { PhoneScannerModal } from '../components/PhoneScannerModal.js';
 import { SaleDetailModal } from '../components/SaleDetailModal.js';
+import { IconEye } from '../components/ActionIcons.js';
 import { TooltipButton } from '../components/TooltipButton.js';
 import { TerminalSetupPanel } from '../components/TerminalSetupPanel.js';
 import {
@@ -930,9 +931,14 @@ export function PosPage() {
                       {sale.patientName ? <div className="line-meta">{sale.patientName}</div> : null}
                     </div>
                     <div className="row-actions">
-                      <button type="button" onClick={() => setDetailSaleId(sale.id)}>
-                        View
-                      </button>
+                      <TooltipButton
+                        type="button"
+                        className="ghost icon-btn view"
+                        tooltip={`View ${sale.invoiceNumber}`}
+                        onClick={() => setDetailSaleId(sale.id)}
+                      >
+                        <IconEye />
+                      </TooltipButton>
                     </div>
                   </li>
                 ))}

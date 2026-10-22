@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   deriveStripPricing,
+  gstFactor,
   lineProfitPaise,
+  lineSalesExGstPaise,
   lineSalesPaise,
   recalcLineAmounts,
   rowFieldIssues,
@@ -14,10 +16,14 @@ const stripRow = {
   quantity: 30,
   saleRatePaise: 590,
   unitSellingPricePaise: 59,
+  // The whole-strip price lineSalesPaise()/lineProfitPaise() actually use (see purchase-line.ts) —
+  // kept equal to unitSellingPricePaise x packSize here so this fixture has no rounding loss.
+  sellingPricePaise: 590,
   purchaseCostPaise: 590,
   cgstPercent: 2.5,
   sgstPercent: 2.5,
-  totalPaise: 18585,
+  amountPaise: 17700, // 30 x 590, ex-GST — see recalcLineAmounts tests below
+  totalPaise: 18585, // amountPaise + GST — still used by the recalcLineAmounts tests
 };
 
 describe('recalcLineAmounts', () => {
@@ -69,7 +75,10 @@ describe('rowFieldIssues', () => {
     purchaseUnit: 'STRIP',
     baseUnit: 'TABLET',
     packSize: 10,
-    purchaseCostPaise: 590,
+    // Deliberately different from saleRatePaise below (590/strip = 59/tablet) so this fixture
+    // stays a "no issues" row once the cost == sale-rate mix-up check exists — see the dedicated
+    // tests for that check further down.
+    purchaseCostPaise: 450,
     saleRatePaise: 590,
     mrpPaise: 700,
   };
@@ -115,18 +124,56 @@ describe('rowFieldIssues', () => {
   it('no MRP on the row means no MRP warning', () => {
     expect(rowFieldIssues({ ...okRow, mrpPaise: 0, saleRatePaise: 99999 }, 'STRIP', today).saleRate).toBeUndefined();
   });
+
+  it('purchase cost equal to the sale rate warns, after normalizing both to per-tablet', () => {
+    // 590/strip purchase cost = 59/tablet; a sale rate of 590 quoted per strip also resolves to
+    // 59/tablet, so the two match once normalized — likely the reviewer typed the sale rate into
+    // the cost field, or vice versa.
+    expect(rowFieldIssues({ ...okRow, purchaseCostPaise: 590, saleRatePaise: 590 }, 'STRIP', today).purchaseCost).toEqual({
+      level: 'warn',
+      message: "Matches the sale rate — check this wasn't a mix-up",
+    });
+  });
+
+  it('does not warn when the same raw numbers are quoted in different units', () => {
+    // Same 590/590 pair as above, but the sale rate is quoted per TABLET this time (590/tablet),
+    // not per strip (59/tablet) — a direct, unit-naive comparison would wrongly match; the
+    // per-tablet-normalized comparison must not.
+    expect(
+      rowFieldIssues({ ...okRow, purchaseCostPaise: 590, saleRatePaise: 590 }, 'TABLET', today).purchaseCost,
+    ).toBeUndefined();
+  });
+
+  it('warns on a non-strip row when the purchase cost equals the sale rate directly', () => {
+    const nonStrip = {
+      ...okRow,
+      purchaseUnit: 'BOTTLE',
+      baseUnit: 'ML',
+      packSize: null,
+      purchaseCostPaise: 300,
+      saleRatePaise: 300,
+    };
+    expect(rowFieldIssues(nonStrip, 'STRIP', today).purchaseCost?.level).toBe('warn');
+  });
+
+  it('a zero purchase cost keeps its own warning instead of the mix-up warning', () => {
+    expect(rowFieldIssues({ ...okRow, purchaseCostPaise: 0, saleRatePaise: 0 }, 'STRIP', today).purchaseCost).toEqual({
+      level: 'warn',
+      message: 'Purchase rate is 0',
+    });
+  });
 });
 
 describe('strip / tablet sales total', () => {
-  it('tablet price x strips x tablets per strip', () => {
+  it('whole-strip price x quantity', () => {
     expect(lineSalesPaise(stripRow)).toBe(17700);
     expect(lineSalesPaise({ ...stripRow, quantity: 40 })).toBe(23600);
   });
 
-  it('follows tablets per strip (10 -> 12) through the derived tablet price', () => {
+  it('follows tablets per strip (10 -> 12) through the derived whole-strip price', () => {
     const derived = deriveStripPricing({ saleRatePaise: 590, packSize: 12, mrpPaise: 10000 }, 'STRIP');
     expect(derived.unitSellingPricePaise).toBe(49);
-    const row = { ...stripRow, packSize: 12, unitSellingPricePaise: derived.unitSellingPricePaise };
+    const row = { ...stripRow, packSize: 12, sellingPricePaise: derived.sellingPricePaise };
     expect(lineSalesPaise(row)).toBe(49 * 30 * 12);
   });
 
@@ -139,7 +186,71 @@ describe('strip / tablet sales total', () => {
     expect(derived.sellingPricePaise).toBe(3000);
   });
 
-  it('profit is sales minus purchase total', () => {
-    expect(lineProfitPaise(stripRow)).toBe(17700 - 18585);
+  it('profit nets GST off the sale side before comparing to the ex-GST purchase amount', () => {
+    // Sale Rate / sellingPricePaise are GST-inclusive shelf prices (MRP must legally include
+    // every tax); Purchase Cost / amountPaise are ex-GST. Equal raw numbers on both sides (as in
+    // stripRow: 590/strip cost and 590/strip rate) are therefore NOT a break-even — the rate still
+    // has GST embedded in it, so its real ex-GST value (590 / 1.05 ≈ 561.90, rounded to 562) is
+    // actually below the 590 ex-GST cost: a genuine small loss, not ₹0.
+    expect(lineSalesExGstPaise(stripRow)).toBe(Math.round((stripRow.sellingPricePaise * 30) / gstFactor(stripRow)));
+    expect(lineProfitPaise(stripRow)).toBe(
+      Math.round((stripRow.sellingPricePaise * 30) / gstFactor(stripRow)) - stripRow.amountPaise,
+    );
+    expect(lineProfitPaise(stripRow)).toBeLessThan(0);
+  });
+
+  it('a true break-even row is Sale Rate = Purchase Cost x gstFactor, not Sale Rate == Purchase Cost', () => {
+    // Clean numbers chosen so 200 x 1.05 = 210 exactly (no rounding) — ₹2.00/tablet cost (inc.
+    // packSize 10, so ₹20.00/strip) sold at a GST-inclusive ₹21.00/strip is genuinely break-even.
+    const breakEven = {
+      purchaseUnit: 'STRIP',
+      baseUnit: 'TABLET',
+      packSize: 10,
+      quantity: 10,
+      saleRatePaise: 2100,
+      sellingPricePaise: 2100,
+      purchaseCostPaise: 2000,
+      cgstPercent: 2.5,
+      sgstPercent: 2.5,
+      amountPaise: 20000, // 10 x 2000, ex-GST
+    };
+    expect(lineProfitPaise(breakEven)).toBe(0);
+  });
+
+  it('a genuine markup over cost (even after netting out GST) shows a positive profit', () => {
+    // 1000/tablet x 10 tablets/strip = 10000/strip, GST-inclusive, well above the 590/strip cost
+    // even once GST is netted out of the sale side.
+    const marked = { ...stripRow, saleRatePaise: 10000, sellingPricePaise: 10000 };
+    expect(lineProfitPaise(marked)).toBe(Math.round((10000 * 30) / gstFactor(marked)) - marked.amountPaise);
+    expect(lineProfitPaise(marked)).toBeGreaterThan(0);
+  });
+
+  it('reproduces the real invoice row: identical typed Purchase Cost and Sale Rate is a loss once GST is netted out', () => {
+    // From a real purchase invoice: 10 strips, Purchase Cost and Sale Rate both ₹12.38/strip,
+    // 2.5%+2.5% GST. Purchase total (incl. GST) = 129.99; the ex-GST Sale Rate equivalent is
+    // 12.38 / 1.05 ≈ 11.79, below the 12.38 ex-GST cost — a real, if small, loss.
+    const invoiceRow = {
+      purchaseUnit: 'STRIP',
+      baseUnit: 'TABLET',
+      packSize: 10,
+      quantity: 10,
+      saleRatePaise: 1238,
+      sellingPricePaise: 1238,
+      purchaseCostPaise: 1238,
+      cgstPercent: 2.5,
+      sgstPercent: 2.5,
+      amountPaise: 12380,
+    };
+    expect(lineProfitPaise(invoiceRow)).toBeLessThan(0);
+    expect(lineProfitPaise(invoiceRow)).toBe(Math.round((1238 * 10) / gstFactor(invoiceRow)) - 12380);
+  });
+
+  it('a per-strip Sale Rate that does not divide evenly by Tablets/strip no longer loses rounding to a per-tablet round-trip', () => {
+    // 39.33/strip x 3 strips = 117.99 — the direct, exact total. The previous implementation
+    // derived a per-tablet price first (round(3933/10) = 393), then multiplied back
+    // (393 x 3 x 10 = 11790), losing 9 paise to rounding versus the correct 11799.
+    const row = { ...stripRow, quantity: 3, saleRatePaise: 3933, sellingPricePaise: 3933 };
+    expect(lineSalesPaise(row)).toBe(3 * 3933);
+    expect(lineSalesPaise(row)).not.toBe(393 * 3 * 10);
   });
 });

@@ -35,8 +35,9 @@ Every save or confirm sends **all** rows, not a delta.
 ## UI structure
 
 - Header: supplier · bill no · bill date · grand total, with **Back**, **Save draft** (stored
-  drafts only), **Confirm import** (both hidden once status is `CONFIRMED`), and a **Print QR labels**
-  toggle button (shown once confirmed, only if any row created a barcoded product).
+  drafts only), **Confirm** — labelled dynamically **"Add N items to stock"** (N = `items.length`;
+  both hidden once status is `CONFIRMED`), and a **Print QR labels** toggle button (shown once
+  confirmed, only if any row created a barcoded product).
 - Amber banner of `invoice.validationWarnings`, when any.
 - Explanatory paragraph + a "why Confirm is disabled" line.
 - **QR labels** panel — hidden by default; toggled on by the **Print QR labels** button once the
@@ -44,21 +45,75 @@ Every save or confirm sends **all** rows, not a delta.
   review table is the first thing visible right after confirming. Toggling hides it again, and it
   resets to hidden whenever a different invoice is loaded or the same one is re-confirmed.
 - Review table, 10 rows per page, with a totals footer (`quantity`, purchase total, sales total,
-  profit, plus an "N rows (X OK, Y review)" label) and prev/next pagination. Imported invoice
-  figures that are not needed to price the line sit in a per-row **Invoice details** accordion,
-  closed by default.
+  profit) and prev/next pagination. **There is no "Invoice details" accordion any more** — every
+  field that used to hide there is now a real column, either always-visible or opt-in via
+  **Columns** (see below).
 
-Always-visible columns (10): Product Name, **Match**, Batch No., Exp. Date, Quantity,
-**Tablets / strip**, Sale Rate, Purchase Cost, Status, Actions. Twelve more columns are **hidden by
-default** and can be shown per browser via the **Columns** button: Barcode, Free, Purchase Unit,
-Base Unit, Tablet Price, Scheme, Sch %, Disc %, **Purchase total**, **Sales total**, **Profit**,
-Margin. The three totals are read-only and derived; they are also summed in the footer (which always
-prints "Purchase · Sales · Profit" under the row count) and the invoice amounts are in each row's
-Invoice details accordion, so hiding the columns hides nothing.
+**Column order follows the printed supplier invoice through Purchase Rate, then groups our own
+pricing decision right after Quantity (v6)** — S No, HSN Code, Product Name, Match, Batch No.,
+Exp. Date, MRP, Purchase Rate (what the supplier charged — printed as "Sale Rate" on a typical
+vendor bill, but that name would collide with this screen's own Sale Rate, see below), Quantity,
+**Sale Rate** (what *we* charge customers — this never appears on a supplier's invoice at all,
+since the supplier doesn't know our resale price), Sales total, then the quantity-adjustment
+columns (Free, Scheme, Sch %, Disc %), Tablets / strip, Amount, Taxable Amount, CGST%, SGST%,
+CGST Amt, SGST Amt, Tax Type, IGST %, IGST Amt, Purchase total, Tablet Price, Profit, Margin, the
+catalog-snapshot fields, Actions. Sale Rate and Sales total used to sit at the very end, after
+every invoice-matching column; they were moved to right after Quantity so the reviewer's own price
+decision is visible without scrolling past the rest of the invoice-matching block — Tablet Price,
+Profit and Margin (everything else derived from Sale Rate) stay grouped at the end. **Never rename
+"Purchase Rate" to match a vendor invoice's own "Sale Rate" label** — that would read the same as
+this screen's Sale Rate column while meaning the opposite side of the transaction, exactly the kind
+of mix-up the "Matches the sale rate" warning further down exists to catch.
+
+Always-visible columns (9): **S No**, Product Name, **Match**, **MRP (per unit)**, Purchase Rate,
+Quantity, Sale Rate, **Tablets / strip**, Actions (which holds the Edit/Done toggle, plus an
+**Accept** checkbox on rows still needing review — see below). **HSN Code, Batch No. and
+Exp. Date moved from always-visible to optional** (default **visible** since v6, reopen/hide via
+**Columns**) once the GST/MRP columns alongside them made the table wide and a reviewer pointed out
+those three rarely change on a given invoice — batch/expiry stay inline-editable on a
+`REVIEW_REQUIRED` row exactly as before whenever their column is shown; hiding the column just
+means that row's correction has to wait until the reviewer re-opens it. MRP, Sale Rate and Purchase
+Rate are all per-single-unit figures (per strip, on a strip/tablet row) — not multiplied by
+Quantity; the header says so explicitly for MRP since it was the one column that came up as
+unclear. **MRP and Sale Rate are GST-inclusive shelf prices** (MRP must legally include every tax);
+**Purchase Rate is ex-GST** (standard wholesale invoicing — see the Sales total/Profit/Margin
+paragraph below for why this split matters). Twenty-eight more columns can be shown per browser via
+the **Columns** button: Barcode, **HSN Code, Batch No., Exp. Date**, Free, Purchase Unit, Base Unit,
+**Amount, Taxable Amount**, CGST %, SGST %, CGST Amt, SGST Amt, **Tax Type, IGST %, IGST Amt**,
+Tablet Price, Scheme, Sch %, Disc %, **SKU, Pack, GST % (catalog), Pharmacy**, **Purchase total
+(incl. GST)**, **Sales total (incl. GST)**, **Profit**, **Margin** — **HSN Code, Batch No.,
+Exp. Date, Amount, Taxable Amount, IGST %, IGST Amt, Purchase total and Sales total** default to
+**visible** (v6 — matches a reference vendor-invoice layout); everything else (CGST %/SGST %/CGST
+Amt/SGST Amt/Tax Type, Profit and Margin — the two rounding- and GST-sensitive derived figures,
+easier to misread as "wrong" than the two totals they come from, see the Profit/Margin paragraph
+below — and the catalog-snapshot fields) defaults to **hidden**. The four totals/margin figures are
+read-only and derived; the three totals are also summed in the footer (which always prints
+"Purchase (incl. GST) · Sales (incl. GST) · Profit" under the row count), so hiding the columns
+hides nothing. The headers explicitly say **"(incl. GST)"** on Purchase total and Sales
+total — both are GST-inclusive, while Profit and Margin are computed **ex-GST on both sides** (see
+below) — this label exists because that distinction was unclear at a glance.
+
+**Tax Type / IGST % / IGST Amt — interstate purchases (IGST), auto-detected per row.** A purchase
+line is either intrastate (CGST+SGST) or interstate (IGST), never both. The PDF parser already
+detects an "IGST layout" vendor invoice (`pdf-to-text-parser.ts`) and fills `igstPercent`, zeroing
+CGST %/SGST % — this screen now shows that instead of silently dropping it. **Tax Type** (optional
+column) reads "CGST+SGST" or "IGST" per row, auto-derived from the row's own data (`igstPercent >
+0` ⇒ IGST) with no row-by-row setup needed; a `<select>` in edit mode lets the reviewer override a
+parser misdetection, which zeroes out whichever side is no longer in use (switching to IGST clears
+CGST %/SGST %; switching back clears IGST %). **IGST %** is editable the same way as CGST %/SGST %
+when a row is in IGST mode; **IGST Amt** is read-only, same pattern as CGST Amt/SGST Amt. A row's
+CGST %/SGST %/CGST Amt/SGST Amt cells show `—` while that row is in IGST mode, and IGST %/IGST Amt
+show `—` while it's in CGST+SGST mode — both groups can be toggled visible at once, since a single
+invoice can legitimately mix interstate and intrastate lines (different branches/suppliers). The
+footer's **GST** figure and `gstFactor()` (used by Profit/Margin and the Flat/Net Purchase Rate
+toggle) sum CGST %+SGST %+IGST % — safe with no branching, since exactly one side is non-zero per
+row. **Scope: this screen only.** Sales invoices, the printed customer bill, and the GST Summary
+report are unaffected — `sale_items` has no `igst` column and this change does not add one; IGST
+only ever shows up here, on the purchase side.
 
 **One editable row at a time.** Every cell is plain text until a row's **Edit** button is pressed;
 only that row turns into inputs (Product Name, Batch No., Exp. Date, Quantity, Tablets / strip,
-Sale Rate + per strip / per tablet toggle, Purchase Cost + Flat/Net toggle). Pressing Edit on
+MRP, Sale Rate + per strip / per tablet toggle, Purchase Rate + Flat/Net toggle). Pressing Edit on
 another row closes the first; **Done** closes it; Save draft / Confirm close it too. There is no
 separate "Edit price" button any more.
 
@@ -68,21 +123,30 @@ closes the row. **Esc** closes the row. **Tab** is the normal browser Tab. Dropd
 open medicine suggestion list keep their own keys (the row handler stands aside while the list is
 open). Money and number boxes select their whole value on focus, so typing replaces it.
 
-**Instruction text** under the header is deliberately short: "Check the details read from your PDF.
-Click Edit…", "Same product name already in your stock? We add to it. New name? We create a new
-product.", "Nothing is saved until you click Confirm import…" (saved drafts: "Edit a row, then click
-Save draft or Confirm import."). "{n} rows need a check." and "Choose the product in the Match
+**Instruction text** under the header is deliberately short: "Review the details extracted from
+your PDF. Click the pencil icon to edit a row.", "Same product name already in your stock? We add to it. New name? We create a new
+product.", "Nothing is saved until you click Confirm below…" (saved drafts: "Edit a row, then click
+Save draft or Confirm below."). "{n} rows need a check." and "Choose the product in the Match
 column for {n} rows." appear only when that count is above zero. When Confirm is off the notice reads
 "Confirm is off. Every row needs a batch number and expiry date, and every product match must be
-chosen (N left)."
+chosen (N left)." The Confirm button itself is never labelled "Confirm import" — its label is
+dynamic (see "Confirm is gated" above).
 
 **Field hints** (`rowFieldIssues()` in `apps/web/src/lib/purchase-line.ts`, display only —
 `rowReady()` in the page is still the single Confirm gate). Red = blocks Confirm and always shows:
 batch empty/`UNKNOWN` ("Enter batch number"), expiry missing/invalid ("Enter expiry date"), tablets
-per strip missing on a strip row, purchase cost missing. Amber = warning, shown only while the row is
-open: expiry already in the past ("Already expired"), purchase cost `0`, sale rate above MRP ("Above
+per strip missing on a strip row, purchase rate missing. Amber = warning, shown only while the row is
+open: expiry already in the past ("Already expired"), purchase rate `0`, sale rate above MRP ("Above
 MRP — will be capped at MRP", compared on the whole-strip price whichever unit the rate was quoted
-in; the existing cap at MRP is unchanged, the hint only explains it). Invalid text inputs get a red
+in; the existing cap at MRP is unchanged, the hint only explains it), and **Purchase Rate equal to
+the Sale Rate** ("Matches the sale rate — check this wasn't a mix-up") — a likely accidental
+mix-up between the two fields. This comparison normalizes both sides to the same per-base-unit
+(per-tablet) figure first: Purchase Rate is stored per strip on a strip row, so it's divided by
+Tablets / strip before comparing against the row's resolved per-tablet sale price
+(`deriveStripPricing()`'s output, honoring whichever unit the Sale Rate was quoted in) — comparing
+the two raw stored numbers directly would compare different units and both miss real mix-ups and
+flag correct rows. Non-strip rows compare Purchase Rate and Sale Rate directly, since both are
+already in the row's single unit. This warning never blocks Confirm. Invalid text inputs get a red
 border (`aria-invalid`); money boxes show the hint line only.
 
 **Match** shows how the row's product name resolved against the shop's catalog:
@@ -94,33 +158,41 @@ border (`aria-invalid`); money boxes show the hint line only.
   resolved (see "Confirm is gated" below). Picking a candidate sets that row to match the chosen
   product; picking "Add as new product" creates a new one anyway.
 
-**Invoice details** (one control per row) shows S No, HSN, MRP, Pack Size, Amount, Taxable Amount,
-CGST %, CGST Amount, SGST %, SGST Amount, and — when any row has them — the catalog snapshot
-fields **SKU**, **Pack**, **GST %**, **Pharmacy**. Those fields stay editable when Edit or Edit
-price is on. Opening details does not change what Confirm sends.
+**There is no "Invoice details" accordion any more — it was retired once every field it held had
+somewhere real to live.** S No, HSN, MRP, Amount, Taxable Amount, the four GST fields (CGST %,
+CGST Amount, SGST %, SGST Amount), Pack Size and the four catalog-snapshot fields all used to be
+shown there; S No and MRP are now always-visible top-level columns, the rest are optional
+top-level columns (toggle via **Columns**), and Pack Size for a non-strip row is now entered
+directly in the **Tablets / strip** cell (see below) instead of a separate drawer field. No field
+is shown twice, and there is no more hidden-by-default accordion anywhere on this screen.
 
-The four catalog-snapshot fields (`productSku`, `productPackLabel`,
-`productGstRatePercent`, `productIsPharmacy`), copied server-side from the linked `products` row
-when `product_id` is set, stay out of Invoice details whenever every row on the
-invoice is still blank for all four — which today is always, since every row is imported as a NEW
-product (see below) and the snapshot only fills in after Confirm. They appear inside Invoice details
-once any row has snapshot data (e.g. after Confirm, or once matching-to-existing-
-products ships). They stay read-only — they record what the
-catalog said, not what the reviewer wants. The API returns four more snapshot fields the screen
+The four catalog-snapshot fields — **SKU**, **Pack**, **GST % (catalog)**, **Pharmacy**
+(`productSku`, `productPackLabel`, `productGstRatePercent`, `productIsPharmacy`), copied
+server-side from the linked `products` row when `product_id` is set — are optional columns like
+any other, default hidden, showing `—` per-cell until a row actually has snapshot data (which today
+is never, since every row is imported as a NEW product — see below; the snapshot only fills in
+after Confirm, or once matching-to-existing-products ships). They stay read-only — they record what
+the catalog said, not what the reviewer wants. The API returns four more snapshot fields the screen
 does not show (`productCategoryId`, `productSellingPricePaise`, `productIsActive`,
 `productHsnCode`, `productCatalogName`, and the `barcodeId` / `qrcodeId` code links added in
 migration `023`). `qrcodeId` is always `null` —
 `product_qrcodes` exists but nothing writes it yet.
 
-**Tablets / strip** is shown for a row whose Purchase Unit is `STRIP` and Base Unit is `TABLET`.
-It defaults to **10** (the common strip size) when the PDF didn't already supply a value, so the
-row is import-ready without a manual edit. The reviewer can still type a different value (12, 20,
-or any whole number ≥ 1) before Confirm; whatever is in the field at Confirm is what gets imported.
-The cell shows the conversion, for example `10 × 12 = 120 tablets`. That number is `packSize`. Pack Size inside Invoice details shows the same number and is not a second input. Purchase Cost, Amount,
-taxable, and GST stay as imported. Under Purchase Cost the screen shows the derived per-tablet
-cost (`amount ÷ tablet quantity`) and does not write it back into Amount or Purchase Cost.
-Choosing STRIP and TABLET on a row that still holds the default pack size of `1` (i.e. it wasn't
-already a strip row) resets the field to the strip default `10`, not to empty.
+**Tablets / strip** on a strip/tablet row (Purchase Unit `STRIP`, Base Unit `TABLET`) is the same
+`packSize` input it has always been. It defaults to **10** (the common strip size) when the PDF
+didn't already supply a value, so the row is import-ready without a manual edit. The reviewer can
+still type a different value (12, 20, or any whole number ≥ 1) before Confirm; whatever is in the
+field at Confirm is what gets imported. The cell shows the conversion, for example
+`10 × 12 = 120 tablets`. Purchase Rate, Amount, taxable, and GST stay as imported. Under Purchase
+Cost the screen shows the derived per-tablet cost (`amount ÷ tablet quantity`) and does not write
+it back into Amount or Purchase Rate. Choosing STRIP and TABLET on a row that still holds the
+default pack size of `1` (i.e. it wasn't already a strip row) resets the field to the strip
+default `10`, not to empty.
+
+**On every other (non-strip) row, this same column is the Pack Size input instead** — editable in
+edit mode, read-only text otherwise (no "tablets" conversion line, since there's no base-unit
+multiplier concept outside strip/tablet rows). This replaced the old "Invoice details"-only Pack
+Size field once the drawer was retired — same field, same meaning, now directly in the main row.
 
 **"Sale Rate is per: Strip / Tablet" toggle on a strip row.** The PDF never states which
 convention the vendor used, so the reviewer picks it per row via two small buttons next to Sale
@@ -134,21 +206,73 @@ editable regardless of the toggle, and a manual edit there always wins over the 
 **Tablet Price** on every other (non-strip) row still displays `Sale Rate ÷ Pack Size` as a
 live-computed placeholder until the reviewer edits it (**Edit**, with the Tablet Price column shown).
 
-**Purchase total** is **recalculated live** whenever Quantity, Purchase Cost, CGST % or SGST % change
-(`recalcLineAmounts()` in `apps/web/src/lib/purchase-line.ts`): `amount = quantity × purchaseCost`
-(Purchase Cost is the ex-GST per-strip rate), `cgst`/`sgst` = `round(amount × %)` each,
-`total = amount + cgst + sgst`, all in integer paise from the edited inputs — never from previously
-rounded totals. It writes `amountPaise/taxablePaise/cgstPaise/sgstPaise/totalPaise`, which Confirm
-sends and the server prices stock from (`amountPaise ÷ tablets`), so an edited row imports the edited
-cost. Rows the reviewer never touches keep their parsed invoice amounts. Because each tax line rounds
-half-up on its own, an edited row can differ from the printed invoice by 1 paisa (e.g. 442.5 → 443).
-Disc % / Scheme / Free stay record-only. Tablets / strip changes do **not** change the purchase amount
-(cost is per strip); they re-derive tablet price and Sales total. **Sales total** is what that line sells for at the Sale Rate on the row: per-tablet
-rate × tablets (`quantity × tablets per strip`) on a strip row, otherwise sale rate × quantity.
-A strip row with no tablets-per-strip yet shows `—`. **Profit** is sales total minus purchase
-total, in rupees. The footer sums all three. Changing Sale Rate, quantity, or tablets per strip
-updates Sales total and Profit immediately. These two columns are display-only and are not sent
-to the API.
+**Purchase total (incl. GST)** is **recalculated live** whenever Quantity, Purchase Rate, CGST % or
+SGST % change (`recalcLineAmounts()` in `apps/web/src/lib/purchase-line.ts`):
+`amount = quantity × purchaseCost` (Purchase Rate is the ex-GST per-strip rate), `cgst`/`sgst` =
+`round(amount × %)` each, `total = amount + cgst + sgst`, all in integer paise from the edited
+inputs — never from previously rounded totals. It writes
+`amountPaise/taxablePaise/cgstPaise/sgstPaise/totalPaise`, which Confirm sends and the server
+prices stock from (`amountPaise ÷ tablets`), so an edited row imports the edited cost. Rows the
+reviewer never touches keep their parsed invoice amounts. Because each tax line rounds half-up on
+its own, an edited row can differ from the printed invoice by 1 paisa (e.g. 442.5 → 443). Disc % /
+Scheme / Free stay record-only. **This is the one column on the screen that is deliberately
+GST-inclusive** — it's what's actually owed to the supplier on that line — so don't expect it to
+equal Purchase Rate × Quantity exactly; the gap is the GST.
+
+**Sale Rate and MRP are GST-inclusive shelf prices** (MRP must legally include every tax under
+Indian Legal Metrology rules, and Sale Rate is treated the same way), while **Purchase Rate is
+ex-GST** (the standard wholesale invoicing convention — GST is charged separately as CGST/SGST,
+which is exactly why Purchase total adds it on top). This asymmetry matters for every total below.
+
+**Sales total (incl. GST)** is what that line would sell for at the Sale Rate on the row, as a
+whole-strip-equivalent preview: on a strip row, `sellingPricePaise` (the already MRP-capped
+whole-strip price, kept in sync with Sale Rate / Tablet Price / Tablets-per-strip / the "Sale Rate
+is per" toggle by `editReviewField()`) × Quantity; otherwise Sale Rate × Quantity — both
+**GST-inclusive**, matching what the customer would actually pay. A strip row with no
+tablets-per-strip yet shows `—`. Tablets / strip changes do **not** change Purchase total (cost is
+per strip); they re-derive the whole-strip Sale price and Sales total together.
+
+**Fixed bug:** Sales total used to round-trip through a per-tablet price first
+(`round(saleRatePaise ÷ packSize) × quantity × packSize`), which silently lost up to
+`packSize − 1` paise *per strip* whenever the per-strip Sale Rate didn't divide evenly by Tablets
+per strip — e.g. ₹39.33/strip over 10 tablets: `round(3933 ÷ 10) = 393`, and `393 × 10 = 3930 ≠
+3933`, a 3-paise-per-strip gap. Fixed by using the already-maintained `sellingPricePaise` directly
+(see above) instead of rebuilding it from a rounded per-tablet price — **known, accepted
+tradeoff**: if the pharmacy actually sells loose tablets at the (separately shown) rounded
+per-tablet price, realized revenue can differ from this preview by a paisa or two per strip. This
+is a preview only, never sent to the API, and unrelated to the real sale-time pricing resolved
+independently in `build-sale-commit.ts`.
+
+**Profit and Margin are both computed ex-GST on both sides**, since GST collected from the
+customer is a liability owed to the government (not profit) and GST paid on purchases is generally
+recoverable via Input Tax Credit — comparing a GST-inclusive figure to an ex-GST one would overstate
+real profit by the embedded GST%. `lineSalesExGstPaise()` (`apps/web/src/lib/purchase-line.ts`)
+divides Sales total by `gstFactor()` = `1 + (CGST % + SGST % + IGST %) / 100` — the **same GST rate
+already recorded on the purchase side of this line**, whichever of the two (CGST+SGST or IGST) the
+row actually uses; there is no separate sale-side GST field, and none is needed, since under GST
+law the rate is set by the product's HSN/category, not by transaction direction. **Profit** is
+that ex-GST sales figure minus `amountPaise` (the ex-GST purchase amount —
+never `totalPaise`, which is GST-inclusive). **Margin %** mirrors this: it converts
+`sellingPricePaise` to its ex-GST equivalent the same way before comparing to `purchaseCostPaise`.
+
+**Because Sale Rate is GST-inclusive while Purchase Rate is ex-GST, typing the *same number* into
+both fields is never actually a break-even — it's always a small loss**, since the Sale Rate's real
+ex-GST value is lower than the number typed (divided by `gstFactor`). For example, Purchase Rate
+and Sale Rate both ₹12.38/strip at 2.5%+2.5% GST: the ex-GST equivalent of the Sale Rate is
+12.38 ÷ 1.05 ≈ ₹11.79, against a ₹12.38 ex-GST cost — a real loss of about 59 paise per strip. A
+genuine break-even row needs Sale Rate ≈ Purchase Rate × `gstFactor`, not Sale Rate ==
+Purchase Rate. This reinforces why the "Matches the sale rate" mix-up warning (further up this
+page) is worth keeping regardless of this section: identical typed numbers are, under this correct
+math, always at best a thin loss.
+
+The footer sums all three (Purchase total still uses the GST-inclusive `totalPaise`; Sales total is
+GST-inclusive; Profit is ex-GST on both sides as above — the three footer figures are intentionally
+on different tax bases, matching their column headers). Changing Sale Rate, quantity, or tablets
+per strip updates Sales total and Profit immediately. Sales total and Profit are display-only and
+are not sent to the API. **Profit and Margin default to hidden** (Purchase total and Sales total
+default to visible) — they're the two rounding- and GST-sensitive derived figures, easier to
+misread as "wrong" at a glance than the totals they're built from; both remain one click away via
+the **Columns** button.
 
 ## Manual line entry (migration 039 + 040)
 
@@ -157,7 +281,7 @@ to the API.
   The line grid is wider than the screen and scrolls sideways inside the panel; the header (and this
   button) stay in view. No scaffolding existed for this before; every row previously came only from the parsed PDF.
   A manual row starts `matchStatus: 'NEW'`, `parseStatus: 'OK'`, and must satisfy the same
-  `rowReady()` gate as any PDF row before Confirm enables (batch, expiry, pack size, purchase cost,
+  `rowReady()` gate as any PDF row before Confirm enables (batch, expiry, pack size, purchase rate,
   selling price).
 - **Product Name** on a manual row is a typeahead (`MedicineAutocomplete`, reusing the same
   debounced `searchProducts()` + keyboard-nav pattern as POS Checkout's product search — no second
@@ -171,25 +295,36 @@ to the API.
   Save draft and a later Confirm (two separate requests) on the saved-draft path.
 - **Free / Scheme / Sch % / Disc %** (optional columns): recorded on the row
   (`purchase_invoice_items.free_qty/scheme/scheme_percent/discount_percent`) but **never fed into
-  Purchase Cost or Selling Price arithmetic** — the reviewer still sets Purchase Cost directly,
+  Purchase Rate or Selling Price arithmetic** — the reviewer still sets Purchase Rate directly,
   exactly as before this feature. A scheme/discount pricing engine (redistributing cost across
   quantity, "Free qty extra" vs "Less on amount") is explicitly out of scope here.
 - **Margin** (optional column): `(sellingPricePaise − purchaseCostPaise) / sellingPricePaise`,
   computed and displayed only, same rule as the existing Profit column — never sent to the server.
-- **"Flat rate + GST" / "Net rate (incl. GST)" toggle**, shown under Purchase Cost while the row is
+- **"Flat rate + GST" / "Net rate (incl. GST)" toggle**, shown under Purchase Rate while the row is
   being edited (stored `purchaseCostPaise` is always the ex-GST rate; GST is added once by the live
   recalculation). **Known gap (TBD — needs confirmation):** the toggle converts the stored cost when
   it is flipped, but typing a new cost while NET is selected stores the typed number as-is rather than
-  dividing it by the GST factor, which disagrees with the sentence below: purely how the typed Purchase Cost is interpreted, mirroring the existing per-row
+  dividing it by the GST factor, which disagrees with the sentence below: purely how the typed Purchase Rate is interpreted, mirroring the existing per-row
   Sale-Rate-unit toggle. "Net rate" divides the typed amount by `1 + (CGST %+SGST %)/100` before
   storing it in `purchaseCostPaise`; switching the toggle re-interprets whatever is already typed,
   it never silently changes the charged amount. Not a stored field.
-- **Columns button** (panel header) shows a checklist for the 12 optional columns listed above (all
-  off by default), persisted to `localStorage['pos.purchaseReview.columns.v2']` (v2: the default
-  flipped from all-on to all-off, so a v1 value is ignored) — a per-browser UI convenience, not
-  shared state (same pattern as the Theme picker, `apps/web/src/lib/theme.ts`). MRP, HSN, and Sale
-  Rate are deliberately **not** toggleable columns — they already live in the Invoice details
-  accordion, and a second top-level edit point for the same field would be a correctness risk.
+- **Columns button** (panel header) shows a checklist for the 28 optional columns listed above —
+  HSN Code, Batch No., Exp. Date, Amount, Taxable Amount, IGST %, IGST Amt, Purchase total and
+  Sales total default **on**; every other optional column (Tax Type, Profit, Margin,
+  CGST %/SGST %/CGST Amt/SGST Amt, SKU/Pack/GST % (catalog)/Pharmacy, and the quantity-adjustment
+  columns Free/Scheme/Sch %/Disc %) defaults **off** — persisted to
+  `localStorage['pos.purchaseReview.columns.v6']` (v2: the default flipped from all-on to
+  all-off; v3: Purchase total/Sales total/Profit/Margin flipped to default-on; v4: Profit and
+  Margin flipped back to default-off after turning out to be confusingly rounding-sensitive until
+  the Sales total fix above, while Purchase total/Sales total stayed default-on; v5: HSN Code,
+  Batch No. and Exp. Date moved here from the always-visible set, and Tax Type/IGST %/IGST Amt
+  were added (both default off); v6: HSN Code, Batch No., Exp. Date, Amount, Taxable Amount,
+  IGST % and IGST Amt flipped to default-on, to match a reference vendor-invoice layout, and
+  Sale Rate/Sales total moved from the very end of the row to right after Quantity — each bump
+  exists so a value saved under the old default doesn't mask the new one). A per-browser UI
+  convenience, not shared state (same pattern as the Theme picker, `apps/web/src/lib/theme.ts`).
+  S No, Product Name, Match, MRP, Purchase Rate, Quantity, Sale Rate, Tablets / strip and Actions
+  are not toggleable — they're always-visible main-table columns, not optional ones.
 - **Saved-draft manual add**: `PUT /v1/purchases/import/:id/items` now accepts a submitted item
   whose `id` the invoice doesn't already have — it's inserted (server-assigns the next `sNo`) rather
   than rejected with `Unknown item <id>`, which is what happened before this feature. Both the
@@ -212,7 +347,7 @@ override). Both editable values persist to `purchase_invoices.bill_discount_pais
 `POST /v1/purchases/import/confirm`'s `invoice` object for the pending-upload path). **Known
 limitation**: Goods/Taxable/GST are summed from each row's `amountPaise`/`taxablePaise`/
 `cgstPaise`/`sgstPaise`, which — same as the existing per-row Purchase total column — are **not**
-live-recalculated from Purchase Cost/Quantity edits (see "Amount/taxable/CGST/SGST amounts are
+live-recalculated from Purchase Rate/Quantity edits (see "Amount/taxable/CGST/SGST amounts are
 display-only" below); a manual row in particular starts at 0 for all four and stays there unless a
 future change recomputes them.
 
@@ -252,7 +387,7 @@ future change recomputes them.
   way to find it except scrolling/paging through every row
   ([:319](../../apps/web/src/pages/purchases/PurchaseImportReviewPage.tsx:319)).
 - **One per-row action, one editable row (`editingId`)** — the former Edit / Edit price pair was merged:
-  - **Edit** (→ **Done**) unlocks Product Name, Batch No., Exp. Date, Quantity, Tablets / strip, Sale Rate, Purchase Cost (and Tablet Price / Purchase Unit / Base Unit when those optional columns are shown), and MRP, HSN, CGST %, SGST % inside Invoice details. Focusing a money box that shows `0.00` clears it so the next digit replaces the zero. Leaving the box empty stores `0` and shows `0.00` again. Any other amount stays in the box when focused. Pack Size is read-only on a strip row — Tablets / strip is the input. Purchase unit and base unit are `<select>`s
+  - **Edit** (→ **Done**) unlocks HSN Code, Product Name, Batch No., Exp. Date, MRP, Purchase Rate, Quantity, Sale Rate, Tablets / strip (and Tablet Price / Purchase Unit / Base Unit / CGST % / SGST % when those optional columns are shown). Focusing a money box that shows `0.00` clears it so the next digit replaces the zero. Leaving the box empty stores `0` and shows `0.00` again. Any other amount stays in the box when focused. Pack Size is read-only on a strip row — Tablets / strip is the input. Purchase unit and base unit are `<select>`s
     constrained to `PurchaseUnit` (`STRIP`, `BOTTLE`, `BOX`, `TUBE`, `SACHET`, `UNIT`) and
     `PurchaseBaseUnit` (`TABLET`, `ML`, `G`, `CAPSULE`, `UNIT`) respectively, so they can never
     hold a free-text/invalid value. Editing quantity or pack size recomputes
@@ -261,7 +396,8 @@ future change recomputes them.
   - *Batch and expiry stay editable on a `REVIEW_REQUIRED` row even with neither action open* —
     the parsed value is missing or impossible (e.g. `30-02-2028`), so manual correction is the
     only route to acceptance ([:101](../../apps/web/src/pages/purchases/PurchaseImportReviewPage.tsx:101)).
-- **Accept checkbox** flips a row's `parseStatus` to `OK`. It is disabled until the row has a
+- **Accept checkbox** (in the **Actions** column, alongside Edit/Done — shown only on rows still
+  `REVIEW_REQUIRED`) flips a row's `parseStatus` to `OK`. It is disabled until the row has a
   usable batch and expiry, so a bad row cannot be waved through.
   - *Usable batch* = non-empty and not the literal `UNKNOWN`.
   - *Usable expiry* = matches `YYYY-MM-DD` and is neither `1970-01-01` nor `0000-00-00`.

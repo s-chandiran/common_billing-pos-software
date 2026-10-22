@@ -12,12 +12,14 @@ import {
   type ProductBatch,
   type ProductImportSummary,
   type ProductPdfImportSummary,
+  type UpdateBatchInput,
 } from '../api/pos-api.js';
 import { ApiError } from '../api/client.js';
 import { parseImportText } from '../lib/product-import.js';
 import { getAccessToken, userHasPermission } from '../lib/session.js';
 import { ProductQrLabel } from '../components/ProductQrLabel.js';
 import { BarcodeLabelModal } from '../components/BarcodeLabelModal.js';
+import { IconPencil } from '../components/ActionIcons.js';
 import { TooltipButton } from '../components/TooltipButton.js';
 
 const SAMPLE = `[
@@ -44,6 +46,40 @@ function derivedUnitSellingPriceInput(sellingPriceRupees: string, unitsPerPack: 
   return (Math.round(toPaise(selling) / units) / 100).toString();
 }
 
+/** One batch's local, in-progress edit state inside the combined "Edit product" modal —
+ *  every batch of the product gets its own row, all editable at once (no separate
+ *  per-batch modal/icon any more). */
+interface EditBatchRow {
+  batchId: string;
+  batchNumber: string;
+  expiryDate: string;
+  purchasePrice: string;
+  /** Whole strip/pack MRP (₹) — product_batches.mrp_paise is stored per tablet, see openEdit. */
+  mrp: string;
+  /** Whole strip/pack selling price (₹). */
+  sellingPrice: string;
+  unitsPerPack: string;
+  /** Derived, read-only — strip selling price ÷ units per pack. */
+  unitSellingPrice: string;
+  quantity: string;
+}
+
+function toEditBatchRow(batch: ProductBatch): EditBatchRow {
+  const sellingPriceRupees = (batch.sellingPricePaise / 100).toString();
+  const unitsPerPack = batch.unitsPerPack != null ? String(batch.unitsPerPack) : '';
+  return {
+    batchId: batch.id,
+    batchNumber: batch.batchNumber,
+    expiryDate: batch.expiryDate,
+    purchasePrice: (batch.purchasePricePaise / 100).toString(),
+    mrp: ((batch.mrpPaise * (batch.unitsPerPack ?? 1)) / 100).toString(),
+    sellingPrice: sellingPriceRupees,
+    unitsPerPack,
+    unitSellingPrice: derivedUnitSellingPriceInput(sellingPriceRupees, unitsPerPack),
+    quantity: String(batch.quantity),
+  };
+}
+
 /** Same invoice-column shape as Purchases → Review import, computed live from the
  *  current batch quantity/prices rather than the original invoice snapshot, so it
  *  stays correct after sales reduce stock or a batch's price is edited. GST % is
@@ -58,7 +94,10 @@ function stripQuantityLabel(batch: ProductBatch): string {
   return remainder > 0 ? `${strips} + ${remainder} tabs` : `${strips}`;
 }
 
-function batchInvoiceLine(batch: ProductBatch, gstRatePercent: number) {
+function batchInvoiceLine(
+  batch: { purchasePricePaise: number; quantity: number },
+  gstRatePercent: number,
+) {
   const amountPaise = batch.purchasePricePaise * batch.quantity;
   const taxablePaise = amountPaise;
   const cgstPercent = gstRatePercent / 2;
@@ -67,6 +106,30 @@ function batchInvoiceLine(batch: ProductBatch, gstRatePercent: number) {
   const sgstPaise = Math.round((taxablePaise * sgstPercent) / 100);
   const totalPaise = taxablePaise + cgstPaise + sgstPaise;
   return { amountPaise, taxablePaise, cgstPercent, cgstPaise, sgstPercent, sgstPaise, totalPaise };
+}
+
+/** Sales total / Profit / Margin for the live batch preview — same GST-net approach and naming
+ *  ("Sales total (incl. GST)" / "Profit" / "Margin") as Purchase Import Review's
+ *  lineSalesExGstPaise()/lineProfitPaise()/marginPercent() in purchase-line.ts and
+ *  PurchaseImportReviewPage.tsx, reimplemented here against this modal's own batch-row shape
+ *  (selling price is whole-strip, quantity is always base-unit/tablet count) rather than that
+ *  screen's PurchaseInvoiceItemView. Sale price is GST-inclusive (MRP/Selling price must legally
+ *  include tax); purchaseAmountPaise (batchInvoiceLine's amountPaise) is ex-GST, so the sale side is
+ *  divided back to ex-GST before comparing — an identical typed Purchase price and Selling price is
+ *  therefore always a thin loss, not a break-even, same documented tradeoff as Purchase Review. */
+function batchProfitLine(
+  row: { sellingPricePaise: number; unitsPerPack: number | null; quantity: number },
+  purchaseAmountPaise: number,
+  gstRatePercent: number,
+) {
+  const unitsPerPack = row.unitsPerPack && row.unitsPerPack >= 1 ? row.unitsPerPack : 1;
+  const unitSellingPricePaise = Math.round(row.sellingPricePaise / unitsPerPack);
+  const salesTotalPaise = unitSellingPricePaise * row.quantity;
+  const gstFactor = 1 + gstRatePercent / 100;
+  const salesExGstPaise = Math.round(salesTotalPaise / gstFactor);
+  const profitPaise = salesExGstPaise - purchaseAmountPaise;
+  const marginPercent = salesExGstPaise > 0 ? (profitPaise / salesExGstPaise) * 100 : null;
+  return { salesTotalPaise, profitPaise, marginPercent };
 }
 
 export function ProductsPage() {
@@ -90,6 +153,7 @@ export function ProductsPage() {
   const [expiryDate, setExpiryDate] = useState('');
   const [mrp, setMrp] = useState('');
   const [saleRate, setSaleRate] = useState('');
+  const [sellingPrice, setSellingPrice] = useState('');
   const [quantity, setQuantity] = useState('');
   const [hsnCode, setHsnCode] = useState('');
   const [packSize, setPackSize] = useState('');
@@ -114,107 +178,35 @@ export function ProductsPage() {
   const [editError, setEditError] = useState<string | null>(null);
 
   const canAdjustStock = userHasPermission('inventory.adjust');
-  const [editBatchTarget, setEditBatchTarget] = useState<{ product: CatalogProduct; batch: ProductBatch } | null>(
-    null,
-  );
-  const [batchBatchNumber, setBatchBatchNumber] = useState('');
-  const [batchExpiryDate, setBatchExpiryDate] = useState('');
-  const [batchPurchasePrice, setBatchPurchasePrice] = useState('');
-  const [batchMrp, setBatchMrp] = useState('');
-  const [batchSellingPrice, setBatchSellingPrice] = useState('');
-  const [batchUnitsPerPack, setBatchUnitsPerPack] = useState('');
-  const [batchUnitSellingPrice, setBatchUnitSellingPrice] = useState('');
-  const [batchQuantity, setBatchQuantity] = useState('');
-  const [batchSaving, setBatchSaving] = useState(false);
-  const [batchSaveError, setBatchSaveError] = useState<string | null>(null);
+  // Every batch of the product being edited gets its own row here — one combined
+  // "Edit product" modal edits the product fields and all of its batches at once, so
+  // there is no separate per-batch edit icon/modal any more.
+  const [editBatchRows, setEditBatchRows] = useState<EditBatchRow[]>([]);
 
-  function openEditBatch(product: CatalogProduct, batch: ProductBatch) {
-    setEditBatchTarget({ product, batch });
-    setBatchBatchNumber(batch.batchNumber);
-    setBatchExpiryDate(batch.expiryDate);
-    setBatchPurchasePrice((batch.purchasePricePaise / 100).toString());
-    // product_batches.mrp_paise is stored per base unit (per tablet) — sale/return math depends
-    // on that — but the pharmacist thinks in whole-strip MRP, same as Selling price below, so
-    // display the whole-pack figure here and convert back on save.
-    setBatchMrp(((batch.mrpPaise * (batch.unitsPerPack ?? 1)) / 100).toString());
-    const sellingPriceRupees = (batch.sellingPricePaise / 100).toString();
-    const unitsPerPack = batch.unitsPerPack != null ? String(batch.unitsPerPack) : '';
-    setBatchSellingPrice(sellingPriceRupees);
-    setBatchUnitsPerPack(unitsPerPack);
-    setBatchUnitSellingPrice(derivedUnitSellingPriceInput(sellingPriceRupees, unitsPerPack));
-    setBatchQuantity(String(batch.quantity));
-    setBatchSaveError(null);
+  function updateEditBatchRow(batchId: string, patch: Partial<EditBatchRow>) {
+    setEditBatchRows((rows) => rows.map((row) => (row.batchId === batchId ? { ...row, ...patch } : row)));
   }
 
   async function refetchBatches(productId: string) {
     if (!token) return;
     const batches = await listProductBatches(token, productId);
     setBatchesByProduct((current) => ({ ...current, [productId]: batches }));
+    return batches;
   }
 
-  async function handleEditBatchSubmit(event: FormEvent) {
-    event.preventDefault();
-    if (!token || !editBatchTarget) return;
-    const { product, batch } = editBatchTarget;
-    setBatchSaving(true);
-    setBatchSaveError(null);
-    try {
-      const unitsPerPack = batchUnitsPerPack.trim() ? Math.trunc(Number(batchUnitsPerPack)) : null;
-      const sellingPricePaise = toPaise(Number(batchSellingPrice));
-      // batchMrp is entered/displayed as whole-strip MRP (see openEditBatch); convert to the
-      // per-tablet value product_batches.mrp_paise actually stores after validating against the
-      // whole-strip selling price, so both sides of the check are the same unit.
-      const wholePackMrpPaise = toPaise(Number(batchMrp));
-      if (sellingPricePaise > wholePackMrpPaise) {
-        throw new Error('Selling price cannot exceed MRP');
-      }
-      const mrpPaise = unitsPerPack ? Math.round(wholePackMrpPaise / unitsPerPack) : wholePackMrpPaise;
-      const newQuantity = Math.trunc(Number(batchQuantity));
-      const delta = newQuantity - batch.quantity;
-      if (delta !== 0) {
-        if (!canAdjustStock) {
-          throw new Error('You do not have permission to change stock quantity');
-        }
-        await adjustStock(token, {
-          productId: product.id,
-          batchId: batch.id,
-          direction: delta > 0 ? 'IN' : 'OUT',
-          quantity: Math.abs(delta),
-          notes: 'Batch edited from Products screen',
-        });
-      }
-      // Per-tablet price is always the current strip price ÷ tablets per strip. A prefilled
-      // value left over from an older pack size (÷10 after the strip was changed to 12) must
-      // not be saved, and this must not rewrite sellingPricePaise.
-      const unitSellingPricePaise =
-        unitsPerPack != null && unitsPerPack >= 1 ? Math.round(sellingPricePaise / unitsPerPack) : null;
-
-      await updateBatch(token, product.id, batch.id, {
-        batchNumber: batchBatchNumber.trim(),
-        expiryDate: batchExpiryDate,
-        purchasePricePaise: toPaise(Number(batchPurchasePrice)),
-        mrpPaise,
-        sellingPricePaise,
-        unitsPerPack,
-        unitSellingPricePaise,
-      });
-      setEditBatchTarget(null);
-      await Promise.all([refetchBatches(product.id), refresh()]);
-    } catch (err) {
-      setBatchSaveError(err instanceof ApiError || err instanceof Error ? err.message : 'Update failed');
-    } finally {
-      setBatchSaving(false);
-    }
-  }
-
-  function openEdit(product: CatalogProduct) {
-    setEditTarget(product);
-    setEditName(product.name);
-    setEditSku(product.sku ?? '');
-    setEditHsnCode(product.hsnCode ?? '');
-    setEditPackSize(product.packSize ?? '');
-    setEditSellingPrice((product.sellingPricePaise / 100).toString());
-    setEditError(null);
+  function batchRowChanged(row: EditBatchRow, original: ProductBatch): boolean {
+    const unitsPerPack = row.unitsPerPack.trim() ? Math.trunc(Number(row.unitsPerPack)) : null;
+    const wholePackMrpPaise = toPaise(Number(row.mrp));
+    const mrpPaise = unitsPerPack ? Math.round(wholePackMrpPaise / unitsPerPack) : wholePackMrpPaise;
+    return (
+      row.batchNumber.trim() !== original.batchNumber ||
+      row.expiryDate !== original.expiryDate ||
+      toPaise(Number(row.purchasePrice)) !== original.purchasePricePaise ||
+      mrpPaise !== original.mrpPaise ||
+      toPaise(Number(row.sellingPrice)) !== original.sellingPricePaise ||
+      unitsPerPack !== (original.unitsPerPack ?? null) ||
+      Math.trunc(Number(row.quantity)) !== original.quantity
+    );
   }
 
   async function handleEditSubmit(event: FormEvent) {
@@ -223,6 +215,48 @@ export function ProductsPage() {
     setEditSaving(true);
     setEditError(null);
     try {
+      const originalBatches = batchesByProduct[editTarget.id] ?? [];
+      // Validate every changed batch row up front so a bad row blocks the whole save
+      // instead of partially applying — nothing below throws once we start writing.
+      const batchUpdates: Array<{ batch: ProductBatch; quantityDelta: number; payload: UpdateBatchInput }> = [];
+      for (const row of editBatchRows) {
+        const original = originalBatches.find((b) => b.id === row.batchId);
+        if (!original || !batchRowChanged(row, original)) continue;
+        const unitsPerPack = row.unitsPerPack.trim() ? Math.trunc(Number(row.unitsPerPack)) : null;
+        const sellingPricePaise = toPaise(Number(row.sellingPrice));
+        // row.mrp is entered/displayed as whole-strip MRP (see toEditBatchRow); convert to the
+        // per-tablet value product_batches.mrp_paise actually stores after validating against
+        // the whole-strip selling price, so both sides of the check are the same unit.
+        const wholePackMrpPaise = toPaise(Number(row.mrp));
+        if (sellingPricePaise > wholePackMrpPaise) {
+          throw new Error(`Batch ${row.batchNumber || original.batchNumber}: selling price cannot exceed MRP`);
+        }
+        const mrpPaise = unitsPerPack ? Math.round(wholePackMrpPaise / unitsPerPack) : wholePackMrpPaise;
+        const newQuantity = Math.trunc(Number(row.quantity));
+        const quantityDelta = newQuantity - original.quantity;
+        if (quantityDelta !== 0 && !canAdjustStock) {
+          throw new Error('You do not have permission to change stock quantity');
+        }
+        // Per-tablet price is always the current strip price ÷ tablets per strip. A prefilled
+        // value left over from an older pack size (÷10 after the strip was changed to 12) must
+        // not be saved, and this must not rewrite sellingPricePaise.
+        const unitSellingPricePaise =
+          unitsPerPack != null && unitsPerPack >= 1 ? Math.round(sellingPricePaise / unitsPerPack) : null;
+        batchUpdates.push({
+          batch: original,
+          quantityDelta,
+          payload: {
+            batchNumber: row.batchNumber.trim(),
+            expiryDate: row.expiryDate,
+            purchasePricePaise: toPaise(Number(row.purchasePrice)),
+            mrpPaise,
+            sellingPricePaise,
+            unitsPerPack,
+            unitSellingPricePaise,
+          },
+        });
+      }
+
       await updateProduct(token, editTarget.id, {
         name: editName.trim(),
         sku: editSku.trim() || null,
@@ -230,13 +264,42 @@ export function ProductsPage() {
         packSize: editPackSize.trim() || null,
         sellingPricePaise: toPaise(Number(editSellingPrice)),
       });
+
+      for (const { batch, quantityDelta, payload } of batchUpdates) {
+        if (quantityDelta !== 0) {
+          await adjustStock(token, {
+            productId: editTarget.id,
+            batchId: batch.id,
+            direction: quantityDelta > 0 ? 'IN' : 'OUT',
+            quantity: Math.abs(quantityDelta),
+            notes: 'Batch edited from Products screen',
+          });
+        }
+        await updateBatch(token, editTarget.id, batch.id, payload);
+      }
+
+      const productId = editTarget.id;
       setEditTarget(null);
-      await refresh();
+      setEditBatchRows([]);
+      await Promise.all([refetchBatches(productId), refresh()]);
     } catch (err) {
       setEditError(err instanceof ApiError || err instanceof Error ? err.message : 'Update failed');
     } finally {
       setEditSaving(false);
     }
+  }
+
+  async function openEdit(product: CatalogProduct) {
+    setEditTarget(product);
+    setEditName(product.name);
+    setEditSku(product.sku ?? '');
+    setEditHsnCode(product.hsnCode ?? '');
+    setEditPackSize(product.packSize ?? '');
+    setEditSellingPrice((product.sellingPricePaise / 100).toString());
+    setEditError(null);
+    const cached = batchesByProduct[product.id];
+    const batches = cached ?? (await refetchBatches(product.id)) ?? [];
+    setEditBatchRows(batches.map(toEditBatchRow));
   }
 
   async function handleDelete(product: CatalogProduct) {
@@ -308,6 +371,7 @@ export function ProductsPage() {
     setExpiryDate('');
     setMrp('');
     setSaleRate('');
+    setSellingPrice('');
     setQuantity('');
     setHsnCode('');
     setPackSize('');
@@ -329,6 +393,7 @@ export function ProductsPage() {
         expiryDate,
         mrp: Number(mrp),
         saleRate: Number(saleRate),
+        sellingPrice: Number(sellingPrice),
         quantity: Number(quantity),
         ...(hsnCode.trim() ? { hsnCode: hsnCode.trim() } : {}),
         ...(packSize.trim() ? { packSize: packSize.trim() } : {}),
@@ -412,7 +477,7 @@ export function ProductsPage() {
 
       {canImport && addFormOpen ? (
         <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Add one product">
-          <div className="modal">
+          <div className="modal modal-wide">
             <div className="modal-header-row">
               <h3>Add one product</h3>
               <TooltipButton type="button" className="ghost icon-btn" tooltip="Close" onClick={() => setAddFormOpen(false)}>
@@ -420,85 +485,107 @@ export function ProductsPage() {
               </TooltipButton>
             </div>
             <form className="product-form" onSubmit={handleSingleSubmit}>
-              <label>
-                Name
-                <input value={name} onChange={(e) => setName(e.target.value)} required disabled={importing} />
-              </label>
-              <label>
-                Batch number
-                <input
-                  value={batchNumber}
-                  onChange={(e) => setBatchNumber(e.target.value)}
-                  required
-                  disabled={importing}
-                />
-              </label>
-              <label>
-                Expiry (YYYY-MM-DD)
-                <input
-                  type="date"
-                  value={expiryDate}
-                  onChange={(e) => setExpiryDate(e.target.value)}
-                  required
-                  disabled={importing}
-                />
-              </label>
-              <label>
-                MRP (₹)
-                <input
-                  type="number"
-                  min="0.01"
-                  step="0.01"
-                  value={mrp}
-                  onChange={(e) => setMrp(e.target.value)}
-                  required
-                  disabled={importing}
-                />
-              </label>
-              <label>
-                Purchase rate (₹)
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  value={saleRate}
-                  onChange={(e) => setSaleRate(e.target.value)}
-                  required
-                  disabled={importing}
-                />
-              </label>
-              <label>
-                Quantity
-                <input
-                  type="number"
-                  min="1"
-                  step="1"
-                  value={quantity}
-                  onChange={(e) => setQuantity(e.target.value)}
-                  required
-                  disabled={importing}
-                />
-              </label>
-              <label>
-                HSN
-                <input value={hsnCode} onChange={(e) => setHsnCode(e.target.value)} disabled={importing} />
-              </label>
-              <label>
-                Pack
-                <input value={packSize} onChange={(e) => setPackSize(e.target.value)} disabled={importing} />
-              </label>
-              <label>
-                GST %
-                <input
-                  type="number"
-                  min="0"
-                  max="100"
-                  step="1"
-                  value={gstRatePercent}
-                  onChange={(e) => setGstRatePercent(e.target.value)}
-                  disabled={importing}
-                />
-              </label>
+              <div className="form-row-2">
+                <label>
+                  Name
+                  <input value={name} onChange={(e) => setName(e.target.value)} required disabled={importing} />
+                </label>
+                <label>
+                  Batch number
+                  <input
+                    value={batchNumber}
+                    onChange={(e) => setBatchNumber(e.target.value)}
+                    required
+                    disabled={importing}
+                  />
+                </label>
+              </div>
+              <div className="form-row-2">
+                <label>
+                  Expiry (YYYY-MM-DD)
+                  <input
+                    type="date"
+                    value={expiryDate}
+                    onChange={(e) => setExpiryDate(e.target.value)}
+                    required
+                    disabled={importing}
+                  />
+                </label>
+                <label>
+                  MRP (₹)
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    value={mrp}
+                    onChange={(e) => setMrp(e.target.value)}
+                    required
+                    disabled={importing}
+                  />
+                </label>
+              </div>
+              <div className="form-row-2">
+                <label>
+                  Purchase rate (₹)
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={saleRate}
+                    onChange={(e) => setSaleRate(e.target.value)}
+                    required
+                    disabled={importing}
+                  />
+                </label>
+                <label>
+                  Sale rate (₹)
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    value={sellingPrice}
+                    onChange={(e) => setSellingPrice(e.target.value)}
+                    required
+                    disabled={importing}
+                  />
+                </label>
+              </div>
+              <div className="form-row-2">
+                <label>
+                  Quantity
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={quantity}
+                    onChange={(e) => setQuantity(e.target.value)}
+                    required
+                    disabled={importing}
+                  />
+                </label>
+                <label>
+                  HSN
+                  <input value={hsnCode} onChange={(e) => setHsnCode(e.target.value)} disabled={importing} />
+                </label>
+              </div>
+              <div className="form-row-2">
+                <label>
+                  Pack
+                  <input value={packSize} onChange={(e) => setPackSize(e.target.value)} disabled={importing} />
+                </label>
+                <label>
+                  GST %
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="1"
+                    value={gstRatePercent}
+                    onChange={(e) => setGstRatePercent(e.target.value)}
+                    disabled={importing}
+                  />
+                </label>
+              </div>
               {error ? <p className="error">{error}</p> : null}
               <button type="submit" disabled={importing}>
                 {importing ? 'Importing…' : 'Import product'}
@@ -686,12 +773,12 @@ export function ProductsPage() {
                             {canEdit ? (
                               <TooltipButton
                                 type="button"
-                                className="ghost icon-btn"
+                                className="ghost icon-btn edit"
                                 tooltip="Edit product"
                                 aria-label={`Edit ${product.name}`}
-                                onClick={() => openEdit(product)}
+                                onClick={() => void openEdit(product)}
                               >
-                                ✎
+                                <IconPencil />
                               </TooltipButton>
                             ) : null}
                             {canEdit ? (
@@ -720,8 +807,6 @@ export function ProductsPage() {
                                 batches={batchesByProduct[product.id] ?? []}
                                 hsnCode={product.hsnCode ?? null}
                                 gstRatePercent={product.gstRatePercent ?? 0}
-                                canEdit={canEdit}
-                                onEdit={(batch) => openEditBatch(product, batch)}
                               />
                             )}
                           </td>
@@ -746,188 +831,260 @@ export function ProductsPage() {
 
       {editTarget ? (
         <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Edit product">
-          <div className="modal">
+          <div className="modal modal-wide product-edit-modal">
             <div className="modal-header-row">
-              <h3>Edit product</h3>
-              <TooltipButton type="button" className="ghost icon-btn" tooltip="Close" onClick={() => setEditTarget(null)}>
-                ✕
-              </TooltipButton>
-            </div>
-            <form className="product-form" onSubmit={handleEditSubmit}>
-              <label>
-                Name
-                <input value={editName} onChange={(e) => setEditName(e.target.value)} required disabled={editSaving} />
-              </label>
-              <label>
-                SKU
-                <input value={editSku} onChange={(e) => setEditSku(e.target.value)} disabled={editSaving} />
-              </label>
-              <label>
-                HSN
-                <input value={editHsnCode} onChange={(e) => setEditHsnCode(e.target.value)} disabled={editSaving} />
-              </label>
-              <label>
-                Pack
-                <input value={editPackSize} onChange={(e) => setEditPackSize(e.target.value)} disabled={editSaving} />
-              </label>
-              <label>
-                Selling price (₹)
-                <input
-                  type="number"
-                  min="0.01"
-                  step="0.01"
-                  value={editSellingPrice}
-                  onChange={(e) => setEditSellingPrice(e.target.value)}
-                  required
-                  disabled={editSaving}
-                />
-              </label>
-              {editError ? <p className="error">{editError}</p> : null}
-              <button type="submit" disabled={editSaving}>
-                {editSaving ? 'Saving…' : 'Save changes'}
-              </button>
-            </form>
-          </div>
-        </div>
-      ) : null}
-
-      {editBatchTarget ? (
-        <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="Edit batch">
-          <div className="modal modal-wide">
-            <div className="modal-header-row">
-              <h3>Edit batch — {editBatchTarget.product.name}</h3>
+              <h3>Edit product — {editTarget.name}</h3>
               <TooltipButton
                 type="button"
                 className="ghost icon-btn"
                 tooltip="Close"
-                onClick={() => setEditBatchTarget(null)}
+                onClick={() => {
+                  setEditTarget(null);
+                  setEditBatchRows([]);
+                }}
               >
                 ✕
               </TooltipButton>
             </div>
-            <form className="product-form" onSubmit={handleEditBatchSubmit}>
-              <div className="form-row-2">
-                <label>
-                  Batch number
-                  <input
-                    value={batchBatchNumber}
-                    onChange={(e) => setBatchBatchNumber(e.target.value)}
-                    required
-                    disabled={batchSaving}
-                  />
-                </label>
-                <label>
-                  Expiry date
-                  <input
-                    type="date"
-                    value={batchExpiryDate}
-                    onChange={(e) => setBatchExpiryDate(e.target.value)}
-                    required
-                    disabled={batchSaving}
-                  />
-                </label>
-              </div>
-              <div className="form-row-2">
-                <label>
-                  Purchase price (₹)
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    value={batchPurchasePrice}
-                    onChange={(e) => setBatchPurchasePrice(e.target.value)}
-                    required
-                    disabled={batchSaving}
-                  />
-                </label>
-                <label>
-                  MRP (₹) — whole strip/pack
-                  <input
-                    type="number"
-                    min="0.01"
-                    step="0.01"
-                    value={batchMrp}
-                    onChange={(e) => setBatchMrp(e.target.value)}
-                    required
-                    disabled={batchSaving}
-                  />
-                </label>
-              </div>
-              <div className="form-row-2">
-                <label>
-                  Selling price (₹) — whole strip/pack
-                  <input
-                    type="number"
-                    min="0.01"
-                    step="0.01"
-                    value={batchSellingPrice}
-                    onChange={(e) => {
-                      const next = e.target.value;
-                      setBatchSellingPrice(next);
-                      setBatchUnitSellingPrice(derivedUnitSellingPriceInput(next, batchUnitsPerPack));
-                    }}
-                    required
-                    disabled={batchSaving}
-                  />
-                </label>
-                <label>
-                  Units per pack (tablets / strip)
-                  <input
-                    type="number"
-                    min="1"
-                    step="1"
-                    placeholder="Leave blank if not strip-priced"
-                    value={batchUnitsPerPack}
-                    onChange={(e) => {
-                      const next = e.target.value;
-                      setBatchUnitsPerPack(next);
-                      setBatchUnitSellingPrice(derivedUnitSellingPriceInput(batchSellingPrice, next));
-                    }}
-                    disabled={batchSaving}
-                  />
-                </label>
-              </div>
-              <div className="form-row-2">
-                <label>
-                  Unit selling price (₹) — per tablet
-                  <input
-                    type="number"
-                    min="0.01"
-                    step="0.01"
-                    placeholder="Set tablets per strip to calculate"
-                    value={batchUnitSellingPrice}
-                    readOnly
-                    disabled={batchSaving}
-                  />
-                </label>
-                <label>
-                  Quantity
-                  <input
-                    type="number"
-                    min="0"
-                    step="1"
-                    value={batchQuantity}
-                    onChange={(e) => setBatchQuantity(e.target.value)}
-                    required
-                    disabled={batchSaving || !canAdjustStock}
-                  />
-                </label>
-              </div>
-              {batchUnitsPerPack.trim() ? (
+            <form className="product-form" onSubmit={handleEditSubmit}>
+              <div className="edit-modal-scroll">
+                <h4>Product details</h4>
+                <div className="form-row-2">
+                  <label>
+                    Name
+                    <input value={editName} onChange={(e) => setEditName(e.target.value)} required disabled={editSaving} />
+                  </label>
+                  <label>
+                    SKU
+                    <input value={editSku} onChange={(e) => setEditSku(e.target.value)} disabled={editSaving} />
+                  </label>
+                </div>
+                <div className="form-row-2">
+                  <label>
+                    HSN
+                    <input value={editHsnCode} onChange={(e) => setEditHsnCode(e.target.value)} disabled={editSaving} />
+                  </label>
+                  <label>
+                    Pack label
+                    <input value={editPackSize} onChange={(e) => setEditPackSize(e.target.value)} disabled={editSaving} />
+                  </label>
+                </div>
+                <div className="form-row-2">
+                  <label>
+                    Default selling price (₹)
+                    <input
+                      type="number"
+                      min="0.01"
+                      step="0.01"
+                      value={editSellingPrice}
+                      onChange={(e) => setEditSellingPrice(e.target.value)}
+                      required
+                      disabled={editSaving}
+                    />
+                  </label>
+                </div>
                 <p className="muted">
-                  Per tablet is the strip selling price ÷ tablets per strip. Changing tablets per
-                  strip does not change the strip price.
+                  This is the product's catalog default — used when a batch has no price of its own.
+                  Each batch below has its own selling price, which is what's actually charged at the
+                  counter whenever a batch has one set.
                 </p>
-              ) : null}
-              {!canAdjustStock ? (
-                <p className="muted">
-                  You don't have permission to change stock quantity — this field is read-only.
-                </p>
-              ) : null}
-              {batchSaveError ? <p className="error">{batchSaveError}</p> : null}
-              <button type="submit" disabled={batchSaving}>
-                {batchSaving ? 'Saving…' : 'Save batch'}
-              </button>
+
+                {editBatchRows.length > 0 ? (
+                  <div className="edit-batches-section">
+                    <h4>Batches</h4>
+                    {editBatchRows.map((row, index) => {
+                      const purchasePricePaise = toPaise(Number(row.purchasePrice) || 0);
+                      const quantity = Math.trunc(Number(row.quantity) || 0);
+                      const line = batchInvoiceLine({ purchasePricePaise, quantity }, editTarget.gstRatePercent ?? 0);
+                      const unitsPerPackNum = row.unitsPerPack.trim() ? Math.trunc(Number(row.unitsPerPack)) : null;
+                      const profit = batchProfitLine(
+                        { sellingPricePaise: toPaise(Number(row.sellingPrice) || 0), unitsPerPack: unitsPerPackNum, quantity },
+                        line.amountPaise,
+                        editTarget.gstRatePercent ?? 0,
+                      );
+                      return (
+                        <div className="edit-batch-row" key={row.batchId}>
+                          <div className="edit-batch-row-header">
+                            <span className="edit-batch-row-index">Batch {index + 1}</span>
+                            {row.batchNumber ? <span className="edit-batch-row-number">{row.batchNumber}</span> : null}
+                          </div>
+                          <div className="form-row-2">
+                            <label>
+                              Batch number
+                              <input
+                                value={row.batchNumber}
+                                onChange={(e) => updateEditBatchRow(row.batchId, { batchNumber: e.target.value })}
+                                required
+                                disabled={editSaving}
+                              />
+                            </label>
+                            <label>
+                              Expiry date
+                              <input
+                                type="date"
+                                value={row.expiryDate}
+                                onChange={(e) => updateEditBatchRow(row.batchId, { expiryDate: e.target.value })}
+                                required
+                                disabled={editSaving}
+                              />
+                            </label>
+                          </div>
+                          <div className="form-row-2">
+                            <label>
+                              Purchase price (₹)
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.01"
+                                value={row.purchasePrice}
+                                onChange={(e) => updateEditBatchRow(row.batchId, { purchasePrice: e.target.value })}
+                                required
+                                disabled={editSaving}
+                              />
+                            </label>
+                            <label>
+                              MRP (₹) — whole strip/pack
+                              <input
+                                type="number"
+                                min="0.01"
+                                step="0.01"
+                                value={row.mrp}
+                                onChange={(e) => updateEditBatchRow(row.batchId, { mrp: e.target.value })}
+                                required
+                                disabled={editSaving}
+                              />
+                            </label>
+                          </div>
+                          <div className="form-row-2">
+                            <label>
+                              Selling price (₹) — this batch, whole strip/pack
+                              <input
+                                type="number"
+                                min="0.01"
+                                step="0.01"
+                                value={row.sellingPrice}
+                                onChange={(e) => {
+                                  const next = e.target.value;
+                                  updateEditBatchRow(row.batchId, {
+                                    sellingPrice: next,
+                                    unitSellingPrice: derivedUnitSellingPriceInput(next, row.unitsPerPack),
+                                  });
+                                }}
+                                required
+                                disabled={editSaving}
+                              />
+                            </label>
+                            <label>
+                              Units per pack (tablets / strip)
+                              <input
+                                type="number"
+                                min="1"
+                                step="1"
+                                placeholder="Leave blank if not strip-priced"
+                                value={row.unitsPerPack}
+                                onChange={(e) => {
+                                  const next = e.target.value;
+                                  updateEditBatchRow(row.batchId, {
+                                    unitsPerPack: next,
+                                    unitSellingPrice: derivedUnitSellingPriceInput(row.sellingPrice, next),
+                                  });
+                                }}
+                                disabled={editSaving}
+                              />
+                            </label>
+                          </div>
+                          <div className="form-row-2">
+                            <label>
+                              Unit selling price (₹) — per tablet
+                              <input
+                                type="number"
+                                min="0.01"
+                                step="0.01"
+                                placeholder="Set tablets per strip to calculate"
+                                value={row.unitSellingPrice}
+                                readOnly
+                                disabled={editSaving}
+                              />
+                            </label>
+                            <label>
+                              Quantity
+                              <input
+                                type="number"
+                                min="0"
+                                step="1"
+                                value={row.quantity}
+                                onChange={(e) => updateEditBatchRow(row.batchId, { quantity: e.target.value })}
+                                required
+                                disabled={editSaving || !canAdjustStock}
+                              />
+                            </label>
+                          </div>
+                          {row.unitsPerPack.trim() ? (
+                            <p className="muted">
+                              Per tablet is the strip selling price ÷ tablets per strip. Changing tablets per
+                              strip does not change the strip price.
+                            </p>
+                          ) : null}
+                          {!canAdjustStock ? (
+                            <p className="muted">
+                              You don't have permission to change stock quantity — this field is read-only.
+                            </p>
+                          ) : null}
+                          <dl className="batch-live-totals">
+                            <div>
+                              <dt>Amount</dt>
+                              <dd>{money(line.amountPaise)}</dd>
+                            </div>
+                            <div>
+                              <dt>Taxable Amount</dt>
+                              <dd>{money(line.taxablePaise)}</dd>
+                            </div>
+                            <div>
+                              <dt>CGST %</dt>
+                              <dd>{line.cgstPercent}</dd>
+                            </div>
+                            <div>
+                              <dt>CGST Amount</dt>
+                              <dd>{money(line.cgstPaise)}</dd>
+                            </div>
+                            <div>
+                              <dt>SGST %</dt>
+                              <dd>{line.sgstPercent}</dd>
+                            </div>
+                            <div>
+                              <dt>SGST Amount</dt>
+                              <dd>{money(line.sgstPaise)}</dd>
+                            </div>
+                            <div>
+                              <dt>Total</dt>
+                              <dd>{money(line.totalPaise)}</dd>
+                            </div>
+                            <div>
+                              <dt>Sales total (incl. GST)</dt>
+                              <dd>{money(profit.salesTotalPaise)}</dd>
+                            </div>
+                            <div>
+                              <dt>Profit</dt>
+                              <dd>{money(profit.profitPaise)}</dd>
+                            </div>
+                            <div>
+                              <dt>Margin</dt>
+                              <dd>{profit.marginPercent == null ? '—' : `${profit.marginPercent.toFixed(1)}%`}</dd>
+                            </div>
+                          </dl>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="edit-modal-footer">
+                {editError ? <p className="error">{editError}</p> : null}
+                <button type="submit" disabled={editSaving}>
+                  {editSaving ? 'Saving…' : 'Save changes'}
+                </button>
+              </div>
             </form>
           </div>
         </div>
@@ -943,14 +1100,10 @@ function BatchAccordion({
   batches,
   hsnCode,
   gstRatePercent,
-  canEdit,
-  onEdit,
 }: {
   batches: ProductBatch[];
   hsnCode: string | null;
   gstRatePercent: number;
-  canEdit: boolean;
-  onEdit: (batch: ProductBatch) => void;
 }) {
   if (batches.length === 0) {
     return <p className="muted">No batches recorded for this product yet.</p>;
@@ -964,7 +1117,7 @@ function BatchAccordion({
           <th>Batch No.</th>
           <th>Exp. Date</th>
           <th>MRP (Pack)</th>
-          <th>Sale Rate</th>
+          <th>Purchase price</th>
           <th>Quantity</th>
           <th>Strip Qty</th>
           <th>Amount</th>
@@ -974,7 +1127,6 @@ function BatchAccordion({
           <th>SGST %</th>
           <th>SGST Amount</th>
           <th>Total</th>
-          {canEdit ? <th aria-label="Actions" /> : null}
         </tr>
       </thead>
       <tbody>
@@ -987,7 +1139,7 @@ function BatchAccordion({
               <td data-label="Batch No.">{batch.batchNumber}</td>
               <td data-label="Exp. Date">{batch.expiryDate}</td>
               <td data-label="MRP (Pack)">{money(batch.mrpPaise * (batch.unitsPerPack ?? 1))}</td>
-              <td data-label="Sale Rate">{money(batch.purchasePricePaise)}</td>
+              <td data-label="Purchase price">{money(batch.purchasePricePaise)}</td>
               <td data-label="Quantity">{batch.quantity}</td>
               <td data-label="Strip Qty">{stripQuantityLabel(batch)}</td>
               <td data-label="Amount">{money(line.amountPaise)}</td>
@@ -997,19 +1149,6 @@ function BatchAccordion({
               <td data-label="SGST %">{line.sgstPercent}</td>
               <td data-label="SGST Amount">{money(line.sgstPaise)}</td>
               <td data-label="Total">{money(line.totalPaise)}</td>
-              {canEdit ? (
-                <td data-label="Actions">
-                  <TooltipButton
-                    type="button"
-                    className="ghost icon-btn"
-                    tooltip="Edit batch"
-                    aria-label={`Edit batch ${batch.batchNumber}`}
-                    onClick={() => onEdit(batch)}
-                  >
-                    ✎
-                  </TooltipButton>
-                </td>
-              ) : null}
             </tr>
           );
         })}

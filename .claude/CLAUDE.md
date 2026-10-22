@@ -73,6 +73,22 @@ Package-local extras (run inside `apps/local-server`): `npm run db:seed`, `npm r
 - **`toAuthUser()` collapses SUPER_ADMIN's permissions to the literal `['*']`** (`auth.repository.ts:103`), discarding its actual `role_permissions` rows. This is load-bearing and non-obvious: `hasPermission()` honours `'*'` so `authorize('x')` passes for anything, but `authorizeExact('tenant.manage')` (the `/v1/admin/*` gate) does a raw `.includes()` that `['*']` never satisfies — which is the reason a stray SUPER_ADMIN→`tenant.manage` grant was **never actually exploitable**. If you ever "clean up" that ternary to return the real codes, the vendor portal opens to every pharmacy admin the moment a vendor-only grant exists. Keep the data correct (see above) so the system is not relying on this one line alone.
 - **Workspace packages resolve through built `dist/*.d.ts`.** A bare `npm run typecheck` reports phantom "has no exported member" errors whenever a package's source is ahead of its build — run `npm run build` first, then typecheck. Adding an export to `domain-core`/`shared-*` is not visible to `local-server`/`web` until that package is rebuilt.
 - **Customers:** directory CRUD is live (`/v1/customers`, `CustomersPage`), and **sales are linked to customers.** POS Checkout's bill-time quick-add (`ensureCustomerRecord()` in `PosPage.tsx`) finds-or-creates by phone — normalized client-side exactly like the server's `normalizePhone()` (digits and `+` only), or a spaced phone never matches — and returns the customer id, which `POST /v1/sales` carries as `customerId` together with `patientName`/`patientPhone`. `createSaleAtomic()` (`sales.repository.ts`) re-checks the id is an **active customer of the same shop** inside the sale transaction (`404 Customer not found`) before writing `sales.customer_id` — never trust a client-supplied customer id. History = `GET /v1/sales?customerId=` (the Sales list query with one more filter, gated `sales.view`), shown by `CustomerHistoryModal.tsx` from a per-row **History** button; migration `033_sales_customer_index.sql` adds `idx_sales_shop_customer`. Side effect to know about: POS now sends `patientPhone`, so every bill with a customer phone enqueues the WhatsApp invoice notification (previously never fired from the till). Sales from before linking have no `customer_id` and no patient name/phone — nothing to backfill from. Writes are gated on `customers.create`; there is no `customers.update` permission. `name` and `phone` are mandatory on `POST /v1/customers`; `gender` (`'M'|'F'|'O'`, migration `025`) is only ever set from the Add/Edit customer modal. See `docs/screens/customers.md` and `docs/screens/pos-checkout.md`.
+- **The "Add one product" manual-entry modal (`ProductsPage.tsx`) has two confusingly similar
+  price fields on the wire, not three.** It serialises itself into a one-element array and goes
+  through the exact same `POST /v1/products/import` path as the bulk JSON/CSV/PDF importers
+  (`pharmacyImportSchema` in `packages/shared-validation`) — so it inherits import semantics
+  (existing product+batch topped up, not duplicated). `saleRate` on that schema is a historically
+  misleading name: it is mapped to `purchasePricePaise` (what the supplier charged) in
+  `catalog.routes.ts`, which is exactly why the UI label for that input is "Purchase rate (₹)",
+  not "Sale rate". **`sellingPrice` is a separate, optional field** added to let this modal set
+  what the shop actually charges, mapped to `sellingPricePaise`; every caller that omits it
+  (older bulk imports) still falls back to MRP (zero margin), same default `catalog.service.ts`
+  already used. The single-item form always sends both `saleRate` (Purchase rate) and
+  `sellingPrice` (Sale rate) now, laid out as a 2-column grid (`form-row-2` inside `modal-wide`) so
+  the 10-field form doesn't run one column tall. Do not rename `saleRate` to fix the label/wire
+  mismatch — it is read by the same schema from the bulk JSON/CSV/PDF import paths and from
+  `scripts/import-invoice.ts`; renaming it is a breaking wire-format change, not a one-file fix.
+  See `docs/screens/inventory-products.md`.
 - **Purchase-item catalog snapshot:** `purchase_invoice_items.product_*` columns (022) are a point-in-time copy of the linked `products` row, never a live join. They are written only by `applyProductSnapshot()` in `purchases.repository.ts`, which must be called at *every* point `product_id` changes (insert, `updateItems`, `confirm`) and clears the whole snapshot when a row becomes unmatched. They are server-derived: do not add them to `ItemPatch` or the Zod request schemas. Migration `023` completed the copy with `product_catalog_name` (`products.name` — `product_name` was already taken by the vendor's PDF text) and added `barcode_id` / `qrcode_id`, which are the **one exception to the snapshot rule**: real FKs into `product_barcodes` / a new `product_qrcodes` table, `ON DELETE RESTRICT`, resolving to whatever the code row says today. Both pick the product's oldest code (`ORDER BY created_at, id LIMIT 1`). Nothing writes `product_qrcodes` yet — no CRUD, no UI — so `qrcode_id` is always NULL.
 - **Shop scoping is the multi-pharmacy safety rule — every query, every time.** One MySQL database
   holds every pharmacy, and `shop_id` is the only thing separating them. Two mechanical rules:
@@ -637,7 +653,7 @@ Package-local extras (run inside `apps/local-server`): `npm run db:seed`, `npm r
   `040_purchase_invoice_bill_discount.sql`), and a whole-invoice discount footer.** Schema is now at
   `040`. `039` adds `purchase_invoice_items.free_qty`/`scheme`/`scheme_percent`/`discount_percent`
   (recorded only — **never** fed into `purchase_cost_paise`/`selling_price_paise` arithmetic, the
-  reviewer still sets Purchase Cost directly), `barcode_value` (a reviewer-typed override for a
+  reviewer still sets Purchase Rate directly), `barcode_value` (a reviewer-typed override for a
   `NEW`-match row's barcode — a real column, not request-only, because Save `PUT .../items` and
   Confirm `POST .../confirm` are two separate requests on the saved-draft path), and `is_manual`
   (marks a row added by hand via "+ New medicine" rather than parsed from the PDF).
@@ -655,21 +671,200 @@ Package-local extras (run inside `apps/local-server`): `npm run db:seed`, `npm r
   but is directly overridable — round-off is always derived for display, never its own column. The
   medicine-name field on a manual row (`MedicineAutocomplete` in
   `PurchaseImportReviewPage.tsx`) reuses the same debounced `searchProducts()` + keyboard-nav pattern
-  as POS Checkout's product search rather than a second implementation. The screen's
-  "Columns" button now controls 12 optional columns, **all hidden by default** (Barcode, Free,
-  Purchase Unit, Base Unit, Tablet Price, Scheme, Sch %, Disc %, Purchase total, Sales total, Profit,
-  Margin), persisted to `localStorage['pos.purchaseReview.columns.v2']` (v2 because the default
-  flipped from all-on); the always-visible core is 10 columns (`columnCount = 10 + visible`). Only
-  **one row is editable at a time** (`editingId`; the old Edit / Edit price pair is a single Edit).
+  as POS Checkout's product search rather than a second implementation. The screen's "Columns"
+  button, its full optional-column list, current defaults and version history are described below
+  (see the "Column order..." and "HSN Code, Batch No. and Exp. Date moved..." bullets) rather than
+  repeated here, to avoid two separately drifting descriptions of the same state. **MRP is an
+  always-visible main-table column**, header labeled "MRP (per unit)" — "Purchase total" and
+  "Sales total" are likewise labeled "(incl. GST)" — after a user found these easy to misread
+  without the unit/tax qualifier; not shown in the "Invoice details" accordion any more (it used
+  to be accordion-only; moving it up avoids two edit points for the same field, so it was removed
+  from the accordion rather than duplicated). Only **one row is editable at a time**
+  (`editingId`; the old Edit / Edit price pair is a single Edit).
+  **`rowFieldIssues()` also warns when a row's Purchase Rate equals its Sale Rate** (likely an
+  accidental mix-up between the two fields) — non-blocking, same as the existing above-MRP warning.
+  The comparison first normalizes both to the same per-base-unit (per-tablet) figure: Purchase Rate
+  is stored per strip on a strip row (see `recalcLineAmounts()` below), so it's divided by
+  `packSize` before comparing against the row's resolved per-tablet sale price
+  (`deriveStripPricing()`'s `unitSellingPricePaise`, which already accounts for whichever unit the
+  Sale Rate was quoted in via the per-row Sale-Rate-unit toggle) — comparing the two raw stored
+  paise values directly would compare different units, both missing real mix-ups (strip cost vs.
+  tablet rate numerically different even when truly equal) and false-flagging correct rows. A
+  non-strip row compares the two fields directly since both are already in the row's single unit.
   **Purchase amounts are derived, not typed:** `recalcLineAmounts()` in
   `apps/web/src/lib/purchase-line.ts` rewrites `amountPaise/taxablePaise/cgstPaise/sgstPaise/
-  totalPaise` whenever quantity, purchase cost or CGST/SGST % is edited (and on a Flat/NET flip) —
+  totalPaise` whenever quantity, purchase rate or CGST/SGST % is edited (and on a Flat/NET flip) —
   Confirm sends them and the server prices strip/tablet stock from `amountPaise`, so a stale value
   imports the wrong cost; untouched rows keep their parsed amounts. The pure strip/tablet helpers
   (`deriveStripPricing`, `lineSalesPaise`, `lineProfitPaise`) moved to that file with Vitest
-  coverage. The same file holds `rowFieldIssues()` (per-field red/amber hints under the inputs — display
+  coverage.
+  **Fixed bug: `lineProfitPaise()` subtracted the GST-inclusive `totalPaise` from `lineSalesPaise()`
+  without accounting for GST on either side, understating every row's profit by roughly the GST%.**
+  Fixed by subtracting `amountPaise` (the ex-GST purchase amount `recalcLineAmounts()` already
+  computes) instead of `totalPaise` — a first pass, since at the time `saleRatePaise`/
+  `sellingPricePaise` were assumed ex-GST too. The Purchase total column/footer is unrelated and
+  still uses the GST-inclusive `totalPaise`; only Profit's purchase-side input changed. **This
+  assumption was later corrected — see the GST-net refinement below.**
+  **Fixed bug: `lineSalesPaise()` lost up to `packSize − 1` paise per strip to rounding on a strip
+  row whose per-strip Sale Rate doesn't divide evenly by Tablets/strip** — it derived a per-tablet
+  price first (`round(saleRatePaise ÷ packSize)`) and multiplied that back out
+  (`× quantity × packSize`), e.g. ₹39.33/strip over 10 tablets: `round(3933÷10)=393`, then
+  `393×10=3930 ≠ 3933`. Combined with the Profit fix above, this alone made a genuinely break-even
+  row (Purchase Rate == resolved Sale Rate) show a small nonzero Profit/Margin instead of exactly
+  ₹0/0% — read by a user as "these numbers are still wrong" even after the Profit fix. Fixed by
+  using `item.sellingPricePaise × item.quantity` directly instead of the per-tablet round-trip —
+  `sellingPricePaise` is the already MRP-capped whole-strip price `editReviewField()` keeps in sync
+  on every relevant edit (Sale Rate, Tablet Price, pack size, the "Sale Rate is per" toggle), and is
+  exactly what Margin % already compares against `purchaseCostPaise`. **Known, accepted tradeoff**:
+  if the pharmacy later sells loose tablets at the (separately shown) rounded per-tablet price,
+  realized revenue can differ from this preview by a paisa or two per strip — this screen's totals
+  are a preview only, never sent to the API, and unrelated to the real sale-time pricing resolved
+  independently in `build-sale-commit.ts`.
+  **GST-net refinement: Sale Rate and MRP are GST-inclusive shelf prices (MRP must legally include
+  every tax); Purchase Rate is ex-GST (standard wholesale invoicing).** This means `Sales total`
+  (the displayed column, `lineSalesPaise()`) is correctly GST-inclusive as-is — header now reads
+  "Sales total (incl. GST)", matching "Purchase total (incl. GST)" — but Profit/Margin comparing
+  that figure directly to the ex-GST `amountPaise`/`purchaseCostPaise` overstated real profit by the
+  embedded GST%, since GST collected from the customer is a liability owed to the government, not
+  profit (and GST paid on purchases is generally recoverable via Input Tax Credit). Fixed via two
+  new exports in `purchase-line.ts`: `gstFactor(item)` = `1 + (cgstPercent + sgstPercent) / 100`
+  (the same CGST%+SGST% already recorded on the purchase side of this line — there is no separate
+  sale-side GST field, and none is needed, since GST rate is set by product HSN/category, not
+  transaction direction) and `lineSalesExGstPaise(item)` = `Math.round(lineSalesPaise(item) /
+  gstFactor(item))`. `lineProfitPaise()` now subtracts `amountPaise` from `lineSalesExGstPaise()`
+  instead of raw `lineSalesPaise()`. `marginPercent()` (in `PurchaseImportReviewPage.tsx`, not this
+  file) converts `sellingPricePaise` to its ex-GST equivalent the same way before comparing to
+  `purchaseCostPaise`. **Consequence: identical typed Purchase Rate and Sale Rate is never actually
+  a break-even** — the Sale Rate's real ex-GST value is lower than the typed number by the GST%, so
+  it's always a small loss; a true break-even row needs `Sale Rate ≈ Purchase Rate × gstFactor`.
+  This is the financially correct reading for a GST-registered business and reinforces why the
+  "Matches the sale rate" mix-up warning above is worth keeping regardless: identical typed numbers
+  are, under this math, always at best a thin loss. The same file holds `rowFieldIssues()` (per-field red/amber hints under the inputs — display
   only, `rowReady()` in the page stays the one Confirm gate) and `isUsableBatch`/`isUsableExpiry`. The
   open row is keyboard-driven: auto-focus on Edit, Enter = next box (last = close), Esc = close, handled
   once on the `<tr>` in `ReviewRow` and skipped while a medicine suggestion list is open. Known gap: typing a cost while NET is selected doesn't divide by the GST factor (only the
-  toggle converts), contrary to the docs — unresolved, needs a decision. See `docs/screens/purchase-import-review.md` and
+  toggle converts), contrary to the docs — unresolved, needs a decision.
+- **A per-row include/exclude checkbox (leftmost "Include" column) was built, then removed again
+  the same session, on explicit user request — the underlying server support is still there,
+  unused.** `buildConfirmItems()` (`apps/local-server/src/application/purchases.service.ts:799`)
+  has always done `if (item.matchStatus === 'SKIPPED') continue;` — zero validation, zero
+  product/batch/stock creation for that row — but this screen has no UI for it (again). If this
+  gets rebuilt, the design that was removed: local-only `excludedIds` state that never mutates
+  `item.matchStatus`, with the `'SKIPPED'` override applied only at submission time in both
+  `persist()` and the pending-upload path in `handleConfirm()`; `rowReady()` taking a second
+  `included` parameter; `blockers`/`totals`/`needsAttention`/`canConfirm` all filtering on it; a
+  known, accepted limitation that a row excluded-then-saved-then-reloaded loses its prior
+  `MATCHED`/`NEW`/`UNMATCHED` value (server has one `match_status` column per row). The dynamic
+  Confirm button label (**"Add N items to stock"**, inspired by a real competitor app,
+  clinic.krilax.com/pharmacy) **stayed** — N is now just `items.length` again. The **Status**
+  column was also removed; its **Accept** checkbox (for `REVIEW_REQUIRED` rows) moved into the
+  **Actions** column instead of being dropped.
+- **The "Invoice details" accordion (eye-icon toggle, `detailsOpen` state) was retired entirely** —
+  every field it held now lives in a real column: **Pack Size** folded into the existing
+  **Tablets / strip** cell (editable there for a non-strip row, where it previously had no other
+  input after Status removal cost it its home); the four catalog-snapshot fields (SKU, Pack,
+  GST % (catalog), Pharmacy) became ordinary optional columns, default hidden, same pattern as
+  everything else — no more "hide the whole group unless any row has data" special-casing
+  (`showCatalogSnapshot` was removed). The upload button
+  (`apps/web/src/pages/purchases/PurchaseImportPage.tsx`) was separately reworded from "Upload
+  PDF" to "Scan purchase invoice (PDF)" — deliberately **not** "(photo / PDF)" like the competitor
+  app referenced above, since this app has no camera/photo OCR (its own tooltip already said
+  "Scanned photos can't be read" — copying "photo" wording would have made the button lie). That
+  rename is **not** reverted.
+- **Four optional columns — CGST %, SGST %, CGST Amt, SGST Amt — expose the GST breakdown at the
+  top level.** CGST %/SGST % are editable in edit mode (same `onEditField({ cgstPercent: ... })`/
+  `sgstPercent` handlers); CGST Amt/SGST Amt are read-only (`item.cgstPaise`/`item.sgstPaise`).
+  Default hidden, same as every other optional column.
+- **Known, documented assumption (not yet solved): the Profit/Margin GST-net calculation (above)
+  reuses the purchase-side CGST%+SGST% as the sale-side rate too, with no independent check against
+  a product's own catalog GST classification** (`productGstRatePercent`, the catalog-snapshot field
+  elsewhere on this screen). Correct whenever a product's GST rate doesn't change between purchase
+  and sale (the normal case under GST law — rate is set by HSN/category), but nothing here
+  reconciles the two if they ever disagree. `TBD — needs confirmation`; a future pass could
+  cross-check and warn on a mismatch.
+- **Column order follows the printed supplier invoice through Purchase Rate, then groups our own
+  pricing decision right after Quantity (v6).** The invoice's own layout — S No, HSN Code, Product
+  Name, Batch No., Exp. Date, MRP, the supplier's rate, Quantity, Amount, Taxable Amount, CGST%,
+  SGST%, CGST Amt, SGST Amt, Total — is the `<thead>`/`ReviewRow` cell order through Purchase
+  total, except that our own **Sale Rate**/**Sales total** now sit right after Quantity instead of
+  at the very end — moved there in v6 so the reviewer's own price decision is visible without
+  scrolling past the rest of the invoice-matching block. Only **Tablet Price, Profit and Margin**
+  (also derived from Sale Rate) still stay grouped at the very end, after every invoice-matching
+  column, then the catalog-snapshot columns, then Actions — confirmed explicitly with the user
+  rather than guessed, because the vendor invoice's own "Sale Rate" column is actually what *this
+  app* calls **Purchase Rate** (what the supplier charged), not this screen's own **Sale Rate**
+  column (what *we* charge customers, which never appears on a supplier's bill at all, since the
+  supplier has no visibility into our resale price). **The header was renamed from "Purchase
+  Cost" to "Purchase Rate" (v6, at the user's request)** — the field name (`item.purchaseCostPaise`),
+  its handler, and every internal reference are unchanged, only the on-screen label; it must never
+  be renamed to literally "Sale Rate" or it would read identically to this screen's real Sale Rate
+  column while meaning the opposite side of the transaction, exactly the class of mix-up the
+  "Matches the sale rate" warning (above) exists to catch. **9 always-visible columns**
+  (S No, Product Name, Match, MRP, Purchase Rate, Quantity, Sale Rate, Tablets / strip, Actions —
+  no `columnCount` variable exists any more, since there's no colSpan accordion row to size).
+  `Amount` and `Taxable Amount` (`item.amountPaise`/`item.taxablePaise`) are optional top-level
+  columns, same promotion pattern as the GST columns. `OPTIONAL_COLUMNS` is 28 entries (the v4 set
+  of 22 — see the Invoice-details-retirement note above — plus `hsnCode`/`batchNo`/`expDate`,
+  demoted from always-visible in the v4→v5 bump below, plus `taxType`/`igstPercent`/`igstAmount`
+  from the IGST change below). Every `<thead>`/`ReviewRow`/`<tfoot>` cell must stay in this exact
+  order on any future column change — a mismatch silently misaligns every row's data under the
+  wrong header, so when adding a column, insert it at the matching position in all three places,
+  not just append it.
+- **v6 bump of `COLUMNS_STORAGE_KEY` (`...v5` → `...v6`): HSN Code, Batch No., Exp. Date, Amount,
+  Taxable Amount, IGST % and IGST Amt flipped to default-**visible** (joining Purchase total /
+  Sales total), to match a reference vendor-invoice layout the user circled** — CGST %/SGST %/CGST
+  Amt/SGST Amt/Tax Type and every other optional column stay default-hidden. `DEFAULT_VISIBLE_
+  COLUMNS` in `PurchaseImportReviewPage.tsx` is the single place this list lives. The same change
+  moved **Sale Rate** (always-visible) and **Sales total** (optional) from the very end of the row
+  to immediately after **Quantity**, ahead of the quantity-adjustment columns (Free/Scheme/Sch
+  %/Disc %) and **Tablets / strip** — see the "Column order" bullet above, which this supersedes
+  for Sale Rate/Sales total's position. The move touched all three synchronized structures
+  (`<thead>`, `ReviewRow`'s `<td>` sequence, `<tfoot>` colSpan/placeholder row) as a matched
+  triplet, per the standing warning above about keeping them in sync.
+- **HSN Code, Batch No. and Exp. Date moved from always-visible to optional columns (v4→v5 bump of
+  `COLUMNS_STORAGE_KEY`), hidden by default at the time** (v6, above, later flipped all three back
+  to default-**visible**). A user pointed out they rarely change on a given
+  invoice and were crowding the table now that MRP/CGST/SGST/etc. had also become top-level
+  columns. Hide/reopen them via **Columns** when a specific invoice doesn't need editing there.
+  Batch/Exp stay
+  inline-editable on a `REVIEW_REQUIRED` row exactly as before (`editBatchExp = editing ||
+  reviewRequired`) whenever their column is visible — the edit logic didn't change, only the
+  visibility gate did, same pattern Barcode already used. The `tfoot` colSpan on the totals row
+  recomputes from `3 + (barcode?1:0) + (hsnCode?1:0) + (batchNo?1:0) + (expDate?1:0)` instead of
+  the old `barcode ? 7 : 6` — base 3 is now just S No/Product Name/Match, since the other three can
+  each independently disappear.
+- **IGST (interstate purchases) now reaches the Review screen — it used to dead-end at the web
+  boundary.** `purchase_invoice_items.igst_percent`/`igst_paise` (migration `049`) and the PDF
+  parser's "IGST layout" detection (`pdf-to-text-parser.ts`) already existed and worked, but
+  `apps/web/src/api/pos-api.ts`'s `PurchaseInvoiceItemView`/`PurchaseItemPatch` types and
+  `packages/shared-validation`'s purchase-item schema had no `igstPercent`/`igstPaise` fields at
+  all — Zod silently stripped the value even after the web types were fixed, and an interstate
+  invoice showed CGST %/SGST % = 0.00 with the real tax nowhere to be seen. Fixed by threading
+  `igstPercent`/`igstPaise` through both. **Per-row, auto-detected, with a manual override**: a new
+  `rowTaxType()` helper (`PurchaseImportReviewPage.tsx`) returns `'IGST'` when `item.igstPercent >
+  0`, else `'CGST_SGST'`, unless a `taxTypeOverrides` map entry says otherwise (set by the new
+  **Tax Type** optional column's `<select>`, next to two new optional columns **IGST %**/
+  **IGST Amt**, mirroring CGST %/SGST %/CGST Amt/SGST Amt). Flipping Tax Type zeroes out whichever
+  side (CGST+SGST vs IGST) is no longer in use, so a row never carries both. `gstFactor()` and
+  `recalcLineAmounts()` (`apps/web/src/lib/purchase-line.ts`) now sum CGST%+SGST%+IGST% — safe
+  with no branching, since exactly one side is non-zero per row by construction.
+  **Server-side gap this also closed, beyond the original web-layer-only plan**: the `PUT
+  .../items` (Save draft) path's `ItemPatch`/`applyItemPatches()` UPDATE statement
+  (`purchases.repository.ts`) never wrote `cgst_percent`/`sgst_percent`'s new sibling
+  `igst_percent` at all — a reviewer's Tax Type edit would have been silently dropped on Save
+  draft even after the web-layer fix. Fixed by adding `igstPercent` to `ItemPatch` and the UPDATE
+  column list. Separately, `confirmUpload()`'s `stamped` mapping was reading `igstPercent`/
+  `igstPaise` from the **PDF-parsed value** (`fromPdf?.igstPercent ?? 0`) instead of the
+  **reviewer-submitted** one (`item.igstPercent`, matching how `cgstPercent`/`sgstPercent` were
+  already handled) — a manual Tax Type override on the pending-upload Confirm path would have been
+  silently discarded in favor of whatever the parser originally detected. Fixed to read from
+  `item.igstPercent`/`item.igstPaise` like every other editable field. `ConfirmItemInput`/
+  `ConfirmSource`/`buildConfirmItems()` (`purchases.service.ts`) and the new-product
+  `gst_rate_percent` calc (`purchases.repository.ts`, was `cgstPercent + sgstPercent`, now also
+  sums `igstPercent`) were extended the same way, so a brand-new product created from an
+  interstate invoice line gets the right catalog GST rate instead of 0. **Scope: Purchase Import
+  Review only, confirmed with the user** — sales invoices, the printed customer bill, POS checkout,
+  and the GST Summary report are untouched; `sale_items` has no `igst` column and none was added.
+  A future request to extend IGST there needs its own migration on `sale_items`.
+See `docs/screens/purchase-import-review.md` and
   `docs/BUSINESS_RULES.md` § Purchase Invoice Import.

@@ -596,6 +596,8 @@ export interface PharmacyImportLineInput {
   expiryDate: string;
   mrp: number;
   saleRate: number;
+  /** What the shop charges the customer. Optional — omitted, the server defaults it to `mrp`. */
+  sellingPrice?: number;
   quantity: number;
   freeQuantity?: number;
   hsnCode?: string;
@@ -958,6 +960,9 @@ export interface PurchaseInvoiceItemView {
   cgstPaise: number;
   sgstPercent: number;
   sgstPaise: number;
+  /** Interstate purchases only — mutually exclusive with cgstPercent/sgstPercent on a given row. */
+  igstPercent: number;
+  igstPaise: number;
   totalPaise: number;
   productId: string | null;
   matchStatus: PurchaseMatchStatus;
@@ -1029,6 +1034,7 @@ export interface PurchaseItemPatch {
   saleRatePaise: number;
   cgstPercent: number;
   sgstPercent: number;
+  igstPercent?: number;
   purchaseCostPaise?: number | null;
   quantity: number;
   purchaseUnit?: PurchaseUnit | null;
@@ -1088,6 +1094,7 @@ export interface ConfirmUploadedPurchaseInput {
       taxablePaise: number;
       cgstPaise: number;
       sgstPaise: number;
+      igstPaise?: number;
       totalPaise: number;
     }
   >;

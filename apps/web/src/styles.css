@@ -604,11 +604,10 @@ input {
     content: none;
   }
 
-  /* A colSpan row (batch accordion, review-row details, the purchase-review
-     grid's own totals footer) is one block of content, not a label/value
-     pair — drop the flex row for those specifically. */
+  /* A colSpan row (batch accordion, the purchase-review grid's own totals
+     footer) is one block of content, not a label/value pair — drop the flex
+     row for those specifically. */
   .table-card-mobile > tbody > tr.batch-accordion-row > td,
-  .table-card-mobile > tbody > tr.invoice-details-row > td,
   .table-card-mobile.label-stack > tfoot > tr > td {
     display: block;
     text-align: left;
@@ -1554,6 +1553,44 @@ button.ghost:active:not(:disabled) {
 
 .icon-btn.danger:active:not(:disabled) {
   background: #f9d6d6;
+  filter: none;
+}
+
+/* View (eye) and edit (square pencil) stay blue, including on hover.
+   The button. prefix matches button.ghost:hover so these colours win. */
+button.icon-btn.view {
+  color: #2563eb;
+  border-color: #bfdbfe;
+}
+
+button.icon-btn.view:hover:not(:disabled),
+button.icon-btn.view:active:not(:disabled) {
+  background: #eff6ff;
+  border-color: #2563eb;
+  filter: none;
+}
+
+button.icon-btn.edit {
+  color: #2563eb;
+  border-color: #bfdbfe;
+}
+
+button.icon-btn.edit:hover:not(:disabled),
+button.icon-btn.edit:active:not(:disabled) {
+  background: #eff6ff;
+  border-color: #2563eb;
+  filter: none;
+}
+
+button.icon-btn.done {
+  color: #15803d;
+  border-color: #bbf7d0;
+}
+
+button.icon-btn.done:hover:not(:disabled),
+button.icon-btn.done:active:not(:disabled) {
+  background: #f0fdf4;
+  border-color: #15803d;
   filter: none;
 }
 
@@ -2716,7 +2753,19 @@ button.ghost:active:not(:disabled) {
   flex-direction: column;
   gap: 4px;
   font-size: 13px;
+  font-weight: 600;
   min-width: 160px;
+  color: #fff;
+}
+
+.purchase-review .review-header-fields input,
+.purchase-review .review-header-fields input:disabled {
+  background: #fff;
+  color: #102a43;
+  -webkit-text-fill-color: #102a43;
+  opacity: 1;
+  border-color: #fff;
+  font-weight: 600;
 }
 
 .purchase-review > * {
@@ -2965,6 +3014,106 @@ input[type='number']::-webkit-inner-spin-button {
   }
 }
 
+/* The combined Edit product modal — product fields + every batch in one scrollable body,
+   with the header and the Save button/error pinned outside the scroll area so they stay
+   visible regardless of how many batches a product has. */
+.modal.product-edit-modal {
+  width: min(680px, 100%);
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+}
+
+.product-edit-modal .product-form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 0;
+  margin-top: 12px;
+}
+
+.edit-modal-scroll {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.edit-modal-scroll > h4 {
+  margin: 0;
+}
+
+.edit-modal-footer {
+  display: grid;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.edit-batches-section {
+  display: grid;
+  gap: 16px;
+}
+
+.edit-batches-section h4 {
+  margin: 0;
+}
+
+.edit-batch-row {
+  display: grid;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+}
+
+.edit-batch-row-header {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.edit-batch-row-index {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--primary-dark);
+}
+
+.edit-batch-row-number {
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* Live-computed Amount/Taxable/CGST/SGST/Total for the batch row above, recalculated from
+   the row's current (possibly unsaved) purchase price and quantity on every keystroke. */
+.batch-live-totals {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(90px, 1fr));
+  gap: 8px 12px;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--primary-tint);
+}
+
+.batch-live-totals dt {
+  font-size: 11px;
+  text-transform: uppercase;
+  color: #627d98;
+}
+
+.batch-live-totals dd {
+  margin: 0;
+  font-weight: 600;
+}
+
 .import-textarea {
   min-height: 220px;
   padding: 12px 14px;
@@ -3208,19 +3357,8 @@ select {
   white-space: nowrap;
 }
 
-.review-actions button {
-  margin: 0 4px 4px 0;
-}
-
-.invoice-details-row td {
-  background: #f8fafc;
-}
-
-.invoice-details {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-  gap: 10px 16px;
-  padding: 4px 2px 8px;
+.review-actions .row-actions {
+  justify-content: flex-start;
 }
 
 .invoice-detail-label {
@@ -3229,11 +3367,6 @@ select {
   color: #627d98;
   font-size: 0.68rem;
   text-transform: uppercase;
-}
-
-.invoice-details input,
-.invoice-details select {
-  min-width: 0;
 }
 
 .match-cell {

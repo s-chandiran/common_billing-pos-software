@@ -215,7 +215,7 @@ typeahead, which resolves it to `MATCHED`).
 
 - **Scheme, Scheme %, Discount %, and Free Qty are recorded, never computed.** They save to
   `purchase_invoice_items.scheme`/`scheme_percent`/`discount_percent`/`free_qty` but do **not**
-  adjust `purchase_cost_paise` or `selling_price_paise` — the reviewer still sets Purchase Cost
+  adjust `purchase_cost_paise` or `selling_price_paise` — the reviewer still sets Purchase Rate
   directly. This is a deliberate scope boundary: a real scheme/discount pricing engine
   (redistributing cost across quantity, "Free qty extra" vs "Less on amount") is a separate, larger
   feature and is not implemented.

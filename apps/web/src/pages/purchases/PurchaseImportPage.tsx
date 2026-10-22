@@ -8,6 +8,8 @@ import {
 } from '../../api/pos-api.js';
 import { ApiError } from '../../api/client.js';
 import { getAccessToken } from '../../lib/session.js';
+import { IconEye } from '../../components/ActionIcons.js';
+import { TooltipButton } from '../../components/TooltipButton.js';
 
 const HISTORY_PAGE_SIZE = 10;
 
@@ -170,7 +172,7 @@ export function PurchaseImportPage({ onReviewPending, onOpenSaved }: PurchaseImp
               <path d="m7 9 5-5 5 5" />
               <path d="M5 20h14" />
             </svg>
-            {uploading ? 'Reading invoice…' : 'Upload PDF'}
+            {uploading ? 'Reading invoice…' : 'Scan purchase invoice (PDF)'}
           </button>
         </div>
       </div>
@@ -257,6 +259,7 @@ export function PurchaseImportPage({ onReviewPending, onOpenSaved }: PurchaseImp
                     <th>Total</th>
                     <th>Status</th>
                     <th>Imported on</th>
+                    <th>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -279,6 +282,21 @@ export function PurchaseImportPage({ onReviewPending, onOpenSaved }: PurchaseImp
                         </span>
                       </td>
                       <td data-label="Imported on">{invoice.createdAt.slice(0, 10)}</td>
+                      <td data-label="Actions">
+                        <div className="row-actions">
+                          <TooltipButton
+                            type="button"
+                            className="ghost icon-btn view"
+                            tooltip={`View ${invoice.billNo}`}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              onOpenSaved(invoice.id);
+                            }}
+                          >
+                            <IconEye />
+                          </TooltipButton>
+                        </div>
+                      </td>
                     </tr>
                   ))}
                 </tbody>

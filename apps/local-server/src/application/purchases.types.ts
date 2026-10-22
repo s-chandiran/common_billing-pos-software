@@ -175,6 +175,8 @@ export interface ItemPatch {
   saleRatePaise: number;
   cgstPercent: number;
   sgstPercent: number;
+  /** Interstate purchases only — mutually exclusive with cgstPercent/sgstPercent on a given row. */
+  igstPercent: number;
   purchaseCostPaise: number | null;
   quantity: number;
   purchaseUnit: string | null;
@@ -215,6 +217,8 @@ export interface ConfirmItemInput {
   amountPaise: number;
   cgstPercent: number;
   sgstPercent: number;
+  /** Interstate purchases only — mutually exclusive with cgstPercent/sgstPercent on a given row. */
+  igstPercent: number;
   /** Manual-add only: overrides the auto-generated barcode for a NEW-match product.
    *  Ignored for MATCHED, which keeps its existing product's barcode. */
   barcodeValue: string | null;

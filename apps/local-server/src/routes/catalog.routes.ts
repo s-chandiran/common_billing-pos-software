@@ -219,7 +219,7 @@ export async function registerCatalogRoutes(
             expiryDate: line.expiryDate,
             mrpPaise: toPaise(line.mrp),
             purchasePricePaise: toPaise(line.saleRate),
-            sellingPricePaise: toPaise(line.mrp),
+            sellingPricePaise: toPaise(line.sellingPrice ?? line.mrp),
             quantity: line.quantity,
             ...(line.freeQuantity ? { freeQuantity: line.freeQuantity } : {}),
             ...(line.hsnCode ? { hsnCode: line.hsnCode } : {}),

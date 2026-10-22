@@ -314,7 +314,7 @@ async function applyItemPatches(db: DbClient, invoiceId: string, patches: ItemPa
       `UPDATE purchase_invoice_items SET
         product_id = ?, match_status = ?, product_name = ?, hsn_code = ?,
         batch_no = ?, exp_date = ?, mrp_paise = ?, sale_rate_paise = ?,
-        cgst_percent = ?, sgst_percent = ?,
+        cgst_percent = ?, sgst_percent = ?, igst_percent = ?,
         purchase_cost_paise = ?, quantity = ?, purchase_unit = ?, pack_size = ?,
         base_unit = ?, base_quantity = ?, selling_price_paise = ?, unit_selling_price_paise = ?,
         parse_status = ?, free_qty = ?, scheme = ?, scheme_percent = ?, discount_percent = ?,
@@ -330,6 +330,7 @@ async function applyItemPatches(db: DbClient, invoiceId: string, patches: ItemPa
       patch.saleRatePaise,
       patch.cgstPercent,
       patch.sgstPercent,
+      patch.igstPercent,
       patch.purchaseCostPaise,
       patch.quantity,
       patch.purchaseUnit,
@@ -409,7 +410,9 @@ async function confirmWithin(
             usedBarcodes.add(barcode);
             const sku = generateSku(usedSkus);
             usedSkus.add(sku);
-            const gstRate = item.cgstPercent + item.sgstPercent;
+            // A row carries either CGST+SGST (intrastate) or IGST (interstate), never both, so
+            // summing all three is safe — it's just whichever one the row actually used.
+            const gstRate = item.cgstPercent + item.sgstPercent + item.igstPercent;
             const packLabel = `${item.packSize} ${item.baseUnit}`;
             await tx.run(
               `INSERT INTO products (

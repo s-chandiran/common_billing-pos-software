@@ -11,6 +11,8 @@ import { ApiError } from '../api/client.js';
 import { getAccessToken, getStoredUser, userHasPermission } from '../lib/session.js';
 import { SalesCharts } from '../components/SalesCharts.js';
 import { SaleDetailModal } from '../components/SaleDetailModal.js';
+import { IconEye } from '../components/ActionIcons.js';
+import { TooltipButton } from '../components/TooltipButton.js';
 import type { AppView } from '../components/AppShell.js';
 
 function pctDelta(current?: number, previous?: number): number | null {
@@ -537,6 +539,7 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
                   <th>Date</th>
                   <th>Payment</th>
                   <th>Total</th>
+                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -554,6 +557,18 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
                     <td>{new Date(sale.createdAt).toLocaleString()}</td>
                     <td>{sale.paymentMethod ?? '—'}</td>
                     <td>{formatPaise(sale.totalPaise)}</td>
+                    <td data-label="Actions">
+                      {userHasPermission('sales.view') ? (
+                        <TooltipButton
+                          type="button"
+                          className="ghost icon-btn view"
+                          tooltip={`View ${sale.invoiceNumber}`}
+                          onClick={() => setDetailId(sale.id)}
+                        >
+                          <IconEye />
+                        </TooltipButton>
+                      ) : null}
+                    </td>
                   </tr>
                 ))}
               </tbody>

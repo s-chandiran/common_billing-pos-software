@@ -24,32 +24,83 @@ export function deriveStripPricing(
   return { unitSellingPricePaise: tabletPaise, sellingPricePaise: cappedStripPaise };
 }
 
-/** What this line would sell for at the sale rate on the row. Strip rows use the per-tablet
- *  rate times every tablet (what the POS charges). Other rows use the sale rate times quantity. */
+/** What this line would sell for at the sale rate on the row, as a whole-strip-equivalent preview
+ *  (never sent to the API). Strip rows use `sellingPricePaise` — the already MRP-capped whole-strip
+ *  price `editReviewField()` keeps in sync with Sale Rate/Tablet Price/pack size/the Sale-Rate-unit
+ *  toggle — times quantity. Other rows use the sale rate times quantity.
+ *
+ *  This deliberately does NOT round-trip through the per-tablet price (`unitSellingPricePaise ×
+ *  quantity × packSize`): that loses up to `packSize − 1` paise per strip to rounding whenever the
+ *  typed per-strip Sale Rate doesn't divide evenly by `packSize` (e.g. ₹39.33/strip, 10 tablets:
+ *  round(3933/10)=393, and 393×10=3930 ≠ 3933 — a 3-paise-per-strip gap that, left in, makes a
+ *  genuinely break-even row (Purchase Cost == Sale Rate) show a small nonzero Profit/Margin
+ *  instead of exactly ₹0/0%). If the pharmacy actually sells loose tablets at the rounded
+ *  per-tablet price, realized revenue can differ from this preview by a paisa or two per strip —
+ *  acceptable, since this screen's totals are a preview, never sent to the server, and are
+ *  unrelated to the real sale-time pricing resolved independently in build-sale-commit.ts. */
 export function lineSalesPaise(
   item: Pick<
     PurchaseInvoiceItemView,
-    'purchaseUnit' | 'baseUnit' | 'packSize' | 'unitSellingPricePaise' | 'saleRatePaise' | 'quantity'
+    'purchaseUnit' | 'baseUnit' | 'packSize' | 'sellingPricePaise' | 'saleRatePaise' | 'quantity'
   >,
 ): number | null {
   if (isStripTabletRow(item)) {
-    if (item.packSize == null || item.packSize <= 0) return null;
-    const tabletPaise = item.unitSellingPricePaise ?? item.saleRatePaise;
-    return tabletPaise * item.quantity * item.packSize;
+    if (item.packSize == null || item.packSize <= 0 || item.sellingPricePaise == null) return null;
+    return item.sellingPricePaise * item.quantity;
   }
   return item.saleRatePaise * item.quantity;
 }
 
-/** Sale proceeds minus the purchase total (tax included). */
+/** Tax multiplier for this line's recorded GST% (e.g. 5% combined → 1.05). There is no
+ *  separate "sale-side" GST rate anywhere in this schema, and none is needed: under GST law the
+ *  rate is set by the product's HSN/category, identical whether this product is being bought or
+ *  sold — so the same rate the invoice already carries for the purchase side also applies to the
+ *  sale side. A row carries either CGST+SGST (intrastate) or IGST (interstate), never both, so
+ *  summing all three is safe — exactly one side of the pair is non-zero on any given row. */
+export function gstFactor(
+  item: Pick<PurchaseInvoiceItemView, 'cgstPercent' | 'sgstPercent'> & { igstPercent?: number },
+): number {
+  return 1 + (item.cgstPercent + item.sgstPercent + (item.igstPercent ?? 0)) / 100;
+}
+
+/** `lineSalesPaise()`'s GST-inclusive figure with the line's own GST% divided back out — Sale Rate
+ *  and MRP are GST-inclusive shelf prices (MRP must legally include all taxes), so this is what the
+ *  pharmacy actually keeps before GST is remitted, the correct basis for comparing against the
+ *  ex-GST purchase side. */
+export function lineSalesExGstPaise(
+  item: Pick<
+    PurchaseInvoiceItemView,
+    'purchaseUnit' | 'baseUnit' | 'packSize' | 'sellingPricePaise' | 'saleRatePaise' | 'quantity' | 'cgstPercent' | 'sgstPercent'
+  >,
+): number | null {
+  const inclusive = lineSalesPaise(item);
+  if (inclusive == null) return null;
+  return Math.round(inclusive / gstFactor(item));
+}
+
+/** Sale proceeds minus the purchase amount, both ex-GST — a true comparison for a GST-registered
+ *  business, since GST collected from the customer is a liability owed to the government (not
+ *  profit), typically offset against GST paid on purchases via Input Tax Credit. `lineSalesPaise()`
+ *  is GST-inclusive (Sale Rate/MRP are shelf prices, tax already in), so it must be converted to
+ *  ex-GST (`lineSalesExGstPaise()`) before subtracting the purchase side's `amountPaise` (quantity ×
+ *  purchaseCostPaise, before CGST/SGST — never `totalPaise`, the GST-inclusive purchase total). */
 export function lineProfitPaise(
   item: Pick<
     PurchaseInvoiceItemView,
-    'purchaseUnit' | 'baseUnit' | 'packSize' | 'unitSellingPricePaise' | 'saleRatePaise' | 'quantity' | 'totalPaise'
+    | 'purchaseUnit'
+    | 'baseUnit'
+    | 'packSize'
+    | 'sellingPricePaise'
+    | 'saleRatePaise'
+    | 'quantity'
+    | 'amountPaise'
+    | 'cgstPercent'
+    | 'sgstPercent'
   >,
 ): number | null {
-  const sales = lineSalesPaise(item);
-  if (sales == null) return null;
-  return sales - item.totalPaise;
+  const salesExGst = lineSalesExGstPaise(item);
+  if (salesExGst == null) return null;
+  return salesExGst - item.amountPaise;
 }
 
 export function isUsableBatch(batchNo: string): boolean {
@@ -106,9 +157,25 @@ export function rowFieldIssues(
     issues.packSize = { level: 'error', message: 'Enter tablets per strip' };
   }
   if (item.purchaseCostPaise == null) {
-    issues.purchaseCost = { level: 'error', message: 'Enter purchase cost' };
+    issues.purchaseCost = { level: 'error', message: 'Enter purchase rate' };
   } else if (item.purchaseCostPaise === 0) {
-    issues.purchaseCost = { level: 'warn', message: 'Purchase cost is 0' };
+    issues.purchaseCost = { level: 'warn', message: 'Purchase rate is 0' };
+  } else {
+    // purchaseCostPaise is entered per strip/purchase-unit (see recalcLineAmounts), while
+    // unitSellingPricePaise/deriveStripPricing's output is per tablet — comparing them directly
+    // would compare different units and could both miss a real mix-up and warn on a correct row.
+    // Resolve both sides to the same per-base-unit figure before comparing.
+    const purchaseCostPerBasePaise =
+      strip && item.packSize ? Math.round(item.purchaseCostPaise / item.packSize) : item.purchaseCostPaise;
+    const saleRatePerBasePaise = strip
+      ? deriveStripPricing(item, saleRateUnit).unitSellingPricePaise
+      : item.saleRatePaise;
+    if (saleRatePerBasePaise > 0 && purchaseCostPerBasePaise === saleRatePerBasePaise) {
+      issues.purchaseCost = {
+        level: 'warn',
+        message: "Matches the sale rate — check this wasn't a mix-up",
+      };
+    }
   }
   if (item.mrpPaise > 0) {
     // MRP is per strip on a strip row, so compare the whole-strip price, whichever unit the rate
@@ -127,25 +194,32 @@ export interface LineAmounts {
   taxablePaise: number;
   cgstPaise: number;
   sgstPaise: number;
+  igstPaise: number;
   totalPaise: number;
 }
 
 /** Recomputes a line's purchase amounts from the edited inputs only — never from previously
  *  rounded totals. `purchaseCostPaise` is the ex-GST per-strip (or per-unit) rate, so GST is added
- *  exactly once. Disc % / Scheme / Free are record-only and do not enter the maths.
- *  Returns null while no purchase cost has been entered. */
+ *  exactly once. Disc % / Scheme / Free are record-only and do not enter the maths. A row carries
+ *  either CGST+SGST (intrastate) or IGST (interstate), never both — the per-row Tax Type toggle
+ *  zeroes out whichever side isn't in use, so adding all three into totalPaise is safe and needs
+ *  no branching here. Returns null while no purchase cost has been entered. */
 export function recalcLineAmounts(
-  item: Pick<PurchaseInvoiceItemView, 'quantity' | 'purchaseCostPaise' | 'cgstPercent' | 'sgstPercent'>,
+  item: Pick<PurchaseInvoiceItemView, 'quantity' | 'purchaseCostPaise' | 'cgstPercent' | 'sgstPercent'> & {
+    igstPercent?: number;
+  },
 ): LineAmounts | null {
   if (item.purchaseCostPaise == null) return null;
   const amountPaise = item.quantity * item.purchaseCostPaise;
   const cgstPaise = Math.round((amountPaise * item.cgstPercent) / 100);
   const sgstPaise = Math.round((amountPaise * item.sgstPercent) / 100);
+  const igstPaise = Math.round((amountPaise * (item.igstPercent ?? 0)) / 100);
   return {
     amountPaise,
     taxablePaise: amountPaise,
     cgstPaise,
     sgstPaise,
-    totalPaise: amountPaise + cgstPaise + sgstPaise,
+    igstPaise,
+    totalPaise: amountPaise + cgstPaise + sgstPaise + igstPaise,
   };
 }

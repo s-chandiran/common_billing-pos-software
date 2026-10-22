@@ -11,6 +11,7 @@ import { ApiError } from '../api/client.js';
 import { downloadBlob, printReceiptHtml } from '../lib/print.js';
 import { getAccessToken } from '../lib/session.js';
 import { SaleDetailModal } from '../components/SaleDetailModal.js';
+import { IconEye } from '../components/ActionIcons.js';
 import { TooltipButton } from '../components/TooltipButton.js';
 
 const PAGE_SIZE = 25;
@@ -270,6 +271,14 @@ export function SalesPage() {
                       </td>
                       <td data-label="Actions">
                         <div className="row-actions">
+                          <TooltipButton
+                            type="button"
+                            className="ghost icon-btn view"
+                            tooltip={`View ${sale.invoiceNumber}`}
+                            onClick={() => setDetailId(sale.id)}
+                          >
+                            <IconEye />
+                          </TooltipButton>
                           <TooltipButton
                             type="button"
                             className="ghost icon-btn"

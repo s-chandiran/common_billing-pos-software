@@ -6,6 +6,8 @@ export interface PharmacyImportLine {
   expiryDate: string;
   mrp: number;
   saleRate: number;
+  /** What the shop charges the customer. Optional — omitted, the server defaults it to `mrp`. */
+  sellingPrice?: number;
   quantity: number;
   freeQuantity?: number;
   hsnCode?: string;
@@ -26,6 +28,7 @@ function asLine(raw: Record<string, unknown>, index: number): PharmacyImportLine
   const expiryDate = String(raw.expiryDate ?? raw.expiry ?? '').trim();
   const mrp = Number(raw.mrp);
   const saleRate = Number(raw.saleRate ?? raw.purchaseRate ?? raw.rate);
+  const sellingPriceRaw = raw.sellingPrice ?? raw.salePrice;
   const quantity = Number(raw.quantity ?? raw.qty);
   const freeRaw = raw.freeQuantity ?? raw.freeQty ?? raw.free;
   const gstRaw = raw.gstRatePercent ?? raw.gst ?? raw.gstPercent;
@@ -59,6 +62,14 @@ function asLine(raw: Record<string, unknown>, index: number): PharmacyImportLine
     }
   }
 
+  let sellingPrice: number | undefined;
+  if (sellingPriceRaw !== undefined && sellingPriceRaw !== null && String(sellingPriceRaw).trim() !== '') {
+    sellingPrice = Number(sellingPriceRaw);
+    if (!Number.isFinite(sellingPrice) || sellingPrice <= 0) {
+      throw new Error(`Line ${index + 1}: sellingPrice must be a positive number`);
+    }
+  }
+
   return {
     name,
     batchNumber,
@@ -66,6 +77,7 @@ function asLine(raw: Record<string, unknown>, index: number): PharmacyImportLine
     mrp,
     saleRate,
     quantity,
+    ...(sellingPrice !== undefined ? { sellingPrice } : {}),
     ...(freeQuantity ? { freeQuantity } : {}),
     ...(hsnCode ? { hsnCode } : {}),
     ...(packSize ? { packSize } : {}),

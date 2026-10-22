@@ -343,8 +343,11 @@ export class PurchasesService {
         cgstPaise: item.cgstPaise,
         sgstPercent: item.sgstPercent,
         sgstPaise: item.sgstPaise,
-        igstPercent: fromPdf?.igstPercent ?? 0,
-        igstPaise: fromPdf?.igstPaise ?? 0,
+        // Reviewer-submitted, same as cgst/sgst above — not the PDF-parsed value. The Review
+        // screen's per-row Tax Type toggle lets a reviewer correct a parser misdetection, and
+        // that correction must survive to Confirm the same way an edited CGST %/SGST % does.
+        igstPercent: item.igstPercent,
+        igstPaise: item.igstPaise,
         sourceCells: fromPdf?.sourceCells ?? null,
         totalPaise: item.totalPaise,
         productId,
@@ -437,6 +440,7 @@ export class PurchasesService {
           saleRatePaise: item.saleRatePaise,
           cgstPercent: item.cgstPercent,
           sgstPercent: item.sgstPercent,
+          igstPercent: item.igstPercent,
           purchaseCostPaise: item.purchaseCostPaise,
           quantity: item.quantity,
           purchaseUnit: item.purchaseUnit,
@@ -628,6 +632,7 @@ export class PurchasesService {
         saleRatePaise: item.saleRatePaise,
         cgstPercent: item.cgstPercent,
         sgstPercent: item.sgstPercent,
+        igstPercent: item.igstPercent,
         purchaseCostPaise,
         quantity,
         purchaseUnit: item.purchaseUnit ?? null,
@@ -665,7 +670,7 @@ export class PurchasesService {
           cgstPaise: 0,
           sgstPercent: item.sgstPercent,
           sgstPaise: 0,
-          igstPercent: 0,
+          igstPercent: item.igstPercent,
           igstPaise: 0,
           sourceCells: null,
           totalPaise: 0,
@@ -790,6 +795,7 @@ interface ConfirmSource {
   amountPaise: number;
   cgstPercent: number;
   sgstPercent: number;
+  igstPercent: number;
   barcodeValue: string | null;
 }
 
@@ -869,6 +875,7 @@ function buildConfirmItems(items: ConfirmSource[]): ConfirmItemInput[] {
       amountPaise: item.amountPaise,
       cgstPercent: item.cgstPercent,
       sgstPercent: item.sgstPercent,
+      igstPercent: item.igstPercent,
       barcodeValue: matchStatus === 'NEW' ? item.barcodeValue : null,
     });
   }

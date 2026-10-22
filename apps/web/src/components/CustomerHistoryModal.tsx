@@ -4,6 +4,7 @@ import { listSales, type Customer, type SaleListResult, type SaleStatus } from '
 import { ApiError } from '../api/client.js';
 import { getAccessToken } from '../lib/session.js';
 import { SaleDetailModal } from './SaleDetailModal.js';
+import { IconEye } from './ActionIcons.js';
 import { TooltipButton } from './TooltipButton.js';
 
 const PAGE_SIZE = 20;
@@ -93,6 +94,7 @@ export function CustomerHistoryModal({ customer, onClose }: CustomerHistoryModal
                       <th>Payment</th>
                       <th>Total</th>
                       <th>Status</th>
+                      <th>Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -108,6 +110,16 @@ export function CustomerHistoryModal({ customer, onClose }: CustomerHistoryModal
                         <td data-label="Payment">{sale.paymentMethods.join(', ') || '—'}</td>
                         <td data-label="Total">{formatPaise(sale.totalPaise)}</td>
                         <td data-label="Status">{STATUS_LABELS[sale.status] ?? sale.status}</td>
+                        <td data-label="Actions">
+                          <TooltipButton
+                            type="button"
+                            className="ghost icon-btn view"
+                            tooltip={`View ${sale.invoiceNumber}`}
+                            onClick={() => setOpenSaleId(sale.id)}
+                          >
+                            <IconEye />
+                          </TooltipButton>
+                        </td>
                       </tr>
                     ))}
                   </tbody>

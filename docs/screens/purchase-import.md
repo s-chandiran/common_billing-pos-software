@@ -52,7 +52,15 @@ Four sections, in order:
   (`REVIEW`/`CONFIRMED`/`FAILED`), and a Clear filters button when any filter is active. **These
   filters run client-side over the currently loaded page only** — `listPurchaseInvoices()` has no
   filter query params, and adding server-side filtering was out of scope for this pass.
-- **Upload PDF button** — the big dropzone was replaced by a compact **Upload PDF** button (with an inline upload-arrow SVG icon) at the top right of the page header (hidden `<input type="file" accept=".pdf">` behind it). Tooltip: "PDF only, up to 10 MB. Scanned photos can't be read." Dropping a PDF anywhere on the page also works. While uploading the button reads "Reading invoice…" and is disabled. Errors render as a red line under the header. Subtitle: "Import a supplier invoice PDF, review it, then confirm. Nothing is saved until you confirm."
+- **Upload button** — the big dropzone was replaced by a compact button, labelled **"Scan purchase
+  invoice (PDF)"** (with an inline upload-arrow SVG icon, at the top right of the page header; hidden
+  `<input type="file" accept=".pdf">` behind it). Tooltip: "PDF only, up to 10 MB. Scanned photos
+  can't be read." — this app reads text PDFs only, no camera/photo OCR, and the button's own wording
+  deliberately doesn't claim "photo" support (checked against a real competitor app that does
+  support photo scanning, to avoid implying a capability this app doesn't have). Dropping a PDF
+  anywhere on the page also works. While uploading the button reads "Reading invoice…" and is
+  disabled. Errors render as a red line under the header. Subtitle: "Import a supplier invoice PDF,
+  review it, then confirm. Nothing is saved until you confirm."
 - **Recent imports** — a paginated table (bill no, bill date, supplier, file name, item count,
   grand total, status, imported-on date), 10 rows per page with Previous/Next controls, filtered by
   the toolbar above. Status renders as a `.badge` (`badge-success` Confirmed, `badge-warning` In

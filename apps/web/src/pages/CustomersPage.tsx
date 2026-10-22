@@ -11,6 +11,7 @@ import {
 import { ApiError } from '../api/client.js';
 import { getAccessToken, userHasPermission } from '../lib/session.js';
 import { CustomerHistoryModal } from '../components/CustomerHistoryModal.js';
+import { IconEye, IconPencil } from '../components/ActionIcons.js';
 import { TooltipButton } from '../components/TooltipButton.js';
 
 const SEARCH_DEBOUNCE_MS = 250;
@@ -299,24 +300,24 @@ export function CustomersPage() {
                           {canViewHistory ? (
                             <TooltipButton
                               type="button"
-                              className="ghost"
+                              className="ghost icon-btn view"
                               tooltip="Purchase history"
                               aria-label={`Purchase history for ${customer.name}`}
                               onClick={() => setHistoryTarget(customer)}
                             >
-                              History
+                              <IconEye />
                             </TooltipButton>
                           ) : null}
                           {canWrite ? (
                             <>
                               <TooltipButton
                                 type="button"
-                                className="ghost icon-btn"
+                                className="ghost icon-btn edit"
                                 tooltip="Edit customer"
                                 aria-label={`Edit ${customer.name}`}
                                 onClick={() => openEdit(customer)}
                               >
-                                ✎
+                                <IconPencil />
                               </TooltipButton>
                               <TooltipButton
                                 type="button"
