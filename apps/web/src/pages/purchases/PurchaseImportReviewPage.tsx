@@ -1062,9 +1062,9 @@ export function PurchaseImportReviewPage({
                     scrolling past the rest of the invoice-matching block; Tablet Price, Profit
                     and Margin (also derived from Sale Rate) stay grouped at the very end. See
                     CLAUDE.md for the full reasoning. */}
-                <th>S No</th>
+                <th className="sticky-col sticky-col-sno">S No</th>
                 {visibleColumns.hsnCode ? <th>HSN Code</th> : null}
-                <th>Product Name</th>
+                <th className="sticky-col sticky-col-name">Product Name</th>
                 <th>Match</th>
                 {visibleColumns.barcode ? <th>Barcode</th> : null}
                 {visibleColumns.batchNo ? <th>Batch No.</th> : null}
@@ -1098,7 +1098,7 @@ export function PurchaseImportReviewPage({
                 {visibleColumns.catalogPack ? <th>Pack</th> : null}
                 {visibleColumns.catalogGstPercent ? <th>GST %</th> : null}
                 {visibleColumns.pharmacy ? <th>Pharmacy</th> : null}
-                <th>Actions</th>
+                <th className="sticky-col sticky-col-actions">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -1125,6 +1125,7 @@ export function PurchaseImportReviewPage({
             <tfoot>
               <tr className="totals-row">
                 <td
+                  className="sticky-col sticky-col-foot-left"
                   colSpan={
                     3 +
                     (visibleColumns.barcode ? 1 : 0) +
@@ -1173,7 +1174,7 @@ export function PurchaseImportReviewPage({
                 {visibleColumns.catalogPack ? <td /> : null}
                 {visibleColumns.catalogGstPercent ? <td /> : null}
                 {visibleColumns.pharmacy ? <td /> : null}
-                <td />
+                <td className="sticky-col sticky-col-actions" />
               </tr>
             </tfoot>
           </table>
@@ -1545,7 +1546,9 @@ function ReviewRow({
   const invalid = (field: IssueField) => (issues[field]?.level === 'error' ? true : undefined);
   return (
     <tr className={rowClass} ref={rowRef} onKeyDown={handleRowKeyDown}>
-      <td data-label="S No">{item.sNo}</td>
+      <td className="sticky-col sticky-col-sno" data-label="S No">
+        {item.sNo}
+      </td>
       {visibleColumns.hsnCode ? (
         <td data-label="HSN Code">
           {editing ? (
@@ -1560,7 +1563,11 @@ function ReviewRow({
           )}
         </td>
       ) : null}
-      <td className="review-name" data-label="Product Name">
+      <td
+        className={`review-name sticky-col sticky-col-name${editing ? '' : ' sticky-col-name-truncate'}`}
+        data-label="Product Name"
+        title={editing ? undefined : item.productName}
+      >
         {editing && item.isManual ? (
           <MedicineAutocomplete
             value={item.productName}
@@ -2051,7 +2058,7 @@ function ReviewRow({
       {visibleColumns.pharmacy ? (
         <td data-label="Pharmacy">{item.productIsPharmacy == null ? '—' : item.productIsPharmacy ? 'Yes' : 'No'}</td>
       ) : null}
-      <td className="review-actions" data-label="Actions">
+      <td className="review-actions sticky-col sticky-col-actions" data-label="Actions">
         <div className="row-actions">
           {item.parseStatus === 'REVIEW_REQUIRED' ? (
             <label className="accept-parse">

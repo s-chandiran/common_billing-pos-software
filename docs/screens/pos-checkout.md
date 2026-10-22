@@ -41,8 +41,8 @@ only discover the problem when search or checkout returns a permission error.
 | --- | --- |
 | Type ≥2 chars | `GET /v1/products/search?q=&limit=10` — debounced 250 ms; server answers with a prefix match, falling back to a substring match only when the prefix pass is empty, and reports which in `meta.matchMode` |
 | Submit / scan (keyboard-wedge or camera) | `GET /v1/products/search?barcode=` — a batch shelf sticker (`label_barcode`) pins that batch; otherwise `product_barcodes` or `product_qrcodes`, and earliest-expiry still applies |
-| Charge, when a customer name + phone were entered | `GET /v1/customers?q=<normalized phone>&limit=5` then, if no exact phone match, `POST /v1/customers` (name + phone only) |
-| Charge | `POST /v1/sales` — with `customerId`, `patientName`, `patientPhone` when a customer was entered |
+| Charge, when a customer name + phone were entered | `GET /v1/customers?q=<normalized phone>&limit=5` then, if no exact phone match, `POST /v1/customers` (name, phone, and age/address when typed). An existing phone is `PATCH`ed with the non-blank age and address only |
+| Charge | `POST /v1/sales` — with `customerId`, `patientName`, `patientPhone` when a customer was entered, and `patientAge` / `patientAddress` whenever those boxes were filled |
 | Print | `GET /v1/sales/:id/invoice.html` — the A4 invoice, same layout as the PDF (blob → text → hidden iframe `srcdoc` → `print()`) |
 | Download PDF | `GET /v1/sales/:id/invoice.pdf?download=1` (blob → `<a download>` → object URL revoked) |
 
@@ -64,7 +64,10 @@ Checkout payload:
   items: [{ productId, quantity, unitPricePaise?, discountPaise? }],
   payments: [{ method: 'CASH', amountPaise: <cart total after all discounts> }],
   doctorName?: <trimmed, omitted when blank>,
-  notes?: <Remark field, trimmed, omitted when blank> }
+  notes?: <Remark field, trimmed, omitted when blank>,
+  patientAge?: <whole number 0–150, omitted when blank>,
+  patientAddress?: <trimmed, max 500, omitted when blank>,
+  customerId?, patientName?, patientPhone?: when name and phone were both entered }
 ```
 
 `discountPaise` per item combines that line's own Dis% discount with its proportional share of
@@ -170,14 +173,19 @@ the same per-tablet price, `round(strip price ÷ unitsPerPack)` (`setUnitMode()`
 tablets does not change. Only the step size and the displayed count change. A product without
 strip pricing shows no toggle — unchanged single-price behaviour, Tablet mode, quantity 1.
 
-**Checkout panel** (`.pos-checkout`) — Customer name, phone and prescribing doctor inputs (all
-optional; same both-or-neither name/phone rule) → Cash / UPI / Card selector → Cash Received +
-quick buttons `₹100 ₹200 ₹500 ₹1000 Exact` (set the received amount) + Change Due (cash only).
-Bill totals and the Charge action live in the bill bar below, not in this panel. `F3` steps focus
-through Customer name → Phone → Doctor and wraps back to Customer name (`cycleCustomerFields()` in
-`PosPage.tsx`, comparing `document.activeElement` against the three field refs); there is no
-separate "Patient" field or shortcut — the customer name typed here is what `POST /v1/sales`
-carries as `patientName`, so a distinct F4/Patient shortcut would have nothing new to focus.
+**Checkout panel** (`.pos-checkout`) — Customer name, phone, age, address and prescribing doctor
+inputs (all optional; same both-or-neither name/phone rule). Typing 2 or more characters in the
+name box searches active customers (`GET /v1/customers?q=&limit=8`, same 250 ms debounce as medicine
+search) and lists name matches under the field. Arrow keys and Enter choose one; choosing fills
+name, phone, age and address from that customer and moves focus to the phone box. A blank age or
+address on the saved customer clears that box. Then Cash / UPI / Card selector → Cash Received +
+quick buttons `₹100 ₹200 ₹500 ₹1000 Exact` (set the received amount) + Change Due (cash only). Age must be a whole number 0–150 and address at most 500 characters; a blank box is stored
+as null. Bill totals and the Charge action live in the bill bar below, not in this panel. `F3`
+steps focus through Customer name → Phone → Age → Address → Doctor and wraps back to Customer name
+(`cycleCustomerFields()` in `PosPage.tsx`, comparing `document.activeElement` against the five
+field refs); there is no separate "Patient" field or shortcut — the customer name typed here is
+what `POST /v1/sales` carries as `patientName`, so a distinct F4/Patient shortcut would have
+nothing new to focus.
 
 **Bill bar** (`.pos-billbar`, full width, below the two-column grid) — **Items** (line count),
 **Qty** (total units), **Subtotal** (the *taxable* value, i.e. Total minus GST plus Discount —
@@ -198,7 +206,7 @@ layout at `docs`-referenced `nexcodpos.in/billing`.
 
 **Keyboard shortcuts** (window `keydown`, ignored while any modal — payment, parked list, guard,
 either camera scanner, Find Invoice, Keys, or a sale detail view — is open, and with Ctrl/Alt/Meta
-held): `F1` focus search, `F2` new sale (same Clear guard), `F3` cycle Customer → Phone → Doctor,
+held): `F1` focus search, `F2` new sale (same Clear guard), `F3` cycle Customer → Phone → Age → Address → Doctor,
 `F5` Hold bill, `F6` focus Cash Received (switches to Cash if needed), `F9` Go & Print Bill (same
 enabled conditions as the button). There is no `Esc` binding. Separately, each cart row's Qty and
 Dis% inputs carry their own **local** `keydown` handler (`handleCartRowKeyDown()`) — `Enter`
@@ -321,7 +329,7 @@ pressed one reads "Preparing…") while either request is in flight.
   backend has no column for it and none was added.
 - **Park / Resume Bill.** **Hold** (enabled when the cart has lines; the button itself has no
   charge-in-progress guard, but the `F5` shortcut path is blocked while a modal is open)
-  snapshots cart lines, payment method, doctor and customer name/phone into `parkedBills`, then
+  snapshots cart lines, payment method, doctor and customer name/phone/age/address into `parkedBills`, then
   resets the active bill and returns focus to the scan box. **Parking calls no API: no sale is
   created, no invoice number is taken, and stock is untouched — inventory still moves only on a
   successful Charge.** There is deliberately no stock reservation.
@@ -358,22 +366,28 @@ pressed one reads "Preparing…") while either request is in flight.
   screen by a long bill.
 - **Double-submit guard.** `checkoutInFlight` (ref) ignores a second Charge while one is running.
   `pendingSale` keeps the `clientTransactionId` for an identical bill (same items, method, total,
-  doctor, customer id/name/phone), so a retry after a failure or timeout is replayed by the server's idempotency guard
+  doctor, customer id/name/phone/age/address), so a retry after a failure or timeout is replayed by the server's idempotency guard
   instead of creating a second sale. Any change to the bill yields a new id.
-- On success the cart, doctor field, and customer name/phone fields are cleared, the invoice number
+- On success the cart, doctor field, and customer name/phone/age/address fields are cleared, the invoice number
   is remembered, and focus returns to the scan box — ready for the next customer.
-- **Customer quick-add is name + phone only**, and only fires when *both* are filled — filling just
+- **Customer quick-add fires when name and phone are both filled** — filling just
   one blocks checkout with "Enter both customer name and phone, or leave both blank"
-  ([PosPage.tsx](../../apps/web/src/pages/PosPage.tsx)). `ensureCustomerRecord()` strips the phone
+  ([PosPage.tsx](../../apps/web/src/pages/PosPage.tsx)). Age and address are optional on that same
+  panel. An age that is not a whole number from 0 to 150, or an address longer than 500 characters,
+  blocks checkout before any request. `ensureCustomerRecord()` strips the phone
   to digits and `+` (the same rule as the server's `normalizePhone()`), searches
-  `GET /v1/customers?q=<that>` and takes an exact phone match's id, so repeat customers are
-  recognized even when typed with spaces (`98765 43210`). Otherwise it creates one; a `409
-  CONFLICT` (concurrent create for the same phone) re-runs the lookup and uses the winner's id. It
+  `GET /v1/customers?q=<that>` and takes an exact phone match, so repeat customers are
+  recognized even when typed with spaces (`98765 43210`). A typed age or address is then
+  `PATCH`ed onto that row; a blank box is left out of the patch, so it does not clear a value
+  already stored. Otherwise it creates one with the typed age and address (null when blank); a `409
+  CONFLICT` (concurrent create for the same phone) re-runs the lookup, patches the winner the same
+  way, and uses that id. It
   previously compared the raw typed phone, so a spaced number never matched and fell through to a
-  create that 409'd — harmless while nothing needed the id, but it would have left the sale unlinked. Gender and every other field are left `NULL` and can only be filled
+  create that 409'd — harmless while nothing needed the id, but it would have left the sale unlinked. Gender is still left `NULL` and can only be filled
   in later from the Customers screen ([customers.md](./customers.md)).
 - **The sale is linked to the customer.** `POST /v1/sales` carries `customerId` plus
-  `patientName`/`patientPhone` (what the operator typed), so the bill is stamped with the customer,
+  `patientName`/`patientPhone` (what the operator typed) when a customer was entered, and
+  `patientAge`/`patientAddress` whenever those boxes were filled — even with no customer — so the bill is stamped with the customer,
   the Sales screen's patient-name search finds it, and the printed invoice shows the patient block.
   The server re-checks that `customerId` is an active customer of the caller's shop inside the sale
   transaction (`404 Customer not found` otherwise). If the phone matched an existing customer under

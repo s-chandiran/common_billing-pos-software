@@ -16,7 +16,9 @@
   --radius: 10px;
 
   color-scheme: light;
-  font-family: Inter, 'Segoe UI', system-ui, sans-serif;
+  /* One face for the whole screen. Inter is loaded in the app entry; sans-serif is only the fallback. */
+  --font: 'Inter', sans-serif;
+  font-family: var(--font);
   line-height: 1.5;
   font-weight: 400;
   color: var(--text);
@@ -30,11 +32,19 @@
 body {
   margin: 0;
   min-height: 100vh;
+  font-family: var(--font);
 }
 
 button,
-input {
+input,
+select,
+textarea {
   font: inherit;
+}
+
+/* Chart labels are SVG text and do not pick up the page font on their own. */
+.recharts-wrapper text {
+  font-family: var(--font);
 }
 
 .login-shell {
@@ -1486,7 +1496,7 @@ input {
 }
 
 /* ---- Button system (one look, one hover for every button in the POS and the vendor portal) ----
-   Variants: default / .primary (filled, --primary), .ghost (outlined), .link-button (text),
+   Variants: default / .primary (flat --primary), .ghost (outlined), .link-button (text),
    .icon-btn.danger (red). State feedback is applied to *every* button through `filter`, not by
    swapping background colours, so a component that sets its own colours (quick-cash, qty stepper,
    unit toggle, icon buttons, white header-action buttons, …) still gets the same hover and press
@@ -1620,8 +1630,7 @@ button.icon-btn.done:active:not(:disabled) {
   button:active:not(:disabled),
 .app-topnav-logout:hover:not(:disabled),
 .mobile-menu-logout:hover:not(:disabled),
-.link-button:hover:not(:disabled),
-.signup-primary:hover:not(:disabled) {
+.link-button:hover:not(:disabled) {
   filter: none;
 }
 
@@ -2014,6 +2023,15 @@ button.icon-btn.done:active:not(:disabled) {
   gap: 8px;
 }
 
+.customer-suggest {
+  position: relative;
+  z-index: 3;
+}
+
+.customer-suggest input {
+  width: 100%;
+}
+
 .bill-summary {
   display: grid;
   gap: 4px;
@@ -2241,8 +2259,8 @@ button.icon-btn.done:active:not(:disabled) {
 }
 
 .pay-mode.active {
-  background: #0f766e;
-  border-color: #0f766e;
+  background: var(--primary);
+  border-color: var(--primary);
   color: #ffffff;
 }
 
@@ -2532,7 +2550,7 @@ button.icon-btn.done:active:not(:disabled) {
   padding: 14px 24px;
   border: none;
   border-radius: 12px;
-  background: var(--primary, #0f766e);
+  background: var(--primary);
   color: #fff;
   font-size: 1rem;
   font-weight: 600;
@@ -2653,7 +2671,7 @@ button.icon-btn.done:active:not(:disabled) {
   padding: 0 22px;
   border-radius: 10px;
   border: none;
-  background: var(--primary, #0f766e);
+  background: var(--primary);
   color: #fff;
   font-weight: 600;
 }
@@ -3120,7 +3138,6 @@ input[type='number']::-webkit-inner-spin-button {
   border: 1px solid #bcccdc;
   border-radius: 10px;
   resize: vertical;
-  font-family: ui-monospace, Consolas, monospace;
   font-size: 0.85rem;
 }
 
@@ -3157,7 +3174,6 @@ input[type='number']::-webkit-inner-spin-button {
 
 .qr-label-code {
   margin: 0;
-  font-family: ui-monospace, Consolas, monospace;
   font-size: 0.8rem;
   color: #627d98;
 }
@@ -3313,6 +3329,57 @@ select {
   border-top: 2px solid #334e68;
   border-bottom: none;
   background: #f0f4f8;
+}
+
+/* Pin S No / Product Name (left) and Actions (right) so the reviewer never loses track of
+   which row they're on, or has to scroll all the way back to reach Edit, while scrolling
+   this wide table horizontally. Desktop only — below 900px the table switches to
+   table-card-mobile/label-stack (vertical cards), where there is no horizontal scroll to pin
+   against. */
+@media (min-width: 901px) {
+  .review-table .sticky-col {
+    position: sticky;
+    z-index: 2;
+    background: #fff;
+  }
+
+  .review-table thead .sticky-col {
+    z-index: 3;
+  }
+
+  .review-table .sticky-col-sno {
+    left: 0;
+    width: 44px;
+    min-width: 44px;
+  }
+
+  .review-table .sticky-col-name,
+  .review-table .sticky-col-foot-left {
+    left: 44px;
+    box-shadow: 2px 0 4px rgba(0, 0, 0, 0.06);
+  }
+
+  .review-table .sticky-col-name-truncate {
+    max-width: 180px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .review-table .sticky-col-actions {
+    right: 0;
+    box-shadow: -2px 0 4px rgba(0, 0, 0, 0.06);
+  }
+
+  .review-table .totals-row .sticky-col {
+    background: #f0f4f8;
+  }
+
+  /* row-amber (REVIEW_REQUIRED rows) sets its highlight as a <tr>-level background, which an
+     opaque sticky cell would otherwise hide on exactly the pinned columns. */
+  .review-table tr.row-amber .sticky-col {
+    background: #fff9db;
+  }
 }
 
 .review-table input,
@@ -3828,7 +3895,6 @@ select {
 }
 
 .shelf-label-code {
-  font-family: ui-monospace, monospace;
   font-size: 11px;
 }
 
@@ -3996,16 +4062,33 @@ select {
   background-color: #00978b;
   padding: 20px;
   border-radius: 6px;
-  align-items: center;
+  align-items: flex-start;
 }
 
 .dashboard-header h2, .dashboard-header p.muted{
   color:#fff;
 }
 
-.dashboard-header .header-actions button {
+/* Both banner actions use the same solid white chip. Add product is the reference. */
+.dashboard-header .header-actions button,
+.dashboard-header .header-actions button.ghost {
     color: #0f766e;
-    background-color: #fff;
+    background: #fff;
+    border: none;
+}
+
+.dashboard-header .header-actions button.ghost:hover:not(:disabled) {
+    color: #0f766e;
+    background: #fff;
+    border: none;
+    filter: brightness(0.92);
+}
+
+.dashboard-header .header-actions button.ghost:active:not(:disabled) {
+    color: #0f766e;
+    background: #fff;
+    border: none;
+    filter: brightness(0.84);
 }
 /* ---- Signup (single form, email OTP) ---- */
 .signup-card { width: min(580px, 100%); gap: 14px; }
@@ -4034,19 +4117,50 @@ select {
 .signup-eye { border: 0; background: transparent; color: #0f766e; padding: 0 12px; font-weight: 600; }
 .signup-primary {
   width: 100%;
-  color: #0f766e;
-  border: 1px solid #0f766e;
-  background: linear-gradient(to right, #0f766e 50%, #fff 50%) right bottom / 200% 100% no-repeat;
-  transition: background-position 0.4s ease, color 0.4s ease;
-}
-.signup-primary:hover:not(:disabled),
-.signup-primary:focus-visible:not(:disabled) {
-  background-position: left bottom;
+  background: var(--primary);
   color: #fff;
+  border: none;
 }
 .signup-primary:disabled { opacity: 0.6; cursor: not-allowed; }
 .signup-code-display { text-align: center; font-size: 2rem; font-weight: 800; letter-spacing: 6px; padding: 16px; border-radius: 12px; background: #f0fdfa; border: 2px dashed #0f766e; color: #134e4a; }
 @media (max-width: 480px) {
   .signup-field-row { grid-template-columns: 1fr; }
   .signup-verify-btn { width: 100%; }
+}
+
+.error-boundary-screen {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg);
+}
+
+.error-boundary-card {
+  max-width: 480px;
+  width: 100%;
+  background: var(--surface, #fff);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 28px;
+  text-align: center;
+}
+
+.error-boundary-card h1 {
+  margin: 0 0 12px;
+  font-size: 1.25rem;
+}
+
+.error-boundary-card p {
+  margin: 0 0 16px;
+  color: var(--text-2);
+}
+
+.error-boundary-detail {
+  font-size: 0.85rem;
+  background: var(--bg);
+  border-radius: 8px;
+  padding: 10px 12px;
+  word-break: break-word;
 }

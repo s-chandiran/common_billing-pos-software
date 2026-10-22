@@ -157,7 +157,12 @@ Both import endpoints return a `ProductImportSummary`
     route) all compare `sellingPricePaise <= mrpPaise * (unitsPerPack ?? 1)` for this reason —
     comparing the raw per-tablet `mrpPaise` against the whole-strip selling price directly was a real
     bug (fixed) that could reject a perfectly valid strip batch. **Unit selling price is always the
-    strip selling price ÷ tablets per strip.** The field is read-only. Changing Units per pack (or
+    strip selling price ÷ tablets per strip.** The field is `disabled`, not just `readOnly` — a
+    `readOnly` number input still looks and clicks like a normal editable field (white background,
+    text cursor), and a user who typed into it reasonably read the silent no-op as the field being
+    broken rather than deliberately locked. `disabled` greys it out, matching every other
+    non-editable control in this modal, and carries a `title` tooltip explaining it's derived.
+    Changing Units per pack (or
     the strip selling price) updates only that per-tablet figure; it does not change the strip
     selling price. Save always sends `Math.round(sellingPricePaise / unitsPerPack)`, including when
     an older per-tablet price (a ÷10 figure after the pack was changed to 12) is still what the batch
@@ -186,6 +191,21 @@ Both import endpoints return a `ProductImportSummary`
     — Profit is that difference, Margin is `Profit ÷ ex-GST sales × 100`. Same accepted tradeoff as
     Purchase Import Review: an identical typed Purchase price and Selling price is therefore always a
     thin loss, not an exact break-even. Margin shows `—` when ex-GST sales is zero.
+  - **Fixed bug: editing Selling price or Units per pack into loss-making territory blanked the
+    entire page, not just the modal.** `money()` (this file's local formatter) calls
+    `formatPaise()`/`validatePaise()` (`packages/shared-utils`), which **throw** on a negative paise
+    value — correct for every other figure on this screen (purchase amounts, taxes, totals), all of
+    which are non-negative by construction, but Profit is legitimately allowed to go negative (a
+    loss). The live preview recomputes on every keystroke, so the moment a batch's Selling
+    price/Units-per-pack edit pushed Profit negative, `money(profit.profitPaise)` threw during
+    render — and since `apps/web/src` has no error boundary anywhere, the uncaught error unmounted
+    the whole React tree instead of just failing the modal. Fixed with a second formatter,
+    `moneySigned()`, used only for the Profit row: it formats the absolute value through the normal
+    `formatPaise()` and prefixes a `-` when negative, so a loss now displays as e.g. `-₹12.50`
+    instead of crashing. Sales total/Amount/Total etc. keep using `money()` unchanged, since they can
+    never legitimately be negative. A root-level `ErrorBoundary` was also added app-wide as a
+    backstop for the next uncaught render error — see the gotcha in `.claude/CLAUDE.md` — but this
+    fix is the real one; the boundary only prevents a blank page, it doesn't prevent state loss.
   - **Save** only writes what changed: `updateProduct()` always runs for the product fields; for each
     batch card, a `batchRowChanged()` check skips the API calls entirely if nothing in that card
     differs from the saved batch. A changed card issues `POST /v1/inventory/adjustments` first if its

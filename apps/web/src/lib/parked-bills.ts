@@ -13,6 +13,10 @@ export interface ParkedBill {
   doctorName: string;
   customerName: string;
   customerPhone: string;
+  /** Raw Age box. Empty when the cashier left it blank. */
+  customerAge: string;
+  /** Raw Address box. Empty when the cashier left it blank. */
+  customerAddress: string;
   /** Bill-level discount, in paise — see distributeBillDiscount() in cart.ts. */
   billDiscountPaise: number;
   remark: string;
@@ -43,6 +47,8 @@ function hydrate(bill: ParkedBill): ParkedBill {
     doctorName: typeof bill.doctorName === 'string' ? bill.doctorName : '',
     customerName: typeof bill.customerName === 'string' ? bill.customerName : '',
     customerPhone: typeof bill.customerPhone === 'string' ? bill.customerPhone : '',
+    customerAge: typeof bill.customerAge === 'string' ? bill.customerAge : '',
+    customerAddress: typeof bill.customerAddress === 'string' ? bill.customerAddress : '',
     billDiscountPaise: typeof bill.billDiscountPaise === 'number' ? bill.billDiscountPaise : 0,
     remark: typeof bill.remark === 'string' ? bill.remark : '',
   };

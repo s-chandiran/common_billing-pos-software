@@ -10,6 +10,7 @@ export default defineConfig({
   },
   plugins: [react()],
   server: {
+    host: '127.0.0.1',
     port: 5173,
     proxy: {
       '/api': {
@@ -17,6 +18,7 @@ export default defineConfig({
         rewrite: (path) => path.replace(/^\/api/, ''),
       },
       '/health': { target: 'http://127.0.0.1:3000' },
+      '/v1': { target: 'http://127.0.0.1:3005', changeOrigin: true },
     },
   },
   build: {

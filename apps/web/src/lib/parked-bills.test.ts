@@ -49,6 +49,8 @@ function bill(id: string, number: number, overrides: Partial<ParkedBill> = {}): 
     doctorName: '',
     customerName: '',
     customerPhone: '',
+    customerAge: '',
+    customerAddress: '',
     billDiscountPaise: 0,
     remark: '',
     ...overrides,
@@ -88,6 +90,8 @@ describe('parked bill storage', () => {
       doctorName: 'Dr. Rao',
       customerName: 'John',
       customerPhone: '9876543210',
+      customerAge: '42',
+      customerAddress: '12 Main Street',
     });
     saveParkedBills('user-1', [original]);
     expect(loadParkedBills('user-1')).toEqual([original]);
@@ -116,11 +120,20 @@ describe('parked bill storage', () => {
   });
 
   it('fills in missing optional text fields', () => {
-    const { doctorName: _d, customerName: _n, customerPhone: _p, ...partial } = bill('a', 101);
+    const {
+      doctorName: _d,
+      customerName: _n,
+      customerPhone: _p,
+      customerAge: _a,
+      customerAddress: _addr,
+      ...partial
+    } = bill('a', 101);
     sessionStorage.setItem('pos.parkedBills.user-1', JSON.stringify([partial]));
     const [loaded] = loadParkedBills('user-1');
     expect(loaded?.doctorName).toBe('');
     expect(loaded?.customerName).toBe('');
     expect(loaded?.customerPhone).toBe('');
+    expect(loaded?.customerAge).toBe('');
+    expect(loaded?.customerAddress).toBe('');
   });
 });

@@ -65,6 +65,20 @@ Profit and Margin (everything else derived from Sale Rate) stay grouped at the e
 this screen's Sale Rate column while meaning the opposite side of the transaction, exactly the kind
 of mix-up the "Matches the sale rate" warning further down exists to catch.
 
+**S No, Product Name and Actions stay pinned (CSS `position: sticky`) while the table scrolls
+horizontally**, on desktop only (≥901px — below that the table is already `table-card-mobile`, a
+vertical card layout with no horizontal scroll to pin against). With up to 37 columns toggled on,
+the row loses no context while scrolling right: S No + Product Name stay visible on the left so
+the reviewer always knows which row they're on, and Actions (Edit/Done, Accept) stays reachable on
+the right without scrolling back. The `<tfoot>` totals row's merged first cell and its final
+placeholder cell carry the matching `sticky-col-foot-left`/`sticky-col-actions` classes so the
+totals row stays visually aligned while scrolled. `row-amber` (REVIEW_REQUIRED highlight) has its
+own override so the highlight isn't hidden behind the sticky cells' opaque background. Product Name
+is truncated with an ellipsis + a `title` tooltip while **not** being edited, to keep the sticky
+offset math stable regardless of drug-name length; editing it (plain input or
+`MedicineAutocomplete`) drops the truncation so the autocomplete's suggestion dropdown isn't
+clipped. See `styles.css`'s `.sticky-col*` rules.
+
 Always-visible columns (9): **S No**, Product Name, **Match**, **MRP (per unit)**, Purchase Rate,
 Quantity, Sale Rate, **Tablets / strip**, Actions (which holds the Edit/Done toggle, plus an
 **Accept** checkbox on rows still needing review — see below). **HSN Code, Batch No. and

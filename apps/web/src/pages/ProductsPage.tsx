@@ -37,6 +37,15 @@ function money(paise: number): string {
   return formatPaise(Number(paise) || 0);
 }
 
+/** Like money(), but for figures that can legitimately go negative (e.g. Profit on a
+ *  loss-making price) — formatPaise()/validatePaise() reject negative paise outright,
+ *  which crashed this screen's live Profit preview the moment a batch's price dipped
+ *  into a loss. */
+function moneySigned(paise: number): string {
+  const safe = Number(paise) || 0;
+  return safe < 0 ? `-${formatPaise(-safe)}` : formatPaise(safe);
+}
+
 /** Per-tablet rupees shown in Edit Batch. Always strip selling price ÷ tablets per strip.
  *  Returns '' when the pack size isn't set, and never adjusts the strip price itself. */
 function derivedUnitSellingPriceInput(sellingPriceRupees: string, unitsPerPack: string): string {
@@ -1002,8 +1011,8 @@ export function ProductsPage() {
                                 step="0.01"
                                 placeholder="Set tablets per strip to calculate"
                                 value={row.unitSellingPrice}
-                                readOnly
-                                disabled={editSaving}
+                                disabled
+                                title="Calculated automatically from Selling price ÷ Units per pack — not editable"
                               />
                             </label>
                             <label>
@@ -1065,7 +1074,7 @@ export function ProductsPage() {
                             </div>
                             <div>
                               <dt>Profit</dt>
-                              <dd>{money(profit.profitPaise)}</dd>
+                              <dd>{moneySigned(profit.profitPaise)}</dd>
                             </div>
                             <div>
                               <dt>Margin</dt>

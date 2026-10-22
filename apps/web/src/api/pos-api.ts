@@ -434,6 +434,8 @@ export function createSale(
     customerId?: string;
     patientName?: string;
     patientPhone?: string;
+    patientAge?: number | null;
+    patientAddress?: string | null;
   },
 ) {
   // The server derives the sale's terminal from this key; the body never names one.

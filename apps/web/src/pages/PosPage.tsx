@@ -3,12 +3,14 @@ import { formatPaise } from '@retail-pos/shared-utils';
 import {
   createCustomer,
   createSale,
+  updateCustomer,
   fetchInvoicePdfBlob,
   fetchInvoiceHtml,
   listCustomers,
   listSales,
   searchByBarcode,
   searchProducts,
+  type Customer,
   type ProductMatchMode,
   type ProductSearchResult,
   type SaleListItem,
@@ -69,6 +71,26 @@ const PAYMENT_METHODS: ReadonlyArray<{ method: PaymentMethod; label: string }> =
   { method: 'CARD', label: 'Card' },
 ];
 
+const MAX_CUSTOMER_AGE = 150;
+const MAX_CUSTOMER_ADDRESS = 500;
+
+/** Blank is null. Anything else must be a whole number 0–150, matching createCustomerSchema. */
+function parseCheckoutAge(raw: string): number | null | 'invalid' {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!/^\d{1,3}$/.test(trimmed)) return 'invalid';
+  const age = Number(trimmed);
+  if (!Number.isInteger(age) || age > MAX_CUSTOMER_AGE) return 'invalid';
+  return age;
+}
+
+function parseCheckoutAddress(raw: string): string | null | 'invalid' {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > MAX_CUSTOMER_ADDRESS) return 'invalid';
+  return trimmed;
+}
+
 /** Confirmation the cashier must answer before an active cart can be replaced or discarded. */
 type CartGuardPrompt =
   | { kind: 'clear' }
@@ -88,6 +110,8 @@ export function PosPage() {
   const cashRef = useRef<HTMLInputElement>(null);
   const customerNameRef = useRef<HTMLInputElement>(null);
   const customerPhoneRef = useRef<HTMLInputElement>(null);
+  const customerAgeRef = useRef<HTMLInputElement>(null);
+  const customerAddressRef = useRef<HTMLInputElement>(null);
   const doctorNameRef = useRef<HTMLInputElement>(null);
   const shortcutsRef = useRef<{
     blocked: boolean;
@@ -103,6 +127,8 @@ export function PosPage() {
   const [doctorName, setDoctorName] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
+  const [customerAge, setCustomerAge] = useState('');
+  const [customerAddress, setCustomerAddress] = useState('');
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [needsTerminal, setNeedsTerminal] = useState(false);
@@ -134,7 +160,13 @@ export function PosPage() {
   const [detailSaleId, setDetailSaleId] = useState<string | null>(null);
   const checkoutInFlight = useRef(false);
   const pendingSale = useRef<{ key: string; id: string } | null>(null);
+  const [customerMatches, setCustomerMatches] = useState<Customer[]>([]);
+  const [showCustomerMatches, setShowCustomerMatches] = useState(false);
+  const [activeCustomerIndex, setActiveCustomerIndex] = useState(-1);
   const searchRequestId = useRef(0);
+  const customerSearchRequestId = useRef(0);
+  /** Set when a suggestion is chosen, so filling the name does not immediately reopen the list. */
+  const customerSuggestHold = useRef(false);
   const blurTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   if (!token) {
@@ -170,6 +202,40 @@ export function PosPage() {
 
     return () => clearTimeout(timer);
   }, [barcode, accessToken]);
+
+  useEffect(() => {
+    const value = customerName.trim();
+    if (customerSuggestHold.current) {
+      customerSuggestHold.current = false;
+      return;
+    }
+    if (value.length < 2) {
+      setCustomerMatches([]);
+      setShowCustomerMatches(false);
+      setActiveCustomerIndex(-1);
+      return;
+    }
+
+    const requestId = ++customerSearchRequestId.current;
+    const timer = setTimeout(() => {
+      listCustomers(accessToken, { q: value, limit: 8 })
+        .then((rows) => {
+          if (customerSearchRequestId.current !== requestId) return;
+          const query = value.toLowerCase();
+          const named = rows.filter((row) => row.name.toLowerCase().includes(query));
+          setCustomerMatches(named);
+          setActiveCustomerIndex(-1);
+          setShowCustomerMatches(named.length > 0 && document.activeElement === customerNameRef.current);
+        })
+        .catch(() => {
+          if (customerSearchRequestId.current !== requestId) return;
+          setCustomerMatches([]);
+          setShowCustomerMatches(false);
+        });
+    }, 250);
+
+    return () => clearTimeout(timer);
+  }, [customerName, accessToken]);
 
   useEffect(() => {
     function onKeyDown(event: globalThis.KeyboardEvent) {
@@ -306,26 +372,41 @@ export function PosPage() {
   }
 
   /**
-   * Quick-add at bill time: name + phone only. Looks up the phone first so
-   * repeat customers don't create duplicate rows; a 409 from a concurrent
-   * create is treated the same as "already exists". Full details (email,
-   * age, address, gender) are filled in later from the Customers screen.
+   * Quick-add at bill time. Looks up the phone first so repeat customers don't
+   * create duplicate rows; a 409 from a concurrent create is treated the same
+   * as "already exists". Age and address, when typed, are stored on create and
+   * patched onto an existing row. A blank box is omitted from that patch so it
+   * does not wipe a value already on the customer. Gender stays unset here.
    */
-  async function ensureCustomerRecord(name: string, phone: string): Promise<string> {
+  async function ensureCustomerRecord(
+    name: string,
+    phone: string,
+    age: number | null,
+    address: string | null,
+  ): Promise<string> {
     // Same normalisation as the server's normalizePhone(), so "98765 43210" finds "9876543210".
     const key = phone.replace(/[^\d+]/g, '');
     const findExisting = async () => {
       const matches = await listCustomers(accessToken, { q: key, limit: 5 });
-      return matches.find((c) => c.phone === key)?.id;
+      return matches.find((c) => c.phone === key);
+    };
+    const writeDetails = async (id: string) => {
+      const patch: { age?: number; address?: string } = {};
+      if (age !== null) patch.age = age;
+      if (address !== null) patch.address = address;
+      if (patch.age !== undefined || patch.address !== undefined) {
+        await updateCustomer(accessToken, id, patch);
+      }
+      return id;
     };
     const existing = await findExisting();
-    if (existing) return existing;
+    if (existing) return writeDetails(existing.id);
     try {
-      return (await createCustomer(accessToken, { name, phone })).id;
+      return (await createCustomer(accessToken, { name, phone, age, address })).id;
     } catch (err) {
       if (err instanceof ApiError && err.code === 'CONFLICT') {
         const raced = await findExisting();
-        if (raced) return raced;
+        if (raced) return writeDetails(raced.id);
       }
       throw err;
     }
@@ -338,6 +419,8 @@ export function PosPage() {
     setDoctorName('');
     setCustomerName('');
     setCustomerPhone('');
+    setCustomerAge('');
+    setCustomerAddress('');
     setCashReceived('');
     setBillDiscountInput('');
     setRemark('');
@@ -358,6 +441,8 @@ export function PosPage() {
       doctorName,
       customerName,
       customerPhone,
+      customerAge,
+      customerAddress,
       billDiscountPaise: parseRupeesToPaise(billDiscountInput) ?? 0,
       remark,
     });
@@ -387,6 +472,8 @@ export function PosPage() {
     setDoctorName(bill.doctorName);
     setCustomerName(bill.customerName);
     setCustomerPhone(bill.customerPhone);
+    setCustomerAge(bill.customerAge);
+    setCustomerAddress(bill.customerAddress);
     setCashReceived('');
     setBillDiscountInput(bill.billDiscountPaise ? (bill.billDiscountPaise / 100).toFixed(2) : '');
     setRemark(bill.remark);
@@ -428,10 +515,50 @@ export function PosPage() {
     setCartGuard({ kind: 'clear' });
   }
 
-  /** F3: steps focus through the Customer → Phone → Doctor fields, wrapping back to Customer.
+  function selectCustomerMatch(customer: Customer) {
+    // Same text does not re-run the search effect, so the hold flag would swallow the next keystroke.
+    if (customer.name !== customerName) customerSuggestHold.current = true;
+    setCustomerName(customer.name);
+    setCustomerPhone(customer.phone ?? '');
+    setCustomerAge(customer.age != null ? String(customer.age) : '');
+    setCustomerAddress(customer.address ?? '');
+    setCustomerMatches([]);
+    setShowCustomerMatches(false);
+    setActiveCustomerIndex(-1);
+    customerPhoneRef.current?.focus();
+  }
+
+  function handleCustomerNameKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (!showCustomerMatches || customerMatches.length === 0) {
+      if (event.key === 'Escape') setShowCustomerMatches(false);
+      return;
+    }
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      setActiveCustomerIndex((i) => (i + 1) % customerMatches.length);
+      return;
+    }
+    if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      setActiveCustomerIndex((i) => (i <= 0 ? customerMatches.length - 1 : i - 1));
+      return;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      setShowCustomerMatches(false);
+      return;
+    }
+    if (event.key === 'Enter' && activeCustomerIndex >= 0) {
+      event.preventDefault();
+      const picked = customerMatches[activeCustomerIndex];
+      if (picked) selectCustomerMatch(picked);
+    }
+  }
+
+  /** F3: steps focus through Customer → Phone → Age → Address → Doctor, wrapping back to Customer.
    *  Starts the cycle at Customer whenever focus is somewhere else entirely. */
   function cycleCustomerFields() {
-    const order = [customerNameRef, customerPhoneRef, doctorNameRef];
+    const order = [customerNameRef, customerPhoneRef, customerAgeRef, customerAddressRef, doctorNameRef];
     const active = document.activeElement;
     const currentIndex = order.findIndex((ref) => ref.current === active);
     const next = order[(currentIndex + 1) % order.length];
@@ -491,6 +618,20 @@ export function PosPage() {
 
     const name = customerName.trim();
     const phone = customerPhone.trim();
+    const age = parseCheckoutAge(customerAge);
+    const address = parseCheckoutAddress(customerAddress);
+    if (age === 'invalid') {
+      setError('Age must be a whole number from 0 to 150');
+      setCheckoutLoading(false);
+      checkoutInFlight.current = false;
+      return;
+    }
+    if (address === 'invalid') {
+      setError('Address must be 500 characters or fewer');
+      setCheckoutLoading(false);
+      checkoutInFlight.current = false;
+      return;
+    }
     if ((name && !phone) || (!name && phone)) {
       setError('Enter both customer name and phone, or leave both blank');
       setCheckoutLoading(false);
@@ -500,7 +641,7 @@ export function PosPage() {
     let customerId: string | undefined;
     if (name && phone) {
       try {
-        customerId = await ensureCustomerRecord(name, phone);
+        customerId = await ensureCustomerRecord(name, phone, age, address);
       } catch (err) {
         setError(err instanceof ApiError ? err.message : 'Could not save the customer');
         setCheckoutLoading(false);
@@ -532,7 +673,18 @@ export function PosPage() {
       // Reuse the same clientTransactionId when retrying an identical bill after a failure, so a
       // request that actually committed is replayed by the server instead of creating a second
       // sale. Any change to the bill produces a new key and therefore a new id.
-      const key = JSON.stringify({ items, paymentMethod, totalPaise, doctor, note, customerId, name, phone });
+      const key = JSON.stringify({
+        items,
+        paymentMethod,
+        totalPaise,
+        doctor,
+        note,
+        customerId,
+        name,
+        phone,
+        age,
+        address,
+      });
       if (pendingSale.current?.key !== key) {
         pendingSale.current = { key, id: crypto.randomUUID() };
       }
@@ -542,6 +694,8 @@ export function PosPage() {
         payments: [{ method: paymentMethod, amountPaise: totalPaise }],
         ...(doctor ? { doctorName: doctor } : {}),
         ...(note ? { notes: note } : {}),
+        ...(age !== null ? { patientAge: age } : {}),
+        ...(address !== null ? { patientAddress: address } : {}),
         ...(customerId ? { customerId, patientName: name, patientPhone: phone } : {}),
       });
       pendingSale.current = null;
@@ -549,6 +703,8 @@ export function PosPage() {
       setDoctorName('');
       setCustomerName('');
       setCustomerPhone('');
+      setCustomerAge('');
+      setCustomerAddress('');
       setCashReceived('');
       setBillDiscountInput('');
       setRemark('');
@@ -876,7 +1032,7 @@ export function PosPage() {
                 <ul className="keys-list">
                   <li><kbd>F1</kbd> Search medicine</li>
                   <li><kbd>F2</kbd> New sale</li>
-                  <li><kbd>F3</kbd> Customer → phone → doctor</li>
+                  <li><kbd>F3</kbd> Customer → phone → age → address → doctor</li>
                   <li><kbd>F5</kbd> Hold bill</li>
                   <li><kbd>F6</kbd> Cash / focus cash received</li>
                   <li><kbd>F9</kbd> Go &amp; print bill</li>
@@ -1260,19 +1416,77 @@ export function PosPage() {
         <aside className="panel pos-checkout">
           <h3 className="pos-section-title">Customer</h3>
           <div className="pos-fields">
-            <input
-              ref={customerNameRef}
-              value={customerName}
-              onChange={(e) => setCustomerName(e.target.value)}
-              placeholder="Walk-in customer name"
-              aria-label="Customer name"
-            />
+            <div className="customer-suggest">
+              <input
+                ref={customerNameRef}
+                value={customerName}
+                onChange={(e) => setCustomerName(e.target.value)}
+                onFocus={() => {
+                  if (customerMatches.length > 0) setShowCustomerMatches(true);
+                }}
+                onBlur={() => {
+                  window.setTimeout(() => setShowCustomerMatches(false), 150);
+                }}
+                onKeyDown={handleCustomerNameKeyDown}
+                placeholder="Walk-in customer name"
+                aria-label="Customer name"
+                aria-autocomplete="list"
+                aria-expanded={showCustomerMatches}
+                aria-controls="customer-matches"
+              />
+              {showCustomerMatches && customerMatches.length > 0 ? (
+                <ul className="suggestions-list" id="customer-matches" role="listbox">
+                  {customerMatches.map((customer, index) => {
+                    const detail = [
+                      customer.phone,
+                      customer.age != null ? `${customer.age} yrs` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ');
+                    return (
+                      <li key={customer.id} role="presentation">
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={index === activeCustomerIndex}
+                          className={index === activeCustomerIndex ? 'active' : undefined}
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => selectCustomerMatch(customer)}
+                        >
+                          <span className="suggestion-name">{customer.name}</span>
+                          {detail ? <span className="suggestion-price">{detail}</span> : null}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : null}
+            </div>
             <input
               ref={customerPhoneRef}
               value={customerPhone}
               onChange={(e) => setCustomerPhone(e.target.value)}
               placeholder="📱 Phone number"
               aria-label="Customer phone"
+            />
+            <input
+              ref={customerAgeRef}
+              type="number"
+              min={0}
+              max={150}
+              step={1}
+              value={customerAge}
+              onChange={(e) => setCustomerAge(e.target.value)}
+              placeholder="Age"
+              aria-label="Customer age"
+            />
+            <input
+              ref={customerAddressRef}
+              value={customerAddress}
+              onChange={(e) => setCustomerAddress(e.target.value)}
+              placeholder="Address"
+              aria-label="Customer address"
+              maxLength={500}
             />
             <input
               ref={doctorNameRef}

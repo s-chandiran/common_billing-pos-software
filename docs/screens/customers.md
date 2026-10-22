@@ -111,7 +111,9 @@ Backend chain: [customers.routes.ts](../../apps/local-server/src/routes/customer
   [025_customers_gender.sql](../../apps/local-server/src/infrastructure/database/migrations/025_customers_gender.sql)),
   collected only on this screen's Add/Edit modal — the POS Checkout quick-add
   ([pos-checkout.md](./pos-checkout.md)) never sets it, so a customer created from the till always
-  starts with `gender = NULL` until someone edits them here.
+  starts with `gender = NULL` until someone edits them here. Age and address are different: the
+  till writes them on create, and patches a matched customer when the cashier typed a value. A
+  blank age or address box at the till does not clear a value already stored on that customer.
 - **Listing is bounded server-side** at 200 rows by default, 500 maximum
   ([customers.repository.ts:22](../../apps/local-server/src/infrastructure/database/repositories/customers.repository.ts:22)),
   ordered by name.
