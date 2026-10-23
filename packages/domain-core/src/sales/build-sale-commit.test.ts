@@ -141,7 +141,7 @@ describe('buildSaleCommit', () => {
     const commit = buildSaleCommit(
       baseRequest({
         items: [{ productId: 'ph1', quantity: 3 }],
-        payments: [{ method: 'UPI', amountPaise: 1500 }],
+        payments: [{ method: 'UPI', amountPaise: 1680 }],
       }),
       context,
       allocateFefo,
@@ -161,8 +161,13 @@ describe('buildSaleCommit', () => {
     expect(commit.items[0]?.hsnCode).toBe('300490');
     expect(commit.items[0]?.packSize).toBe('10x10');
     expect(commit.items[0]?.mrpPaise).toBe(1200);
+    expect(commit.items[0]?.unitPricePaise).toBe(560);
+    expect(commit.items[0]?.lineTotalPaise).toBe(1120);
     expect(commit.items[1]?.batchId).toBe('b2');
     expect(commit.items[1]?.batchNumber).toBe('B');
+    expect(commit.items[1]?.unitPricePaise).toBe(560);
+    expect(commit.items[1]?.lineTotalPaise).toBe(560);
+    expect(commit.totalPaise).toBe(1680);
 
     for (const item of commit.items) {
       expect(item.cgstRatePercent).toBe(6);

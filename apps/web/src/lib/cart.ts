@@ -1,12 +1,14 @@
-import { splitGst } from '@retail-pos/shared-utils';
+import { addGstCapped, splitGst } from '@retail-pos/shared-utils';
 
 export type CartUnitMode = 'STRIP' | 'TABLET';
 
 export interface CartLine {
   productId: string;
   name: string;
-  /** Effective per-tablet price for the currently selected unitMode. quantity is ALWAYS the
-   *  base tablet count — see docs/BUSINESS_RULES.md § strip/tablet pricing. */
+  /** Effective per-tablet CHARGED price for the currently selected unitMode — GST already added
+   *  on top of the ex-GST stripPricePaise/tabletPricePaise and capped at mrpPaise (per-tablet;
+   *  see docs/domain/gst-on-top-pricing.md). quantity is ALWAYS the base tablet count — see
+   *  docs/BUSINESS_RULES.md § strip/tablet pricing. */
   unitPricePaise: number;
   quantity: number;
   gstRatePercent: number;
@@ -18,10 +20,13 @@ export interface CartLine {
    *  and unitMode/stripPricePaise/tabletPricePaise are irrelevant. */
   unitsPerPack: number | null;
   unitMode: CartUnitMode;
-  /** Whole-strip/pack price. Only meaningful when unitsPerPack is set. */
+  /** Whole-strip/pack price, EX-GST. Only meaningful when unitsPerPack is set. */
   stripPricePaise: number | null;
-  /** Per-tablet price. Only meaningful when unitsPerPack is set. */
+  /** Per-tablet price, EX-GST. Only meaningful when unitsPerPack is set. */
   tabletPricePaise: number | null;
+  /** Ex-GST price of one base unit, before addGstCapped. Set for lines added after GST-on-top.
+   *  The Strip Rate column uses this when the product has no whole-strip price. */
+  exGstUnitPricePaise?: number;
   /** Line-level discount, 0-100. Applied to this line's gross (unitPricePaise × quantity)
    *  before GST — see lineDiscountPaise(). A separate bill-level discount (entered once for
    *  the whole cart, not stored per line) is layered on top by distributeBillDiscount(). */
@@ -59,6 +64,9 @@ export interface AddableProduct {
   batchUnitSellingPricePaise?: number | null;
   /** Shelf-sticker scan. Keeps this add on its own line instead of merging into the product. */
   pinnedBatchId?: string | null;
+  /** False only for a retail product, whose stored price is already the charged amount.
+   *  Omitted means pharmacy-style GST-on-top, which is what existing cart callers do. */
+  isPharmacy?: boolean;
 }
 
 /** Identity of a cart line. Unpinned lines stay keyed by product so existing callers keep working. */
@@ -94,6 +102,31 @@ function resolveStripPricing(product: AddableProduct): {
   return { unitsPerPack: null, stripPricePaise: null, tabletPricePaise: null };
 }
 
+/** Ex-GST price of one base unit: the whole-strip price ÷ tablets when strip pricing is set,
+ *  otherwise the stored selling price. This is the figure before addGstCapped. */
+export function exGstUnitPricePaise(product: AddableProduct): number {
+  const { unitsPerPack, stripPricePaise } = resolveStripPricing(product);
+  return unitsPerPack != null
+    ? Math.round((stripPricePaise ?? product.sellingPricePaise * unitsPerPack) / unitsPerPack)
+    : product.sellingPricePaise;
+}
+
+/** Per-tablet (or per-unit) price the till will actually charge.
+ *  Pharmacy: ex-GST unit price, then GST added and capped at the per-tablet MRP.
+ *  Retail (`isPharmacy === false`): the stored price, with no GST added. */
+export function chargedUnitPricePaise(product: AddableProduct): number {
+  const exGstPaise = exGstUnitPricePaise(product);
+  if (product.isPharmacy === false) return exGstPaise;
+  return addGstCapped(exGstPaise, product.gstRatePercent ?? 0, product.mrpPaise).chargedPaise;
+}
+
+/** Strip Rate column: the whole-strip ex-GST price, or the ex-GST unit price when this
+ *  product has no strip. Never the GST-inclusive charged price. */
+export function lineStripRatePaise(line: CartLine): number {
+  if (line.stripPricePaise != null) return line.stripPricePaise;
+  return line.exGstUnitPricePaise ?? line.unitPricePaise;
+}
+
 /** Quantity a Strip-mode +/- step or add moves by; Tablet mode always steps by 1 base unit. */
 export function unitStep(line: Pick<CartLine, 'unitMode' | 'unitsPerPack'>): number {
   return line.unitMode === 'STRIP' ? (line.unitsPerPack ?? 1) : 1;
@@ -126,10 +159,7 @@ export function addProduct(cart: CartState, product: AddableProduct): CartState 
   // TABLET mode, 1 base unit at the per-unit price.
   const unitMode: CartUnitMode = unitsPerPack != null ? 'STRIP' : 'TABLET';
   const quantity = unitsPerPack ?? 1;
-  const unitPricePaise =
-    unitsPerPack != null
-      ? Math.round((stripPricePaise ?? product.sellingPricePaise * unitsPerPack) / unitsPerPack)
-      : product.sellingPricePaise;
+  const unitPricePaise = chargedUnitPricePaise(product);
   return {
     lines: [
       ...cart.lines,
@@ -147,6 +177,7 @@ export function addProduct(cart: CartState, product: AddableProduct): CartState 
         unitMode,
         stripPricePaise,
         tabletPricePaise,
+        exGstUnitPricePaise: exGstUnitPricePaise(product),
         discountPercent: 0,
         pinnedBatchId: product.pinnedBatchId ?? null,
       },
@@ -188,22 +219,26 @@ export function canSwitchToStrip(
  * availableQuantity; otherwise the line is returned unchanged (mirrors canSwitchToStrip(),
  * which callers should use to disable the Strip control before this is ever reached).
  * Tablet mode never changes quantity. Both modes charge the same per-tablet price:
- * round(strip price ÷ current tablets per strip). A stored tabletPricePaise left over from an
- * older pack size (for example ÷10 after the strip was changed to 12) is not used.
+ * round(strip price ÷ current tablets per strip), then GST added and capped at the per-tablet
+ * MRP (docs/domain/gst-on-top-pricing.md). A stored tabletPricePaise left over from an older
+ * pack size (for example ÷10 after the strip was changed to 12) is not used. stripPricePaise is
+ * always set whenever unitsPerPack is (see resolveStripPricing()'s invariant), so there is no
+ * ex-GST fallback to compute here any more.
  */
 export function setUnitMode(cart: CartState, productId: string, mode: CartUnitMode): CartState {
   return {
     lines: cart.lines.map((line) => {
-      if (cartLineKey(line) !== productId || line.unitsPerPack == null) return line;
+      if (cartLineKey(line) !== productId || line.unitsPerPack == null || line.stripPricePaise == null) {
+        return line;
+      }
       let quantity = line.quantity;
       if (mode === 'STRIP' && !canSelectStripMode(line)) {
         const roundedUp = Math.ceil(line.quantity / line.unitsPerPack) * line.unitsPerPack;
         if (roundedUp > sellableQuantity(line.availableQuantity)) return line;
         quantity = roundedUp;
       }
-      const unitPricePaise = Math.round(
-        (line.stripPricePaise ?? line.unitPricePaise * line.unitsPerPack) / line.unitsPerPack,
-      );
+      const exGstUnitPricePaise = Math.round(line.stripPricePaise / line.unitsPerPack);
+      const unitPricePaise = addGstCapped(exGstUnitPricePaise, line.gstRatePercent, line.mrpPaise).chargedPaise;
       return { ...line, unitMode: mode, unitPricePaise, quantity };
     }),
   };
@@ -234,6 +269,13 @@ export function lineGst(line: CartLine) {
 
 export function lineMrpTotalPaise(line: CartLine): number {
   return (line.mrpPaise ?? line.unitPricePaise) * line.quantity;
+}
+
+/** Constant per-pack MRP for display — unlike lineMrpTotalPaise(), never scales with quantity.
+ *  Whole-strip MRP when the product has strip pricing, else the flat per-unit MRP. */
+export function lineMrpUnitPaise(line: CartLine): number {
+  const base = line.mrpPaise ?? line.unitPricePaise;
+  return line.unitsPerPack ? base * line.unitsPerPack : base;
 }
 
 export function cartTotalPaise(cart: CartState): number {

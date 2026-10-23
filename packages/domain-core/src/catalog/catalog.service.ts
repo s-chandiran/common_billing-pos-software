@@ -141,9 +141,9 @@ export class CatalogService {
     validatePaise(input.sellingPricePaise);
     validatePaise(input.mrpPaise);
 
-    if (input.sellingPricePaise > input.mrpPaise) {
-      throw new DomainError('VALIDATION_ERROR', 'sellingPricePaise cannot exceed mrpPaise');
-    }
+    // sellingPricePaise is the ex-GST batch price (docs/domain/gst-on-top-pricing.md) — GST is
+    // added and capped at mrpPaise at sale time (addGstCapped()), so there is nothing to reject
+    // here: a high ex-GST price simply charges at MRP with a thinner margin, never above it.
 
     if (!input.batchNumber.trim()) {
       throw new DomainError('VALIDATION_ERROR', 'Batch number is required');

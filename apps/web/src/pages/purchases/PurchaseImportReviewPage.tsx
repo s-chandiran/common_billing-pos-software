@@ -265,14 +265,12 @@ function withImportDefaults(item: PurchaseInvoiceItemView): PurchaseInvoiceItemV
 }
 
 /** Margin % on the line, computed and displayed only — never sent to the server (same rule as
- *  the existing Profit column). `sellingPricePaise` is GST-inclusive (Sale Rate/MRP are shelf
- *  prices); `purchaseCostPaise` is ex-GST — converted to the same ex-GST basis before comparing,
- *  same reasoning as `lineProfitPaise()` in purchase-line.ts. null when there's nothing to divide
- *  by yet. */
+ *  the existing Profit column). `sellingPricePaise` and `purchaseCostPaise` are both ex-GST
+ *  (docs/domain/gst-on-top-pricing.md) and already the same per-strip/per-unit basis, so no
+ *  conversion is needed any more before comparing them — unlike before this change. */
 function marginPercent(item: PurchaseInvoiceItemView): number | null {
   if (item.sellingPricePaise == null || item.sellingPricePaise <= 0 || item.purchaseCostPaise == null) return null;
-  const exGstSellingPricePaise = Math.round(item.sellingPricePaise / gstFactor(item));
-  if (exGstSellingPricePaise <= 0) return null;
+  const exGstSellingPricePaise = item.sellingPricePaise;
   return ((exGstSellingPricePaise - item.purchaseCostPaise) / exGstSellingPricePaise) * 100;
 }
 
@@ -590,8 +588,9 @@ export function PurchaseImportReviewPage({
         // itself, the pack size, or the row just becoming a strip/tablet row) re-derives both
         // Tablet Price and the clamped whole-strip price together, so they can never disagree.
         if (isStripTabletRow(next) && 'unitSellingPricePaise' in patch) {
-          const stripPaise = next.packSize ? next.unitSellingPricePaise! * next.packSize : next.unitSellingPricePaise!;
-          next.sellingPricePaise = next.mrpPaise != null ? Math.min(stripPaise, next.mrpPaise) : stripPaise;
+          // sellingPricePaise/unitSellingPricePaise are ex-GST (docs/domain/gst-on-top-pricing.md)
+          // — no MRP clamp here any more, GST is added and capped at MRP at sale time.
+          next.sellingPricePaise = next.packSize ? next.unitSellingPricePaise! * next.packSize : next.unitSellingPricePaise!;
         } else if (
           isStripTabletRow(next) &&
           (becameStrip || 'saleRatePaise' in patch || 'packSize' in patch || 'purchaseUnit' in patch || 'baseUnit' in patch)
@@ -601,8 +600,7 @@ export function PurchaseImportReviewPage({
           next.sellingPricePaise = derived.sellingPricePaise;
         } else if (isStripTabletRow(next) && next.packSize != null) {
           const tabletPaise = next.unitSellingPricePaise ?? next.saleRatePaise;
-          const stripPaise = tabletPaise * next.packSize;
-          next.sellingPricePaise = next.mrpPaise != null ? Math.min(stripPaise, next.mrpPaise) : stripPaise;
+          next.sellingPricePaise = tabletPaise * next.packSize;
         }
         // Purchase amounts are derived from the edited inputs (qty × purchase cost, GST on top),
         // never typed. confirm() sends these figures and the server prices stock from
@@ -1072,7 +1070,7 @@ export function PurchaseImportReviewPage({
                 <th>MRP (per unit)</th>
                 <th>Purchase Rate</th>
                 <th>Quantity</th>
-                <th>Sale Rate</th>
+                <th>Sale Rate (excl. GST)</th>
                 {visibleColumns.salesTotal ? <th>Sales total (incl. GST)</th> : null}
                 {visibleColumns.free ? <th>Free</th> : null}
                 {visibleColumns.scheme ? <th>Scheme</th> : null}
@@ -1091,7 +1089,7 @@ export function PurchaseImportReviewPage({
                 {visibleColumns.igstPercent ? <th>IGST %</th> : null}
                 {visibleColumns.igstAmount ? <th>IGST Amt</th> : null}
                 {visibleColumns.purchaseTotal ? <th>Purchase total (incl. GST)</th> : null}
-                {visibleColumns.tabletPrice ? <th>Tablet Price</th> : null}
+                {visibleColumns.tabletPrice ? <th>Tablet Price (excl. GST)</th> : null}
                 {visibleColumns.profit ? <th>Profit</th> : null}
                 {visibleColumns.margin ? <th>Margin</th> : null}
                 {visibleColumns.sku ? <th>SKU</th> : null}
@@ -1732,7 +1730,7 @@ function ReviewRow({
           item.quantity
         )}
       </td>
-      <td data-label="Sale Rate">
+      <td data-label="Sale Rate (excl. GST)">
         {editing ? (
           <MoneyInput
             paise={item.saleRatePaise}
@@ -2023,7 +2021,7 @@ function ReviewRow({
         <td data-label="Purchase total (incl. GST)">{rupees(item.totalPaise)}</td>
       ) : null}
       {visibleColumns.tabletPrice ? (
-        <td data-label="Tablet Price" className={stripRow ? undefined : item.unitSellingPricePaise == null ? 'muted' : undefined}>
+        <td data-label="Tablet Price (excl. GST)" className={stripRow ? undefined : item.unitSellingPricePaise == null ? 'muted' : undefined}>
           {editing ? (
             <MoneyInput
               paise={

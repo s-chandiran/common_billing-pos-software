@@ -486,8 +486,9 @@ export class SqliteCatalogRepository implements CatalogRepository {
       >
     >,
     updatedAt: string,
+    db: DbClient = this.db,
   ): Promise<ProductBatch | null> {
-    const existing = await this.db.get<BatchRow>(
+    const existing = await db.get<BatchRow>(
       'SELECT * FROM product_batches WHERE id = ? AND shop_id = ? AND product_id = ?',
       batchId,
       shopId,
@@ -499,7 +500,7 @@ export class SqliteCatalogRepository implements CatalogRepository {
     // recordStockMovement (see incrementBatchQuantity), so product_batches, stock_movements
     // and inventory_balances stay in sync.
     try {
-      await this.db.run(
+      await db.run(
         `UPDATE product_batches SET batch_number = ?, expiry_date = ?, purchase_price_paise = ?,
            selling_price_paise = ?, mrp_paise = ?, units_per_pack = ?, unit_selling_price_paise = ?,
            updated_at = ?
@@ -525,7 +526,49 @@ export class SqliteCatalogRepository implements CatalogRepository {
       throw err;
     }
 
-    return this.findBatch(batchId);
+    const row = await db.get<BatchRow>('SELECT * FROM product_batches WHERE id = ?', batchId);
+    return row ? mapBatch(row) : null;
+  }
+
+  /** Batch price edit and the product catalog mirror commit together. A failed product
+   *  write rolls the batch change back, so the Products PRICE column cannot lag the batch. */
+  async updateBatchAndMirrorProduct(
+    shopId: string,
+    productId: string,
+    batchId: string,
+    patch: Parameters<SqliteCatalogRepository['updateBatch']>[3],
+    productPatch: {
+      sellingPricePaise: number;
+      unitsPerPack: number | null;
+      unitSellingPricePaise: number | null;
+      packSize?: string | null;
+    },
+    updatedAt: string,
+  ): Promise<ProductBatch | null> {
+    return runInTransaction(this.pool, async (tx) => {
+      const batch = await this.updateBatch(shopId, productId, batchId, patch, updatedAt, tx);
+      if (!batch) return null;
+
+      const sets = [
+        'selling_price_paise = ?',
+        'units_per_pack = ?',
+        'unit_selling_price_paise = ?',
+        'updated_at = ?',
+      ];
+      const params: unknown[] = [
+        productPatch.sellingPricePaise,
+        productPatch.unitsPerPack,
+        productPatch.unitSellingPricePaise,
+        updatedAt,
+      ];
+      if (productPatch.packSize !== undefined) {
+        sets.push('pack_size = ?');
+        params.push(productPatch.packSize);
+      }
+      params.push(productId, shopId);
+      await tx.run(`UPDATE products SET ${sets.join(', ')} WHERE id = ? AND shop_id = ?`, ...params);
+      return batch;
+    });
   }
 
   async listBatches(productId: string): Promise<ProductBatch[]> {

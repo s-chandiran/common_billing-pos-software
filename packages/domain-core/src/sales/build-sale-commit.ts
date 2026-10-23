@@ -1,5 +1,5 @@
 import { DomainError } from '../errors/domain-error.js';
-import { splitGst } from './gst.js';
+import { addGstCapped, splitGst } from './gst.js';
 import type {
   CreateSaleRequest,
   FefoAllocator,
@@ -13,12 +13,28 @@ import type {
 } from './sales.types.js';
 
 /**
+ * A stored selling-price field means different things depending on whether this is a pharmacy
+ * sale (a real `batch` is present — FEFO-allocated or pinned) or a retail sale (no batch, the
+ * `else` branch in buildSaleCommit()). Per docs/domain/gst-on-top-pricing.md (business rules
+ * R4/R5/§14, resolved with the customer): pharmacy/batch products are ex-GST — GST must be added
+ * on top, capped at the batch's MRP — while retail products keep today's model unchanged (the
+ * stored price already *is* the final charged amount). `batch == null` is a reliable signal for
+ * "retail" here: every pharmacy call site (buildPinnedLines/buildPharmacyLines) always has a real
+ * batch; only the non-pharmacy branch ever calls these with `batch` undefined.
+ */
+function chargedUnitPrice(exGstOrChargedPaise: number, product: SaleProductContext, batch: FefoBatch | undefined): number {
+  if (batch == null) return exGstOrChargedPaise;
+  return addGstCapped(exGstOrChargedPaise, product.gstRatePercent, batch.mrpPaise).chargedPaise;
+}
+
+/**
  * The per-tablet prices a client is allowed to submit as `line.unitPricePaise`, resolved
  * server-side (never trusting whatever price the browser last displayed). Follows the
  * coherent-set rule: uses the batch's own complete strip/tablet pricing set when present,
  * otherwise the product's — never mixes a batch price with the product's pack size or
  * vice versa. When no strip pricing is configured, the only permitted value is the existing
- * single sellingPricePaise, preserving today's behaviour unchanged.
+ * single sellingPricePaise. Each candidate is run through chargedUnitPrice() — for a pharmacy
+ * sale (batch present) that means GST added and capped at MRP; for retail it's unchanged.
  */
 function resolvePermittedUnitPrices(product: SaleProductContext, batch: FefoBatch | undefined): number[] {
   const coherentBatch = batch != null && batch.unitsPerPack != null;
@@ -27,10 +43,10 @@ function resolvePermittedUnitPrices(product: SaleProductContext, batch: FefoBatc
   const tabletPricePaise = coherentBatch ? batch!.unitSellingPricePaise : product.unitSellingPricePaise;
 
   if (unitsPerPack == null || unitsPerPack <= 0) {
-    return [stripPricePaise];
+    return [chargedUnitPrice(stripPricePaise, product, batch)];
   }
-  const permitted = [Math.round(stripPricePaise / unitsPerPack)];
-  if (tabletPricePaise != null) permitted.push(tabletPricePaise);
+  const permitted = [chargedUnitPrice(Math.round(stripPricePaise / unitsPerPack), product, batch)];
+  if (tabletPricePaise != null) permitted.push(chargedUnitPrice(tabletPricePaise, product, batch));
   return permitted;
 }
 
@@ -44,16 +60,17 @@ function resolvePermittedUnitPrices(product: SaleProductContext, batch: FefoBatc
  * Price charged for one base unit (one tablet when strip pricing is set).
  * `sellingPricePaise` is the whole-strip price, so it must not be multiplied
  * by a tablet quantity. Prefer the stored per-tablet price; otherwise divide
- * the strip price by tablets per strip.
+ * the strip price by tablets per strip. The result is the ex-GST base run through
+ * chargedUnitPrice() — see that function's doc comment.
  */
 function defaultChargedUnitPrice(product: SaleProductContext, batch: FefoBatch | undefined): number {
   const coherentBatch = batch != null && batch.unitsPerPack != null;
   const unitsPerPack = coherentBatch ? batch.unitsPerPack : product.unitsPerPack;
   const stripPricePaise = coherentBatch ? batch.sellingPricePaise : product.sellingPricePaise;
   const tabletPricePaise = coherentBatch ? batch.unitSellingPricePaise : product.unitSellingPricePaise;
-  if (unitsPerPack == null || unitsPerPack <= 0) return stripPricePaise;
-  if (tabletPricePaise != null) return tabletPricePaise;
-  return Math.round(stripPricePaise / unitsPerPack);
+  if (unitsPerPack == null || unitsPerPack <= 0) return chargedUnitPrice(stripPricePaise, product, batch);
+  if (tabletPricePaise != null) return chargedUnitPrice(tabletPricePaise, product, batch);
+  return chargedUnitPrice(Math.round(stripPricePaise / unitsPerPack), product, batch);
 }
 
 function resolveUnitPrice(line: SaleLineRequest, product: SaleProductContext, batch: FefoBatch | undefined): number {

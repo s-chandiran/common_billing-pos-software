@@ -842,18 +842,12 @@ function buildConfirmItems(items: ConfirmSource[]): ConfirmItemInput[] {
 
     // Strip rows: the sale price that was set is the price of one tablet.
     // Whole-strip price is that tablet price times tablets per strip.
-    // MRP is compared per tablet, not against the strip total.
     const tabletPricePaise = stripToTablet ? (item.unitSellingPricePaise ?? item.saleRatePaise) : null;
     const sellingPricePaise =
       stripToTablet && tabletPricePaise != null ? tabletPricePaise * item.packSize : item.sellingPricePaise;
-    const mrpPerBase = Math.round(item.mrpPaise / item.packSize);
-    const priceToCheck = stripToTablet && tabletPricePaise != null ? tabletPricePaise : sellingPricePaise;
-    if (priceToCheck > mrpPerBase) {
-      throw new DomainError(
-        'VALIDATION_ERROR',
-        `Item ${item.sNo}: selling price cannot exceed MRP per ${item.baseUnit.toLowerCase()}`,
-      );
-    }
+    // sellingPricePaise/tabletPricePaise are ex-GST (docs/domain/gst-on-top-pricing.md) — GST is
+    // added and capped at MRP at sale time (addGstCapped()), so there is no ceiling to enforce
+    // here: a high ex-GST price simply charges at MRP with a thinner margin.
 
     confirmItems.push({
       id: item.id,

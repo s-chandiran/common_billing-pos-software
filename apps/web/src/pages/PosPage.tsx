@@ -24,6 +24,8 @@ import { TooltipButton } from '../components/TooltipButton.js';
 import { TerminalSetupPanel } from '../components/TerminalSetupPanel.js';
 import {
   addProduct,
+  chargedUnitPricePaise,
+  lineStripRatePaise,
   canAddUnit,
   cartLineKey,
   canSelectStripMode,
@@ -39,7 +41,7 @@ import {
   distributeBillDiscount,
   lineDiscountPaise,
   lineGst,
-  lineMrpTotalPaise,
+  lineMrpUnitPaise,
   lineTotalPaise,
   pendingAddQuantity,
   sellableQuantity,
@@ -1148,7 +1150,9 @@ export function PosPage() {
                           >
                             <span className="suggestion-name">{product.name}</span>
                             <span className={outOfStock ? 'suggestion-stock' : 'suggestion-price'}>
-                              {outOfStock ? 'Stock not found' : formatPaise(product.sellingPricePaise)}
+                              {outOfStock
+                                ? 'Stock not found'
+                                : formatPaise(chargedUnitPricePaise(product))}
                             </span>
                           </button>
                         </li>
@@ -1230,13 +1234,16 @@ export function PosPage() {
                       <th>Batch</th>
                       <th>Expiry</th>
                       <th>Unit</th>
-                      <th className="num">Pack</th>
                       <th>Qty</th>
-                      <th className="num">Rate</th>
+                      <th className="num">Strip Rate (excl. GST)</th>
+                      <th className="num">Tablet Rate (excl. GST)</th>
                       <th className="num">MRP</th>
                       <th className="num">Dis%</th>
                       <th className="num">Dis ₹</th>
-                      <th className="num">GST%</th>
+                      <th className="num">CGST %</th>
+                      <th className="num">CGST Amt</th>
+                      <th className="num">SGST %</th>
+                      <th className="num">SGST Amt</th>
                       <th className="num">Amount</th>
                       <th />
                     </tr>
@@ -1292,7 +1299,6 @@ export function PosPage() {
                               'TABLET'
                             )}
                           </td>
-                          <td className="num" data-label="Pack">{line.unitsPerPack ?? '-'}</td>
                           <td data-label="Qty">
                             <div className="qty-controls">
                               <TooltipButton
@@ -1352,8 +1358,13 @@ export function PosPage() {
                               </TooltipButton>
                             </div>
                           </td>
-                          <td className="num" data-label="Rate">{formatPaise(line.unitPricePaise)}</td>
-                          <td className="num" data-label="MRP">{formatPaise(lineMrpTotalPaise(line))}</td>
+                          <td className="num" data-label="Strip Rate">
+                            {formatPaise(lineStripRatePaise(line))}
+                          </td>
+                          <td className="num" data-label="Tablet Rate">
+                            {line.tabletPricePaise != null ? formatPaise(line.tabletPricePaise) : '—'}
+                          </td>
+                          <td className="num" data-label="MRP">{formatPaise(lineMrpUnitPaise(line))}</td>
                           <td data-label="Dis%">
                             <input
                               type="number"
@@ -1387,7 +1398,10 @@ export function PosPage() {
                               }}
                             />
                           </td>
-                          <td className="num" data-label="GST%">{line.gstRatePercent}%</td>
+                          <td className="num" data-label="CGST %">{gst.cgstRatePercent}%</td>
+                          <td className="num" data-label="CGST Amt">{formatPaise(gst.cgstPaise)}</td>
+                          <td className="num" data-label="SGST %">{gst.sgstRatePercent}%</td>
+                          <td className="num" data-label="SGST Amt">{formatPaise(gst.sgstPaise)}</td>
                           <td className="num line-amount" data-label="Amount">{formatPaise(lineTotalPaise(line))}</td>
                           <td data-label="Remove">
                             <TooltipButton

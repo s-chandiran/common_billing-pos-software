@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState, type FormEvent } from 'react';
-import { formatPaise, toPaise } from '@retail-pos/shared-utils';
+import { addGstCapped, formatPaise, toPaise } from '@retail-pos/shared-utils';
 import {
   adjustStock,
   importProducts,
@@ -117,28 +117,28 @@ function batchInvoiceLine(
   return { amountPaise, taxablePaise, cgstPercent, cgstPaise, sgstPercent, sgstPaise, totalPaise };
 }
 
-/** Sales total / Profit / Margin for the live batch preview — same GST-net approach and naming
- *  ("Sales total (incl. GST)" / "Profit" / "Margin") as Purchase Import Review's
- *  lineSalesExGstPaise()/lineProfitPaise()/marginPercent() in purchase-line.ts and
- *  PurchaseImportReviewPage.tsx, reimplemented here against this modal's own batch-row shape
- *  (selling price is whole-strip, quantity is always base-unit/tablet count) rather than that
- *  screen's PurchaseInvoiceItemView. Sale price is GST-inclusive (MRP/Selling price must legally
- *  include tax); purchaseAmountPaise (batchInvoiceLine's amountPaise) is ex-GST, so the sale side is
- *  divided back to ex-GST before comparing — an identical typed Purchase price and Selling price is
- *  therefore always a thin loss, not a break-even, same documented tradeoff as Purchase Review. */
+/** Sales total / Profit / Margin for the live batch preview, under the ex-GST pricing model
+ *  (docs/domain/gst-on-top-pricing.md): `row.sellingPricePaise` is now the ex-GST whole-strip
+ *  price the pharmacist typed, not a GST-inclusive one — GST is added on top via addGstCapped(),
+ *  capped at the batch's own whole-strip MRP, mirroring both the purchase side's own
+ *  Amount-plus-GST shape (batchInvoiceLine()) and Purchase Import Review's
+ *  deriveStripPricing()/lineProfitPaise() (purchase-line.ts). purchaseAmountPaise
+ *  (batchInvoiceLine's ex-GST amountPaise) is compared directly against the ex-GST sales figure —
+ *  no back-division needed any more, since neither side is GST-inclusive. */
 function batchProfitLine(
-  row: { sellingPricePaise: number; unitsPerPack: number | null; quantity: number },
+  row: { sellingPricePaise: number; unitsPerPack: number | null; quantity: number; mrpPaise: number },
   purchaseAmountPaise: number,
   gstRatePercent: number,
 ) {
   const unitsPerPack = row.unitsPerPack && row.unitsPerPack >= 1 ? row.unitsPerPack : 1;
-  const unitSellingPricePaise = Math.round(row.sellingPricePaise / unitsPerPack);
-  const salesTotalPaise = unitSellingPricePaise * row.quantity;
-  const gstFactor = 1 + gstRatePercent / 100;
-  const salesExGstPaise = Math.round(salesTotalPaise / gstFactor);
+  const unitSellingExGstPaise = Math.round(row.sellingPricePaise / unitsPerPack);
+  const unitMrpPaise = Math.round(row.mrpPaise / unitsPerPack);
+  const unitCharge = addGstCapped(unitSellingExGstPaise, gstRatePercent, unitMrpPaise);
+  const salesTotalPaise = unitCharge.chargedPaise * row.quantity;
+  const salesExGstPaise = unitCharge.taxableAmountPaise * row.quantity;
   const profitPaise = salesExGstPaise - purchaseAmountPaise;
   const marginPercent = salesExGstPaise > 0 ? (profitPaise / salesExGstPaise) * 100 : null;
-  return { salesTotalPaise, profitPaise, marginPercent };
+  return { salesTotalPaise, salesExGstPaise, profitPaise, marginPercent, cappedAtMrp: unitCharge.cappedAtMrp };
 }
 
 export function ProductsPage() {
@@ -234,12 +234,10 @@ export function ProductsPage() {
         const unitsPerPack = row.unitsPerPack.trim() ? Math.trunc(Number(row.unitsPerPack)) : null;
         const sellingPricePaise = toPaise(Number(row.sellingPrice));
         // row.mrp is entered/displayed as whole-strip MRP (see toEditBatchRow); convert to the
-        // per-tablet value product_batches.mrp_paise actually stores after validating against
-        // the whole-strip selling price, so both sides of the check are the same unit.
+        // per-tablet value product_batches.mrp_paise actually stores. sellingPricePaise is now the
+        // ex-GST price (docs/domain/gst-on-top-pricing.md) — GST is added and capped at this MRP
+        // at sale time, so there is nothing to reject here even when selling price exceeds MRP.
         const wholePackMrpPaise = toPaise(Number(row.mrp));
-        if (sellingPricePaise > wholePackMrpPaise) {
-          throw new Error(`Batch ${row.batchNumber || original.batchNumber}: selling price cannot exceed MRP`);
-        }
         const mrpPaise = unitsPerPack ? Math.round(wholePackMrpPaise / unitsPerPack) : wholePackMrpPaise;
         const newQuantity = Math.trunc(Number(row.quantity));
         const quantityDelta = newQuantity - original.quantity;
@@ -880,7 +878,7 @@ export function ProductsPage() {
                 </div>
                 <div className="form-row-2">
                   <label>
-                    Default selling price (₹)
+                    Default selling price (₹{editTarget.isPharmacy ? ', excl. GST' : ', incl. GST'})
                     <input
                       type="number"
                       min="0.01"
@@ -896,6 +894,9 @@ export function ProductsPage() {
                   This is the product's catalog default — used when a batch has no price of its own.
                   Each batch below has its own selling price, which is what's actually charged at the
                   counter whenever a batch has one set.
+                  {editTarget.isPharmacy
+                    ? ' Pharmacy products: GST is added and capped at MRP when charged, same as the batch Selling price fields below.'
+                    : ' Retail products have no batches and no MRP cap — this price is charged exactly as entered, GST-inclusive, unchanged.'}
                 </p>
 
                 {editBatchRows.length > 0 ? (
@@ -907,7 +908,12 @@ export function ProductsPage() {
                       const line = batchInvoiceLine({ purchasePricePaise, quantity }, editTarget.gstRatePercent ?? 0);
                       const unitsPerPackNum = row.unitsPerPack.trim() ? Math.trunc(Number(row.unitsPerPack)) : null;
                       const profit = batchProfitLine(
-                        { sellingPricePaise: toPaise(Number(row.sellingPrice) || 0), unitsPerPack: unitsPerPackNum, quantity },
+                        {
+                          sellingPricePaise: toPaise(Number(row.sellingPrice) || 0),
+                          unitsPerPack: unitsPerPackNum,
+                          quantity,
+                          mrpPaise: toPaise(Number(row.mrp) || 0),
+                        },
                         line.amountPaise,
                         editTarget.gstRatePercent ?? 0,
                       );
@@ -966,7 +972,7 @@ export function ProductsPage() {
                           </div>
                           <div className="form-row-2">
                             <label>
-                              Selling price (₹) — this batch, whole strip/pack
+                              Selling price (₹, excl. GST) — this batch, whole strip/pack
                               <input
                                 type="number"
                                 min="0.01"
@@ -1004,7 +1010,7 @@ export function ProductsPage() {
                           </div>
                           <div className="form-row-2">
                             <label>
-                              Unit selling price (₹) — per tablet
+                              Unit selling price (₹, excl. GST) — per tablet
                               <input
                                 type="number"
                                 min="0.01"
@@ -1031,7 +1037,9 @@ export function ProductsPage() {
                           {row.unitsPerPack.trim() ? (
                             <p className="muted">
                               Per tablet is the strip selling price ÷ tablets per strip. Changing tablets per
-                              strip does not change the strip price.
+                              strip does not change the strip price. Both are entered excluding GST — GST is
+                              added and capped at MRP when the customer is charged (see Sale Taxable Amount /
+                              Sales total below).
                             </p>
                           ) : null}
                           {!canAdjustStock ? (
@@ -1069,7 +1077,11 @@ export function ProductsPage() {
                               <dd>{money(line.totalPaise)}</dd>
                             </div>
                             <div>
-                              <dt>Sales total (incl. GST)</dt>
+                              <dt>Sale Taxable Amount</dt>
+                              <dd>{money(profit.salesExGstPaise)}</dd>
+                            </div>
+                            <div>
+                              <dt>Sales total (incl. GST){profit.cappedAtMrp ? ' — capped at MRP' : ''}</dt>
                               <dd>{money(profit.salesTotalPaise)}</dd>
                             </div>
                             <div>

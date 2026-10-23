@@ -329,45 +329,29 @@ export const updateProductSchema = createProductSchema.partial().extend({
   isActive: z.boolean().optional(),
 });
 
-export const createBatchSchema = z
-  .object({
-    batchNumber: z.string().min(1).max(100),
-    expiryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Must be YYYY-MM-DD'),
-    purchasePricePaise: paiseSchema,
-    sellingPricePaise: paiseSchema,
-    mrpPaise: paiseSchema,
-    quantity: z.number().int().nonnegative(),
-  })
-  .refine((data) => data.sellingPricePaise <= data.mrpPaise, {
-    message: 'sellingPricePaise cannot exceed mrpPaise',
-    path: ['sellingPricePaise'],
-  });
+// sellingPricePaise is the ex-GST batch price (docs/domain/gst-on-top-pricing.md) — GST is added
+// and capped at mrpPaise at sale time (addGstCapped()), so these schemas no longer reject a
+// selling price above MRP: a high ex-GST price simply charges at MRP with a thinner margin.
+export const createBatchSchema = z.object({
+  batchNumber: z.string().min(1).max(100),
+  expiryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Must be YYYY-MM-DD'),
+  purchasePricePaise: paiseSchema,
+  sellingPricePaise: paiseSchema,
+  mrpPaise: paiseSchema,
+  quantity: z.number().int().nonnegative(),
+});
 
 /** All fields optional (PATCH semantics), deliberately no `quantity` — quantity only ever
  *  moves through POST /v1/inventory/adjustments (recordStockMovement), never a direct write. */
-export const updateBatchSchema = z
-  .object({
-    batchNumber: z.string().min(1).max(100).optional(),
-    expiryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Must be YYYY-MM-DD').optional(),
-    purchasePricePaise: paiseSchema.optional(),
-    sellingPricePaise: paiseSchema.optional(),
-    mrpPaise: paiseSchema.optional(),
-    unitsPerPack: z.number().int().positive().optional().nullable(),
-    unitSellingPricePaise: paiseSchema.optional().nullable(),
-  })
-  .refine(
-    (data) =>
-      data.sellingPricePaise === undefined ||
-      data.mrpPaise === undefined ||
-      // mrpPaise is stored per base unit (per tablet); sellingPricePaise is whole strip/pack, so
-      // scale mrpPaise up by unitsPerPack before comparing — otherwise a strip's selling price
-      // always looks like it exceeds the per-tablet MRP.
-      data.sellingPricePaise <= data.mrpPaise * (data.unitsPerPack ?? 1),
-    {
-      message: 'sellingPricePaise cannot exceed mrpPaise',
-      path: ['sellingPricePaise'],
-    },
-  );
+export const updateBatchSchema = z.object({
+  batchNumber: z.string().min(1).max(100).optional(),
+  expiryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Must be YYYY-MM-DD').optional(),
+  purchasePricePaise: paiseSchema.optional(),
+  sellingPricePaise: paiseSchema.optional(),
+  mrpPaise: paiseSchema.optional(),
+  unitsPerPack: z.number().int().positive().optional().nullable(),
+  unitSellingPricePaise: paiseSchema.optional().nullable(),
+});
 
 export const openingStockSchema = z.object({
   productId: uuidSchema,
@@ -551,13 +535,9 @@ export const updatePurchaseInvoiceItemSchema = z
         path: ['productId'],
       });
     }
-    if (item.sellingPricePaise != null && item.sellingPricePaise > item.mrpPaise) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'sellingPricePaise cannot exceed mrpPaise',
-        path: ['sellingPricePaise'],
-      });
-    }
+    // sellingPricePaise is the ex-GST Sale Rate (docs/domain/gst-on-top-pricing.md) — GST is
+    // added and capped at mrpPaise at sale time (addGstCapped()), so it is no longer rejected
+    // for exceeding MRP here: a high ex-GST price simply charges at MRP with a thinner margin.
   });
 
 export const updatePurchaseInvoiceItemsSchema = z.object({

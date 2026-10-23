@@ -124,24 +124,40 @@ Both import endpoints return a `ProductImportSummary`
     is free text shown on the catalog list (e.g. `"10 TAB"`) — it is *not* the numeric
     tablets-per-strip value that drives Strip Qty/POS strip pricing, and changing it does not affect
     any batch's strip math. It commonly shows the same number as a batch's own **"Units per pack"**
-    field below (e.g. both read `10`); they are two independent fields that typically agree because
-    they were set from the same import, not one field shown twice — **Units per pack** is the one
-    that actually drives strip/tablet pricing math. (An explanatory helper line under the field was
-    tried and then removed at the user's request — this is a single-item edit modal, not a place that
-    needs inline teaching text.)
+    field below (e.g. both read `10`); they are two independently stored fields that typically agree
+    because they were set from the same import, not one field shown twice — **Units per pack** is the
+    one that actually drives strip/tablet pricing math. Editing Pack label itself never touches Units
+    per pack. Saving a batch with a *changed* Units per pack goes the other direction, though: the
+    PATCH handler re-derives Pack label's leading number from the new count (see "Pack label is also
+    synced" below), so the two stay visually in step after a batch edit instead of only agreeing by
+    coincidence. (An explanatory helper line under the field was tried and then removed at the user's
+    request — this is a single-item edit modal, not a place that needs inline teaching text.)
     **Default selling price** (`products.selling_price_paise`, label changed from the earlier plain
     "Selling price" to stop it reading as a duplicate of each batch's own field below it — a short
-    helper line under the field says so) is a genuinely separate stored value from each batch's
-    selling price, with no sync between them (`CatalogRepository` runs two independent `UPDATE`
-    statements — see migration `035`'s own comment that nothing in the schema distinguishes them). It
-    is the retail product's only price (retail products have no batches), and for a pharmacy product
-    it's the **fallback** `build-sale-commit.ts` charges when the FEFO-allocated batch isn't
+    helper line under the field says so) is a genuinely separate stored row from each batch's own
+    selling price, but it is **one-way kept in sync from whichever batch you last saved**: `PATCH
+    .../batches/:batchId` ([catalog.routes.ts:340](../../apps/local-server/src/routes/catalog.routes.ts:340))
+    writes the batch row, then — when the save changed that batch's Selling price or Units per pack —
+    also calls `updateProduct()` with the same resolved `sellingPricePaise` /`unitsPerPack` /
+    `unitSellingPricePaise`, mirroring the sync `purchases.repository.ts confirm()` already does for a
+    `MATCHED` import line, so the catalog list's **Price** column (bound to this same product-level
+    field) never goes stale the moment a batch is edited. Editing **Default selling price** directly
+    (with no batch change) still writes only the product row, same as before. If a product has
+    multiple batches, saving a non-"primary" one still overwrites the catalog-level default with
+    *that* batch's price — same accepted tradeoff the import-confirm sync already has. The field
+    remains the retail product's only price (retail products have no batches), and for a pharmacy
+    product it's the **fallback** `build-sale-commit.ts` charges when the FEFO-allocated batch isn't
     "coherent" (missing `unitsPerPack`/`unitSellingPricePaise` — see the coherent-set rule in
-    `docs/BUSINESS_RULES.md`); when the batch *is* coherent, POS charges the batch's own price
-    instead and this field is not used for that sale. This field was deliberately kept editable (not
-    made read-only) — it is the *only* place in the web app besides the Add-product flow that writes
-    `products.selling_price_paise`, so a wrong fallback/retail price would otherwise be
-    uncorrectable.
+    `docs/BUSINESS_RULES.md`); when the batch *is* coherent, POS charges the batch's own price instead
+    and this field is not used for that sale.
+    **Pack label is also synced, but only its leading number.** When a batch save changes Units per
+    pack, the same PATCH handler derives a new `products.pack_size` via
+    `deriveUpdatedPackLabel(existingPackSize, newUnitsPerPack)` — it swaps only the leading numeral in
+    the existing label (`"10 TABLET"` + `15` → `"15 TABLET"`), keeping whatever unit word was already
+    there; a label with no leading number is left untouched, and no label (`null`) stays `null`. This
+    exists so the Pack label shown on the catalog list doesn't visibly disagree with the strip count
+    you just changed — it does **not** make Pack label and Units per pack the same field: Pack label
+    is still free text with no effect on any strip/tablet math, it just now tracks the number.
   - **Batches section** — one card per batch (hidden entirely when the product has no batches, no
     empty placeholder shown), each with: Batch number, Expiry date, Purchase price ₹, MRP ₹ (whole
     strip/pack), **Selling price ₹ — this batch, whole strip/pack** (label changed the same way, to
@@ -181,16 +197,24 @@ Both import endpoints return a `ProductImportSummary`
     reflected the saved batch, so nothing updated while the modal was open; editing Units per pack
     alone correctly leaves this preview unchanged, since Amount/Total are purchase price × quantity
     and don't depend on strip grouping.
-  - **The same live preview also shows Sales total (incl. GST) / Profit / Margin**, via
-    `batchProfitLine()` — added so changing a batch's Selling price or Units per pack shows its
-    profit impact immediately, without saving first. Reuses the identical GST-net approach and naming
-    Purchase Import Review already uses (`lineSalesExGstPaise()`/`lineProfitPaise()`/`marginPercent()`
-    in `purchase-line.ts`/`PurchaseImportReviewPage.tsx`): Selling price is GST-inclusive (MRP and
-    Selling price must legally include tax), so Sales total is divided by `1 + gstRatePercent/100` to
-    an ex-GST figure before subtracting the already-ex-GST Purchase `Amount` from the same preview row
-    — Profit is that difference, Margin is `Profit ÷ ex-GST sales × 100`. Same accepted tradeoff as
-    Purchase Import Review: an identical typed Purchase price and Selling price is therefore always a
-    thin loss, not an exact break-even. Margin shows `—` when ex-GST sales is zero.
+  - **The same live preview also shows Sale Taxable Amount / Sales total (incl. GST) / Profit /
+    Margin**, via `batchProfitLine()` — added so changing a batch's Selling price or Units per pack
+    shows its profit impact immediately, without saving first. Reuses the identical GST-net approach
+    and naming Purchase Import Review already uses (`lineSalesExGstPaise()`/`lineProfitPaise()`/
+    `marginPercent()` in `purchase-line.ts`/`PurchaseImportReviewPage.tsx`): Selling price is
+    GST-inclusive (MRP and Selling price must legally include tax), so Sales total is divided by
+    `1 + gstRatePercent/100` to an ex-GST figure — shown as its own **Sale Taxable Amount** row,
+    positioned right after the purchase block's `Total` and before `Sales total (incl. GST)`, mirroring
+    the purchase side's own Amount → Taxable Amount pairing — before subtracting the already-ex-GST
+    Purchase `Amount` from the same preview row — Profit is that difference, Margin is
+    `Profit ÷ ex-GST sales × 100`. Same accepted tradeoff as Purchase Import Review: an identical
+    typed Purchase price and Selling price is therefore always a thin loss, not an exact break-even.
+    Margin shows `—` when ex-GST sales is zero. The purchase side (`batchInvoiceLine()`) and the sale
+    side (`batchProfitLine()`) are computed independently off different base amounts, but both read
+    the same single `gstRatePercent` stored on the product (`editTarget.gstRatePercent`) — split
+    50/50 into CGST/SGST on the purchase side, used as one combined GST factor on the sale side. There
+    is no separate purchase-GST% vs sale-GST% anywhere in this screen or the schema; GST rate is a
+    property of the product (HSN/category), not of which side of the transaction is being shown.
   - **Fixed bug: editing Selling price or Units per pack into loss-making territory blanked the
     entire page, not just the modal.** `money()` (this file's local formatter) calls
     `formatPaise()`/`validatePaise()` (`packages/shared-utils`), which **throw** on a negative paise

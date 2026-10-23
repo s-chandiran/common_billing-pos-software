@@ -131,13 +131,38 @@ table scrolls internally, so the checkout panel is never pushed off screen by a 
 - Status line (green) and error line (red) sit under the bar.
 
 **Cart table** (`.cart-table`) — header with live item count and **Clear**; columns
-`# | Product | Batch | Expiry | Unit | Pack | Qty (input + stepper) | Rate | MRP | Dis% | Dis ₹ | GST% | Amount | ✕`.
-Batch/Expiry moved out of a Medicine-column subtitle into their own columns; GST% is a plain,
-read-only column (per-line CGST/SGST are still in each row's `title` tooltip, not repeated here).
-**Rate is also read-only** — it is never an editable per-line price override; the server
-independently re-derives and validates the charged price (`resolveUnitPrice()` in
-`build-sale-commit.ts`) and rejects anything else, so an editable Rate field would either be
-cosmetic-only or reopen that anti-tampering guard — see BUSINESS_RULES.md § strip/tablet pricing.
+`# | Product | Batch | Expiry | Unit | Qty (input + stepper) | Strip Rate | Tablet Rate | MRP |
+Dis% | Dis ₹ | CGST % | CGST Amt | SGST % | SGST Amt | Amount | ✕`.
+Batch/Expiry moved out of a Medicine-column subtitle into their own columns. The old **Pack**
+column (tablets-per-strip count) was dropped once Strip Rate/Tablet Rate shipped, as redundant.
+**Strip Rate / Tablet Rate / CGST %/Amt / SGST %/Amt are all plain, read-only columns**, matching
+column-for-column the breakdown this app's own printed A4 invoice already shows per item
+(`invoice-pdf.ts`/`invoice-html.ts`) — added so the same CGST/SGST split is visible on-screen
+before Charge, not only after printing; the row's `title` tooltip still carries the same numbers
+for a quick hover-over. **Strip Rate** is `line.stripPricePaise` (falling back to
+`line.unitPricePaise` only when the product has no strip pricing at all, i.e. `stripPricePaise` is
+`null`) — the real whole-strip/pack price, constant regardless of which unit mode is toggled.
+**Fixed bug**: this column briefly rendered `line.unitPricePaise` directly, which `CartLine`
+documents as the **per-tablet** effective price, not the strip price — so Strip Rate and Tablet
+Rate showed the identical number for every strip-priced product until this was corrected.
+**Tablet Rate** is `line.tabletPricePaise` directly (always the per-tablet price regardless of
+toggle, `—` when the product has no strip pricing). Neither is editable — the server independently
+re-derives and validates the charged price (`resolveUnitPrice()` in `build-sale-commit.ts`) and
+rejects anything else, so an editable Rate field would either be cosmetic-only or reopen that
+anti-tampering guard — see BUSINESS_RULES.md § strip/tablet pricing.
+**MRP is a constant per-pack reference figure, not a running total** — `lineMrpUnitPaise()`
+(`cart.ts`) returns the whole-strip MRP (`mrpPaise × unitsPerPack`) for a strip-priced product, or
+the flat per-unit MRP otherwise, and does **not** multiply by `quantity`, unlike the older
+`lineMrpTotalPaise()` (still in `cart.ts`, unused by this screen, kept in case another caller wants
+the scaling total — check before removing it). This matches how MRP is always shown as a flat
+per-item figure on a real printed pharmacy invoice, never multiplied by quantity, and fixes a
+reported bug where MRP visibly grew every time more of the same strip was added to the cart.
+**Explicitly out of scope**: Strip Rate/Tablet Rate do **not** become ex-GST figures with GST added
+on top to reach Amount — confirmed with the pharmacy that at least one real batch here is priced at
+Selling price ≈ MRP (near-zero discount margin), so adding GST on top for it would push the charged
+total above MRP, a Legal Metrology violation. `Amount`/`Total` stay exactly as computed today
+(GST-inclusive, `splitGst()` only decomposes it for display) unless batches are deliberately
+re-priced with real discount margin and this is revisited as its own larger change.
 **Dis%** and **Dis ₹** are two views of the same line-level discount (`CartLine.discountPercent` in
 [cart.ts](../../apps/web/src/lib/cart.ts)) — editing either field recomputes the other against the
 line's gross (`unitPricePaise × quantity`); **Amount** is always net of this discount. The −, +

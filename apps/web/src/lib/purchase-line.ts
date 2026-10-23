@@ -1,3 +1,4 @@
+import { addGstCapped } from '@retail-pos/shared-utils';
 import type { PurchaseInvoiceItemView } from '../api/pos-api.js';
 
 /** Pure money helpers for one Purchase Review line. All values are integer paise.
@@ -12,78 +13,98 @@ export function isStripTabletRow(item: { purchaseUnit: string | null; baseUnit: 
 export type SaleRateUnit = 'STRIP' | 'TABLET';
 
 /** Derives the per-tablet and whole-strip selling price from a strip/tablet row's Sale Rate,
- *  given which unit that rate was quoted in. MRP is a hard ceiling on the derived strip price. */
+ *  given which unit that rate was quoted in. Both are stored ex-GST
+ *  (docs/domain/gst-on-top-pricing.md) — GST is added and capped at MRP at sale time, not here, so
+ *  the derived strip price is no longer clamped against MRP; see lineSalesPaise()/
+ *  lineSalesExGstPaise() for the GST-added, MRP-capped preview figures. */
 export function deriveStripPricing(
-  item: Pick<PurchaseInvoiceItemView, 'saleRatePaise' | 'packSize' | 'mrpPaise'>,
+  item: Pick<PurchaseInvoiceItemView, 'saleRatePaise' | 'packSize'>,
   rateUnit: SaleRateUnit,
 ): { unitSellingPricePaise: number; sellingPricePaise: number } {
   const tabletPaise =
     rateUnit === 'STRIP' && item.packSize ? Math.round(item.saleRatePaise / item.packSize) : item.saleRatePaise;
   const stripPaise = item.packSize ? tabletPaise * item.packSize : tabletPaise;
-  const cappedStripPaise = item.mrpPaise != null ? Math.min(stripPaise, item.mrpPaise) : stripPaise;
-  return { unitSellingPricePaise: tabletPaise, sellingPricePaise: cappedStripPaise };
+  return { unitSellingPricePaise: tabletPaise, sellingPricePaise: stripPaise };
 }
 
-/** What this line would sell for at the sale rate on the row, as a whole-strip-equivalent preview
- *  (never sent to the API). Strip rows use `sellingPricePaise` — the already MRP-capped whole-strip
- *  price `editReviewField()` keeps in sync with Sale Rate/Tablet Price/pack size/the Sale-Rate-unit
- *  toggle — times quantity. Other rows use the sale rate times quantity.
- *
- *  This deliberately does NOT round-trip through the per-tablet price (`unitSellingPricePaise ×
- *  quantity × packSize`): that loses up to `packSize − 1` paise per strip to rounding whenever the
- *  typed per-strip Sale Rate doesn't divide evenly by `packSize` (e.g. ₹39.33/strip, 10 tablets:
- *  round(3933/10)=393, and 393×10=3930 ≠ 3933 — a 3-paise-per-strip gap that, left in, makes a
- *  genuinely break-even row (Purchase Cost == Sale Rate) show a small nonzero Profit/Margin
- *  instead of exactly ₹0/0%). If the pharmacy actually sells loose tablets at the rounded
- *  per-tablet price, realized revenue can differ from this preview by a paisa or two per strip —
- *  acceptable, since this screen's totals are a preview, never sent to the server, and are
- *  unrelated to the real sale-time pricing resolved independently in build-sale-commit.ts. */
-export function lineSalesPaise(
-  item: Pick<
-    PurchaseInvoiceItemView,
-    'purchaseUnit' | 'baseUnit' | 'packSize' | 'sellingPricePaise' | 'saleRatePaise' | 'quantity'
-  >,
-): number | null {
-  if (isStripTabletRow(item)) {
-    if (item.packSize == null || item.packSize <= 0 || item.sellingPricePaise == null) return null;
-    return item.sellingPricePaise * item.quantity;
-  }
-  return item.saleRatePaise * item.quantity;
+/** Combined GST% for this line — CGST+SGST (intrastate) or IGST (interstate), never both on the
+ *  same row (the per-row Tax Type toggle zeroes out whichever side isn't in use), so summing all
+ *  three is always safe. There is no separate "sale-side" GST rate anywhere in this schema: under
+ *  GST law the rate is set by the product's HSN/category, identical whether bought or sold. */
+export function totalGstRatePercent(
+  item: Pick<PurchaseInvoiceItemView, 'cgstPercent' | 'sgstPercent'> & { igstPercent?: number },
+): number {
+  return item.cgstPercent + item.sgstPercent + (item.igstPercent ?? 0);
 }
 
-/** Tax multiplier for this line's recorded GST% (e.g. 5% combined → 1.05). There is no
- *  separate "sale-side" GST rate anywhere in this schema, and none is needed: under GST law the
- *  rate is set by the product's HSN/category, identical whether this product is being bought or
- *  sold — so the same rate the invoice already carries for the purchase side also applies to the
- *  sale side. A row carries either CGST+SGST (intrastate) or IGST (interstate), never both, so
- *  summing all three is safe — exactly one side of the pair is non-zero on any given row. */
+/** Tax multiplier for this line's recorded GST% (e.g. 5% combined → 1.05). Kept for callers that
+ *  want the factor directly; see totalGstRatePercent() for the underlying rate sum. */
 export function gstFactor(
   item: Pick<PurchaseInvoiceItemView, 'cgstPercent' | 'sgstPercent'> & { igstPercent?: number },
 ): number {
-  return 1 + (item.cgstPercent + item.sgstPercent + (item.igstPercent ?? 0)) / 100;
+  return 1 + totalGstRatePercent(item) / 100;
 }
 
-/** `lineSalesPaise()`'s GST-inclusive figure with the line's own GST% divided back out — Sale Rate
- *  and MRP are GST-inclusive shelf prices (MRP must legally include all taxes), so this is what the
- *  pharmacy actually keeps before GST is remitted, the correct basis for comparing against the
- *  ex-GST purchase side. */
+/** What this line would charge the customer at the sale rate on the row — GST added on top of the
+ *  row's ex-GST Sale Rate/Tablet Price, capped at MRP (docs/domain/gst-on-top-pricing.md). Never
+ *  sent to the API — this screen is a preview; the authoritative sale-time computation lives in
+ *  build-sale-commit.ts, independently. Strip rows use `sellingPricePaise` — the whole-strip ex-GST
+ *  price `editReviewField()` keeps in sync with Sale Rate/Tablet Price/pack size/the
+ *  Sale-Rate-unit toggle — times quantity; other rows use the ex-GST sale rate times quantity. */
+export function lineSalesPaise(
+  item: Pick<
+    PurchaseInvoiceItemView,
+    | 'purchaseUnit'
+    | 'baseUnit'
+    | 'packSize'
+    | 'sellingPricePaise'
+    | 'saleRatePaise'
+    | 'quantity'
+    | 'mrpPaise'
+    | 'cgstPercent'
+    | 'sgstPercent'
+  > & { igstPercent?: number },
+): number | null {
+  const rate = totalGstRatePercent(item);
+  if (isStripTabletRow(item)) {
+    if (item.packSize == null || item.packSize <= 0 || item.sellingPricePaise == null) return null;
+    return addGstCapped(item.sellingPricePaise, rate, item.mrpPaise).chargedPaise * item.quantity;
+  }
+  return addGstCapped(item.saleRatePaise, rate, item.mrpPaise).chargedPaise * item.quantity;
+}
+
+/** The ex-GST taxable portion of lineSalesPaise() — what the pharmacy actually keeps before GST is
+ *  remitted, the correct basis for comparing against the ex-GST purchase side. Equal to the raw
+ *  stored Sale Rate/Tablet Price × quantity, *unless* the MRP cap bound (see addGstCapped()), in
+ *  which case the taxable portion shrinks along with the charged total. */
 export function lineSalesExGstPaise(
   item: Pick<
     PurchaseInvoiceItemView,
-    'purchaseUnit' | 'baseUnit' | 'packSize' | 'sellingPricePaise' | 'saleRatePaise' | 'quantity' | 'cgstPercent' | 'sgstPercent'
-  >,
+    | 'purchaseUnit'
+    | 'baseUnit'
+    | 'packSize'
+    | 'sellingPricePaise'
+    | 'saleRatePaise'
+    | 'quantity'
+    | 'mrpPaise'
+    | 'cgstPercent'
+    | 'sgstPercent'
+  > & { igstPercent?: number },
 ): number | null {
-  const inclusive = lineSalesPaise(item);
-  if (inclusive == null) return null;
-  return Math.round(inclusive / gstFactor(item));
+  const rate = totalGstRatePercent(item);
+  if (isStripTabletRow(item)) {
+    if (item.packSize == null || item.packSize <= 0 || item.sellingPricePaise == null) return null;
+    return addGstCapped(item.sellingPricePaise, rate, item.mrpPaise).taxableAmountPaise * item.quantity;
+  }
+  return addGstCapped(item.saleRatePaise, rate, item.mrpPaise).taxableAmountPaise * item.quantity;
 }
 
 /** Sale proceeds minus the purchase amount, both ex-GST — a true comparison for a GST-registered
  *  business, since GST collected from the customer is a liability owed to the government (not
- *  profit), typically offset against GST paid on purchases via Input Tax Credit. `lineSalesPaise()`
- *  is GST-inclusive (Sale Rate/MRP are shelf prices, tax already in), so it must be converted to
- *  ex-GST (`lineSalesExGstPaise()`) before subtracting the purchase side's `amountPaise` (quantity ×
- *  purchaseCostPaise, before CGST/SGST — never `totalPaise`, the GST-inclusive purchase total). */
+ *  profit), typically offset against GST paid on purchases via Input Tax Credit. Uses
+ *  `lineSalesExGstPaise()` (the ex-GST taxable portion, already excluding any MRP-cap effect)
+ *  minus the purchase side's `amountPaise` (quantity × purchaseCostPaise, before CGST/SGST — never
+ *  `totalPaise`, the GST-inclusive purchase total). */
 export function lineProfitPaise(
   item: Pick<
     PurchaseInvoiceItemView,
@@ -94,9 +115,10 @@ export function lineProfitPaise(
     | 'saleRatePaise'
     | 'quantity'
     | 'amountPaise'
+    | 'mrpPaise'
     | 'cgstPercent'
     | 'sgstPercent'
-  >,
+  > & { igstPercent?: number },
 ): number | null {
   const salesExGst = lineSalesExGstPaise(item);
   if (salesExGst == null) return null;
@@ -134,7 +156,9 @@ export function rowFieldIssues(
     | 'purchaseCostPaise'
     | 'saleRatePaise'
     | 'mrpPaise'
-  >,
+    | 'cgstPercent'
+    | 'sgstPercent'
+  > & { igstPercent?: number },
   saleRateUnit: SaleRateUnit,
   today: Date = new Date(),
 ): Partial<Record<IssueField, FieldIssue>> {
@@ -179,11 +203,13 @@ export function rowFieldIssues(
   }
   if (item.mrpPaise > 0) {
     // MRP is per strip on a strip row, so compare the whole-strip price, whichever unit the rate
-    // was quoted in. The page already caps the stored strip price at MRP; this only explains it.
+    // was quoted in. The ex-GST rate itself is never capped any more (docs/domain/gst-on-top-
+    // pricing.md) — only the charged (ex-GST + GST) amount is, at sale time — so the warning
+    // checks addGstCapped()'s own cappedAtMrp flag rather than comparing the raw rate to MRP.
     const stripPaise =
       strip && saleRateUnit === 'TABLET' ? item.saleRatePaise * (item.packSize ?? 1) : item.saleRatePaise;
-    if (stripPaise > item.mrpPaise) {
-      issues.saleRate = { level: 'warn', message: 'Above MRP — will be capped at MRP' };
+    if (addGstCapped(stripPaise, totalGstRatePercent(item), item.mrpPaise).cappedAtMrp) {
+      issues.saleRate = { level: 'warn', message: 'Above MRP after GST — will be capped at MRP' };
     }
   }
   return issues;

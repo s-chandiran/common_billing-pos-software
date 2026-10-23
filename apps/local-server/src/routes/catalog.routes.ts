@@ -25,6 +25,18 @@ import {
   requireShopId,
 } from '../shared/middleware/auth.middleware.js';
 
+// "10 TABLET" -> unitsPerPack=15 -> "15 TABLET". Keeps whatever unit word the pharmacy already
+// typed (TAB, TABLET, ML, CAP, ...) and only swaps the leading count, so changing a batch's
+// Units per pack keeps the catalog's Pack label text in step instead of going stale. A label with
+// no leading number, or no label at all, is left to the existing fallback below the call site.
+function deriveUpdatedPackLabel(existingPackSize: string | null, unitsPerPack: number): string | null {
+  if (!existingPackSize) return null;
+  const match = existingPackSize.match(/^(\d+(?:\.\d+)?)\s*(.*)$/);
+  if (!match) return existingPackSize;
+  const [, , unitWord] = match;
+  return unitWord ? `${unitsPerPack} ${unitWord}` : String(unitsPerPack);
+}
+
 function mapDomainError(err: unknown): never {
   if (err instanceof DomainError) throw err;
   // Mirrors purchases.routes.ts's mapDomainError: a repository throwing a plain Error with one
@@ -344,7 +356,7 @@ export async function registerCatalogRoutes(
       const { productId, batchId } = request.params as { productId: string; batchId: string };
       const body = updateBatchSchema.parse(request.body);
 
-      await catalogService.getProduct(shopId(request), productId);
+      const product = await catalogService.getProduct(shopId(request), productId);
 
       try {
         const existing = await catalogRepo.findBatch(batchId);
@@ -358,38 +370,63 @@ export async function registerCatalogRoutes(
           body.unitsPerPack !== undefined ? body.unitsPerPack : existing.unitsPerPack;
 
         const resolvedSellingPrice = body.sellingPricePaise ?? existing.sellingPricePaise;
-        const resolvedMrp = body.mrpPaise ?? existing.mrpPaise;
-        // mrp_paise is stored per base unit (per tablet); sellingPricePaise is whole strip/pack —
-        // scale the MRP up by units-per-pack before comparing, same reasoning as updateBatchSchema.
-        if (resolvedSellingPrice > resolvedMrp * (resolvedUnitsPerPack ?? 1)) {
-          throw new DomainError('VALIDATION_ERROR', 'sellingPricePaise cannot exceed mrpPaise');
-        }
+        // sellingPricePaise is the ex-GST batch price (docs/domain/gst-on-top-pricing.md) — GST is
+        // added and capped at MRP at sale time (addGstCapped()), so there is no ceiling to enforce
+        // here: a high ex-GST price simply charges at MRP with a thinner margin.
 
         const resolvedUnitSellingPrice =
           resolvedUnitsPerPack == null || resolvedUnitsPerPack < 1
             ? null
             : Math.round(resolvedSellingPrice / resolvedUnitsPerPack);
 
-        const batch = await catalogRepo.updateBatch(
-          shopId(request),
-          productId,
-          batchId,
-          {
-            ...(body.batchNumber !== undefined ? { batchNumber: body.batchNumber } : {}),
-            ...(body.expiryDate !== undefined ? { expiryDate: body.expiryDate } : {}),
-            ...(body.purchasePricePaise !== undefined
-              ? { purchasePricePaise: body.purchasePricePaise }
-              : {}),
-            ...(body.sellingPricePaise !== undefined
-              ? { sellingPricePaise: body.sellingPricePaise }
-              : {}),
-            ...(body.mrpPaise !== undefined ? { mrpPaise: body.mrpPaise } : {}),
-            unitsPerPack: resolvedUnitsPerPack,
-            unitSellingPricePaise: resolvedUnitSellingPrice,
-          },
-          new Date().toISOString(),
-        );
+        const updatedAt = new Date().toISOString();
+        const batchPatch = {
+          ...(body.batchNumber !== undefined ? { batchNumber: body.batchNumber } : {}),
+          ...(body.expiryDate !== undefined ? { expiryDate: body.expiryDate } : {}),
+          ...(body.purchasePricePaise !== undefined
+            ? { purchasePricePaise: body.purchasePricePaise }
+            : {}),
+          ...(body.sellingPricePaise !== undefined
+            ? { sellingPricePaise: body.sellingPricePaise }
+            : {}),
+          ...(body.mrpPaise !== undefined ? { mrpPaise: body.mrpPaise } : {}),
+          unitsPerPack: resolvedUnitsPerPack,
+          unitSellingPricePaise: resolvedUnitSellingPrice,
+        };
+        // Mirror this batch's pricing onto the product row, same as purchases.repository.ts
+        // confirm() already does for a MATCHED import line — otherwise the catalog list's
+        // Price column (bound to products.selling_price_paise) goes stale the moment a batch
+        // is edited directly from this screen. Both writes share one transaction.
+        const batch =
+          body.sellingPricePaise !== undefined || body.unitsPerPack !== undefined
+            ? await catalogRepo.updateBatchAndMirrorProduct(
+                shopId(request),
+                productId,
+                batchId,
+                batchPatch,
+                {
+                  sellingPricePaise: resolvedSellingPrice,
+                  unitsPerPack: resolvedUnitsPerPack,
+                  unitSellingPricePaise: resolvedUnitSellingPrice,
+                  // Pack label is free text (e.g. "10 TABLET"), not read from unitsPerPack — but
+                  // leaving its number stale right after the reviewer just changed the real count
+                  // reads as "didn't save" on the Products screen. Only touch it when units-per-pack
+                  // itself changed, and only swap the leading number.
+                  ...(body.unitsPerPack !== undefined && resolvedUnitsPerPack != null
+                    ? { packSize: deriveUpdatedPackLabel(product.packSize, resolvedUnitsPerPack) }
+                    : {}),
+                },
+                updatedAt,
+              )
+            : await catalogRepo.updateBatch(
+                shopId(request),
+                productId,
+                batchId,
+                batchPatch,
+                updatedAt,
+              );
         if (!batch) throw new DomainError('NOT_FOUND', 'Batch not found');
+
         reply.send({ success: true, data: batch, requestId: request.id });
       } catch (err) {
         mapDomainError(err);

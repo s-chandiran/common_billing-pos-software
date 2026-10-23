@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   addProduct,
   canAddUnit,
+  chargedUnitPricePaise,
+  lineStripRatePaise,
   cartGstTotals,
   cartNetTotalPaise,
   cartTotalPaise,
@@ -101,6 +103,51 @@ describe('cart', () => {
 
     const backToStrip = setUnitMode(asTablet, 'p12', 'STRIP');
     expect(backToStrip.lines[0]?.unitPricePaise).toBe(49);
+  });
+
+  it('charges the per-tablet price plus GST, not the whole strip capped at one tablet MRP', () => {
+    // ₹30 ex-GST strip, 20 tablets, ₹2.65 per-tablet MRP, 5% GST.
+    // Dividing first: ₹1.50 + GST = ₹1.58, still under ₹2.65. Capping the ₹30 strip
+    // against ₹2.65 is the bug the search dropdown used to show.
+    const product = {
+      id: 'swasace',
+      name: 'SWASACE P',
+      sellingPricePaise: 3000,
+      unitsPerPack: 20,
+      gstRatePercent: 5,
+      mrpPaise: 265,
+      isPharmacy: true,
+    };
+    expect(chargedUnitPricePaise(product)).toBe(158);
+    const line = addProduct(createCart(), product).lines[0];
+    expect(line?.unitPricePaise).toBe(158);
+    expect(lineStripRatePaise(line!)).toBe(3000);
+  });
+
+  it('shows the ex-GST unit price as Strip Rate when the product has no strip', () => {
+    const line = addProduct(createCart(), {
+      id: 'loose',
+      name: 'Loose',
+      sellingPricePaise: 500,
+      gstRatePercent: 12,
+      mrpPaise: 600,
+      isPharmacy: true,
+    }).lines[0]!;
+    expect(line.unitPricePaise).toBe(560);
+    expect(line.stripPricePaise).toBeNull();
+    expect(lineStripRatePaise(line)).toBe(500);
+  });
+
+  it('leaves a retail price unchanged', () => {
+    expect(
+      chargedUnitPricePaise({
+        id: 'soap',
+        name: 'Soap',
+        sellingPricePaise: 5000,
+        gstRatePercent: 18,
+        isPharmacy: false,
+      }),
+    ).toBe(5000);
   });
 });
 
