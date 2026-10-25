@@ -226,7 +226,8 @@ export function buildSaleCommit(
   const taxPaise = items.reduce((sum, item) => sum + item.cgstPaise + item.sgstPaise, 0);
   const mrpTotalPaise = items.reduce((sum, item) => sum + item.mrpPaise, 0);
   const totalPaise = subtotalPaise;
-  validatePayments(request.payments, totalPaise);
+  const storeCreditAppliedPaise = request.storeCreditAppliedPaise ?? 0;
+  validatePayments(request.payments, totalPaise, storeCreditAppliedPaise, request.customerId ?? null);
 
   return {
     saleId: ids.saleId,
@@ -250,6 +251,7 @@ export function buildSaleCommit(
     discountPaise,
     totalPaise,
     mrpTotalPaise,
+    storeCreditAppliedPaise,
     items,
     payments: request.payments,
     movements,
@@ -399,15 +401,28 @@ function applyLineDiscount(items: SaleCommitItem[], discountPaise: number): void
   }
 }
 
+/** Store credit is a pure payment-method substitute (docs/domain/customer-store-credit.md
+ *  R5): it covers part of `totalPaise` alongside `payments`, never reduces the taxable
+ *  amount computed above. The balance itself is checked and decremented in the repository,
+ *  under the same lock as the sale insert — this only validates the arithmetic and that a
+ *  customer is attached whenever any credit is applied. */
 function validatePayments(
   payments: CreateSaleRequest['payments'],
   totalPaise: number,
+  storeCreditAppliedPaise: number,
+  customerId: string | null,
 ): void {
+  if (storeCreditAppliedPaise < 0) {
+    throw new DomainError('VALIDATION_ERROR', 'Store credit applied cannot be negative');
+  }
+  if (storeCreditAppliedPaise > 0 && !customerId) {
+    throw new DomainError('VALIDATION_ERROR', 'Store credit requires a customer');
+  }
   const paid = payments.reduce((sum, p) => sum + p.amountPaise, 0);
-  if (paid !== totalPaise) {
+  if (paid + storeCreditAppliedPaise !== totalPaise) {
     throw new DomainError(
       'VALIDATION_ERROR',
-      `Payment total (${paid}) must equal sale total (${totalPaise})`,
+      `Payment total plus store credit (${paid + storeCreditAppliedPaise}) must equal sale total (${totalPaise})`,
     );
   }
 }

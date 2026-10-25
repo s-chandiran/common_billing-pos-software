@@ -12,6 +12,8 @@ export interface PharmacyImportLine {
   freeQuantity?: number;
   hsnCode?: string;
   packSize?: string;
+  /** Tablets per strip. Omit for a product that is not strip-priced. */
+  unitsPerPack?: number;
   gstRatePercent?: number;
 }
 
@@ -34,6 +36,7 @@ function asLine(raw: Record<string, unknown>, index: number): PharmacyImportLine
   const gstRaw = raw.gstRatePercent ?? raw.gst ?? raw.gstPercent;
   const hsnCode = optionalString(raw.hsnCode ?? raw.hsn);
   const packSize = optionalString(raw.packSize ?? raw.pack);
+  const unitsRaw = raw.unitsPerPack;
 
   if (!name) throw new Error(`Line ${index + 1}: name is required`);
   if (!batchNumber) throw new Error(`Line ${index + 1}: batchNumber is required`);
@@ -62,6 +65,14 @@ function asLine(raw: Record<string, unknown>, index: number): PharmacyImportLine
     }
   }
 
+  let unitsPerPack: number | undefined;
+  if (unitsRaw !== undefined && unitsRaw !== null && String(unitsRaw).trim() !== '') {
+    unitsPerPack = Number(unitsRaw);
+    if (!Number.isInteger(unitsPerPack) || unitsPerPack < 1) {
+      throw new Error(`Line ${index + 1}: unitsPerPack must be a positive whole number`);
+    }
+  }
+
   let sellingPrice: number | undefined;
   if (sellingPriceRaw !== undefined && sellingPriceRaw !== null && String(sellingPriceRaw).trim() !== '') {
     sellingPrice = Number(sellingPriceRaw);
@@ -81,6 +92,7 @@ function asLine(raw: Record<string, unknown>, index: number): PharmacyImportLine
     ...(freeQuantity ? { freeQuantity } : {}),
     ...(hsnCode ? { hsnCode } : {}),
     ...(packSize ? { packSize } : {}),
+    ...(unitsPerPack !== undefined ? { unitsPerPack } : {}),
     ...(gstRatePercent !== undefined ? { gstRatePercent } : {}),
   };
 }

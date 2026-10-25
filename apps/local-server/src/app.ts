@@ -12,6 +12,7 @@ import { registerCustomersRoutes } from './routes/customers.routes.js';
 import { registerInventoryRoutes } from './routes/inventory.routes.js';
 import { registerSalesRoutes } from './routes/sales.routes.js';
 import { registerTerminalRoutes } from './routes/terminals.routes.js';
+import { registerShiftsRoutes } from './routes/shifts.routes.js';
 import { registerReportsRoutes } from './routes/reports.routes.js';
 import { registerBackupRoutes } from './routes/backup.routes.js';
 import { registerQrRoutes } from './routes/qr.routes.js';
@@ -143,6 +144,7 @@ export async function buildApp() {
   await registerInventoryRoutes(app, db, config.jwtSecret, config.licenseEnforcementDisabled);
   await registerSalesRoutes(app, db, config.jwtSecret, config.shopLogoDir, config.licenseEnforcementDisabled);
   await registerTerminalRoutes(app, db, config.jwtSecret, config.licenseEnforcementDisabled);
+  await registerShiftsRoutes(app, db, config.jwtSecret, config.licenseEnforcementDisabled);
   await registerReportsRoutes(app, db, config.jwtSecret, config.licenseEnforcementDisabled);
   await registerIntegrationSettingsRoutes(app, db, config.jwtSecret, config.licenseEnforcementDisabled);
   await registerBackupRoutes(app, db, config, config.jwtSecret);

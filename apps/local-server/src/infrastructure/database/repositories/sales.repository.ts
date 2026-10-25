@@ -139,13 +139,20 @@ export class SqliteSalesRepository implements SalesRepository {
 
       // A customer id from the client is not proof of ownership: a foreign or
       // soft-deleted id must fail the sale, never link it to another pharmacy's record.
+      // Row-locked here (not just read) because spending store credit below reads and
+      // decrements this same row later in the same transaction.
       if (request.customerId) {
-        const customer = await tx.get<{ id: string }>(
-          'SELECT id FROM customers WHERE shop_id = ? AND id = ? AND is_active = 1',
+        const customer = await tx.get<{ id: string; credit_balance_paise: number | string }>(
+          'SELECT id, credit_balance_paise FROM customers WHERE shop_id = ? AND id = ? AND is_active = 1 FOR UPDATE',
           request.shopId,
           request.customerId,
         );
         if (!customer) throw new DomainError('NOT_FOUND', 'Customer not found');
+
+        const storeCreditAppliedPaise = request.storeCreditAppliedPaise ?? 0;
+        if (storeCreditAppliedPaise > 0 && Number(customer.credit_balance_paise) < storeCreditAppliedPaise) {
+          throw new DomainError('VALIDATION_ERROR', 'Store credit applied exceeds the customer\'s balance');
+        }
       }
 
       {
@@ -175,9 +182,10 @@ export class SqliteSalesRepository implements SalesRepository {
           `INSERT INTO sales (
             id, shop_id, terminal_id, client_transaction_id, invoice_number, status,
             subtotal_paise, tax_paise, discount_paise, total_paise, mrp_total_paise,
+            store_credit_applied_paise,
             customer_id, notes, doctor_name, patient_name, patient_age, patient_address, patient_phone,
             user_id, created_at
-          ) VALUES (?, ?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           commit.saleId,
           commit.shopId,
           commit.terminalId,
@@ -188,6 +196,7 @@ export class SqliteSalesRepository implements SalesRepository {
           commit.discountPaise ?? 0,
           commit.totalPaise,
           commit.mrpTotalPaise ?? 0,
+          commit.storeCreditAppliedPaise ?? 0,
           commit.customerId ?? null,
           commit.notes ?? null,
           commit.doctorName ?? null,
@@ -207,6 +216,39 @@ export class SqliteSalesRepository implements SalesRepository {
           entityId: commit.saleId,
           metadata: { invoiceNumber, totalPaise: commit.totalPaise },
         });
+
+        // Spending store credit is a pure payment-method substitute (R5) — the balance was
+        // already locked and range-checked above, under the same transaction, so this can
+        // never go negative. One append-only ledger row per spend, kept separate from the
+        // (not yet built) customer-dues ledger by design.
+        if (commit.storeCreditAppliedPaise > 0 && commit.customerId) {
+          await tx.run(
+            `UPDATE customers SET credit_balance_paise = credit_balance_paise - ? WHERE id = ? AND shop_id = ?`,
+            commit.storeCreditAppliedPaise,
+            commit.customerId,
+            commit.shopId,
+          );
+          await tx.run(
+            `INSERT INTO customer_credit_ledger (
+              id, shop_id, customer_id, direction, amount_paise, sale_id, created_by, created_at
+            ) VALUES (?, ?, ?, 'SPENT', ?, ?, ?, ?)`,
+            crypto.randomUUID(),
+            commit.shopId,
+            commit.customerId,
+            commit.storeCreditAppliedPaise,
+            commit.saleId,
+            commit.createdBy ?? null,
+            commit.createdAt,
+          );
+          await writeAuditLog(tx, {
+            shopId: commit.shopId,
+            userId: commit.createdBy ?? null,
+            action: 'CUSTOMER_CREDIT_SPENT',
+            entityType: 'customer',
+            entityId: commit.customerId,
+            metadata: { saleId: commit.saleId, amountPaise: commit.storeCreditAppliedPaise },
+          });
+        }
 
         // Customer notification, enqueued INSIDE this transaction so a rolled-back sale
         // leaves no message behind. Four rules hold here and must not be relaxed:
@@ -295,6 +337,7 @@ export class SqliteSalesRepository implements SalesRepository {
           subtotalPaise: commit.subtotalPaise,
           totalPaise: commit.totalPaise,
           mrpTotalPaise: commit.mrpTotalPaise,
+          storeCreditAppliedPaise: commit.storeCreditAppliedPaise,
           items: commit.items.map((item) => ({
             id: item.id,
             productId: item.productId,
@@ -350,8 +393,8 @@ export class SqliteSalesRepository implements SalesRepository {
       {
         // Row-lock the sale so a concurrent return/void on the same sale serializes
         // instead of racing on the returnable-quantity check below.
-        const sale = await tx.get<{ id: string; status: string }>(
-          'SELECT id, status FROM sales WHERE shop_id = ? AND id = ? FOR UPDATE',
+        const sale = await tx.get<{ id: string; status: string; customer_id: string | null }>(
+          'SELECT id, status, customer_id FROM sales WHERE shop_id = ? AND id = ? FOR UPDATE',
           request.shopId,
           request.saleId,
         );
@@ -360,6 +403,12 @@ export class SqliteSalesRepository implements SalesRepository {
         }
         if (sale.status !== 'COMPLETED') {
           throw new DomainError('CONFLICT', `Sale is ${sale.status}, cannot be returned`);
+        }
+        if (request.refundMethod === 'STORE_CREDIT' && !sale.customer_id) {
+          throw new DomainError(
+            'VALIDATION_ERROR',
+            'A customer must be attached to the sale to refund as store credit',
+          );
         }
 
         const shop = await tx.get<{ invoice_prefix: string }>(
@@ -380,6 +429,10 @@ export class SqliteSalesRepository implements SalesRepository {
           cgst_paise: number;
           sgst_paise: number;
           already_returned: number;
+          already_refunded_line_total: number;
+          already_refunded_mrp: number;
+          already_refunded_cgst: number;
+          already_refunded_sgst: number;
         }>(
           `SELECT si.id, si.product_id, si.batch_id, si.quantity, si.line_total_paise,
                   si.mrp_paise, si.cgst_paise, si.sgst_paise,
@@ -387,7 +440,27 @@ export class SqliteSalesRepository implements SalesRepository {
                     SELECT SUM(sri.quantity) FROM sale_return_items sri
                     JOIN sale_returns sr ON sr.id = sri.sale_return_id
                     WHERE sri.sale_item_id = si.id
-                  ), 0) AS already_returned
+                  ), 0) AS already_returned,
+                  COALESCE((
+                    SELECT SUM(sri.line_total_paise) FROM sale_return_items sri
+                    JOIN sale_returns sr ON sr.id = sri.sale_return_id
+                    WHERE sri.sale_item_id = si.id
+                  ), 0) AS already_refunded_line_total,
+                  COALESCE((
+                    SELECT SUM(sri.mrp_paise) FROM sale_return_items sri
+                    JOIN sale_returns sr ON sr.id = sri.sale_return_id
+                    WHERE sri.sale_item_id = si.id
+                  ), 0) AS already_refunded_mrp,
+                  COALESCE((
+                    SELECT SUM(sri.cgst_paise) FROM sale_return_items sri
+                    JOIN sale_returns sr ON sr.id = sri.sale_return_id
+                    WHERE sri.sale_item_id = si.id
+                  ), 0) AS already_refunded_cgst,
+                  COALESCE((
+                    SELECT SUM(sri.sgst_paise) FROM sale_return_items sri
+                    JOIN sale_returns sr ON sr.id = sri.sale_return_id
+                    WHERE sri.sale_item_id = si.id
+                  ), 0) AS already_refunded_sgst
            FROM sale_items si
            WHERE si.sale_id = ?
            FOR UPDATE`,
@@ -399,11 +472,19 @@ export class SqliteSalesRepository implements SalesRepository {
           productId: r.product_id,
           batchId: r.batch_id,
           quantity: r.quantity,
-          alreadyReturnedQuantity: r.already_returned,
+          // SUM()/COALESCE(SUM(), 0) comes back from mysql2 as a DECIMAL string, not a number
+          // (see the "Testing on Windows / MySQL" gotcha) — Number() every aggregate here, or
+          // the arithmetic in proratedShare() silently does string concatenation instead of
+          // subtraction.
+          alreadyReturnedQuantity: Number(r.already_returned),
           lineTotalPaise: r.line_total_paise,
           mrpPaise: r.mrp_paise,
           cgstPaise: r.cgst_paise,
           sgstPaise: r.sgst_paise,
+          alreadyRefundedLineTotalPaise: Number(r.already_refunded_line_total),
+          alreadyRefundedMrpPaise: Number(r.already_refunded_mrp),
+          alreadyRefundedCgstPaise: Number(r.already_refunded_cgst),
+          alreadyRefundedSgstPaise: Number(r.already_refunded_sgst),
         }));
 
         const commit = buildReturnCommit(request, saleItems);
@@ -415,14 +496,15 @@ export class SqliteSalesRepository implements SalesRepository {
 
         await tx.run(
           `INSERT INTO sale_returns (
-            id, shop_id, sale_id, return_number, reason, total_refund_paise, created_by, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, shop_id, sale_id, return_number, reason, total_refund_paise, refund_method, created_by, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           returnId,
           request.shopId,
           request.saleId,
           returnNumber,
           request.reason,
           commit.totalRefundPaise,
+          request.refundMethod,
           request.createdBy,
           createdAt,
         );
@@ -467,11 +549,45 @@ export class SqliteSalesRepository implements SalesRepository {
           );
         }
 
+        // A STORE_CREDIT refund earns the customer a running balance instead of paying out
+        // cash/UPI/card — the sale.customer_id null check above already guarantees sale.customer_id
+        // is set whenever we reach here with this refund method.
+        if (request.refundMethod === 'STORE_CREDIT' && commit.totalRefundPaise > 0) {
+          const customerId = sale.customer_id!;
+          await tx.run(
+            `UPDATE customers SET credit_balance_paise = credit_balance_paise + ? WHERE id = ? AND shop_id = ?`,
+            commit.totalRefundPaise,
+            customerId,
+            request.shopId,
+          );
+          await tx.run(
+            `INSERT INTO customer_credit_ledger (
+              id, shop_id, customer_id, direction, amount_paise, sale_return_id, created_by, created_at
+            ) VALUES (?, ?, ?, 'EARNED', ?, ?, ?, ?)`,
+            crypto.randomUUID(),
+            request.shopId,
+            customerId,
+            commit.totalRefundPaise,
+            returnId,
+            request.createdBy,
+            createdAt,
+          );
+          await writeAuditLog(tx, {
+            shopId: request.shopId,
+            userId: request.createdBy,
+            action: 'CUSTOMER_CREDIT_EARNED',
+            entityType: 'customer',
+            entityId: customerId,
+            metadata: { saleReturnId: returnId, amountPaise: commit.totalRefundPaise },
+          });
+        }
+
         const result: ReturnSaleResult = {
           id: returnId,
           returnNumber,
           saleId: request.saleId,
           totalRefundPaise: commit.totalRefundPaise,
+          refundMethod: request.refundMethod,
           items: commit.lines,
           createdAt,
         };
@@ -502,6 +618,21 @@ export class SqliteSalesRepository implements SalesRepository {
         }
         if (sale.status !== 'COMPLETED') {
           throw new DomainError('CONFLICT', `Sale is ${sale.status}, cannot be voided`);
+        }
+
+        // A partial return leaves sales.status = 'COMPLETED' (only a full return flips it to
+        // CANCELLED), so the status check above alone doesn't catch a sale that already had
+        // some units returned. Voiding it anyway would reverse the FULL original quantity on
+        // top of what the return already restocked/refunded — double-counting both. The `sales`
+        // row is already locked FOR UPDATE above, and returnSaleAtomic locks that same row
+        // before it inserts its sale_returns row, so this check always sees a committed,
+        // consistent state — never a return that's mid-flight in another transaction.
+        const existingReturn = await tx.get<{ id: string }>(
+          'SELECT id FROM sale_returns WHERE sale_id = ? LIMIT 1',
+          request.saleId,
+        );
+        if (existingReturn) {
+          throw new DomainError('CONFLICT', 'Sale already has a return and cannot be voided');
         }
 
         const shop = await tx.get<{ invoice_prefix: string }>(
@@ -798,12 +929,14 @@ export class SqliteSalesRepository implements SalesRepository {
     createdAt: string;
     totalPaise: number;
     mrpTotalPaise: number;
+    customerId: string | null;
     doctorName: string | null;
     patientName: string | null;
     patientAge: number | null;
     patientAddress: string | null;
     patientPhone: string | null;
     items: Array<{
+      saleItemId: string;
       productName: string;
       batchNumber: string | null;
       expiryDate: string | null;
@@ -817,6 +950,12 @@ export class SqliteSalesRepository implements SalesRepository {
       sgstRatePercent: number;
       sgstPaise: number;
       lineTotalPaise: number;
+      /** Sum of this line's prior sale_return_items quantity, 0 if never returned. Display
+       *  only — returnSaleAtomic always recomputes this from a fresh, locked read. */
+      returnedQuantity: number;
+      /** For the UI's strip-equivalent hint (quantity / unitsPerPack). Null when the product
+       *  has no strip pricing — see the strip/tablet pricing gotcha in .claude/CLAUDE.md. */
+      unitsPerPack: number | null;
     }>;
   } | null> {
     const saleRow = await this.db.get<{
@@ -825,13 +964,14 @@ export class SqliteSalesRepository implements SalesRepository {
       created_at: string;
       total_paise: number;
       mrp_total_paise: number;
+      customer_id: string | null;
       doctor_name: string | null;
       patient_name: string | null;
       patient_age: number | null;
       patient_address: string | null;
       patient_phone: string | null;
     }>(
-      `SELECT id, invoice_number, created_at, total_paise, mrp_total_paise,
+      `SELECT id, invoice_number, created_at, total_paise, mrp_total_paise, customer_id,
               doctor_name, patient_name, patient_age, patient_address, patient_phone
        FROM sales WHERE shop_id = ? AND id = ?`,
       shopId,
@@ -841,6 +981,7 @@ export class SqliteSalesRepository implements SalesRepository {
     if (!saleRow) return null;
 
     const itemRows = await this.db.all<{
+      sale_item_id: string;
       product_name: string;
       batch_number: string | null;
       expiry_date: string | null;
@@ -854,13 +995,21 @@ export class SqliteSalesRepository implements SalesRepository {
       sgst_rate_percent: number;
       sgst_paise: number;
       line_total_paise: number;
+      returned_quantity: number;
+      units_per_pack: number | null;
     }>(
-      `SELECT p.name AS product_name, si.batch_number, si.expiry_date,
+      `SELECT si.id AS sale_item_id, p.name AS product_name, si.batch_number, si.expiry_date,
               COALESCE(si.hsn_code, p.hsn_code) AS hsn_code,
               COALESCE(si.pack_size, p.pack_size) AS pack_size,
               si.mrp_paise,
               si.quantity, si.unit_price_paise, si.cgst_rate_percent, si.cgst_paise,
-              si.sgst_rate_percent, si.sgst_paise, si.line_total_paise
+              si.sgst_rate_percent, si.sgst_paise, si.line_total_paise,
+              p.units_per_pack,
+              COALESCE((
+                SELECT SUM(sri.quantity) FROM sale_return_items sri
+                JOIN sale_returns sr ON sr.id = sri.sale_return_id
+                WHERE sri.sale_item_id = si.id
+              ), 0) AS returned_quantity
        FROM sale_items si
        JOIN products p ON p.id = si.product_id
        WHERE si.sale_id = ?`,
@@ -873,12 +1022,14 @@ export class SqliteSalesRepository implements SalesRepository {
       createdAt: saleRow.created_at,
       totalPaise: saleRow.total_paise,
       mrpTotalPaise: saleRow.mrp_total_paise,
+      customerId: saleRow.customer_id,
       doctorName: saleRow.doctor_name,
       patientName: saleRow.patient_name,
       patientAge: saleRow.patient_age,
       patientAddress: saleRow.patient_address,
       patientPhone: saleRow.patient_phone,
       items: itemRows.map((r) => ({
+        saleItemId: r.sale_item_id,
         productName: r.product_name,
         batchNumber: r.batch_number,
         expiryDate: r.expiry_date,
@@ -892,6 +1043,8 @@ export class SqliteSalesRepository implements SalesRepository {
         sgstRatePercent: r.sgst_rate_percent,
         sgstPaise: r.sgst_paise,
         lineTotalPaise: r.line_total_paise,
+        returnedQuantity: Number(r.returned_quantity),
+        unitsPerPack: r.units_per_pack,
       })),
     };
   }
@@ -931,6 +1084,10 @@ export class SqliteSalesRepository implements SalesRepository {
       discountPaise: Number(head.discount_paise),
       taxPaise: Number(head.tax_paise),
       payments: paymentRows.map((row) => ({ method: row.method, amountPaise: Number(row.amount_paise) })),
+      // Derived from the per-line returnedQuantity findSaleWithItems already computed above —
+      // no second query needed. Gates the Void button: void is refused once any line has a
+      // return (see the voidSaleAtomic guard), so the UI can disable it without a round trip.
+      hasReturns: base.items.some((item) => item.returnedQuantity > 0),
     };
   }
 

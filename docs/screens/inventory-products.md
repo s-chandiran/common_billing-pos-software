@@ -36,7 +36,7 @@ custom role. There is no longer a separate per-batch edit icon inside the expand
 
 | Action | Call |
 | --- | --- |
-| Mount, and after every mutation | `GET /v1/products` → `listProducts()` |
+| Mount, page change, search, and after every mutation | `GET /v1/products?page&pageSize&q` → `listProducts()`. Default `pageSize` is 100 (max 100). `q` matches medicine name, HSN, any batch number, the product barcode, or a printed batch label barcode. Response `data` is `{ items, page, pageSize, total }` |
 | Add one product / Import pasted data / drop a `.json`/`.csv` | `POST /v1/products/import` with a `PharmacyImportLineInput[]` |
 | Drop or browse a `.pdf` | `POST /v1/products/import/pdf` (multipart, field `file`) |
 | Delete | `PATCH /v1/products/:id` with `{ isActive: false }` |
@@ -53,21 +53,34 @@ Both import endpoints return a `ProductImportSummary`
 - Header: title, subtitle, and — with `products.create` — **Add product** and **Add product in
   JSON**.
 - **Add one product** modal (laid out as a 2-column grid, `form-row-2`, in a `modal-wide`):
-  Name, Batch number, Expiry (date), MRP ₹, Purchase rate ₹, Sale rate ₹, Quantity (all required),
-  plus optional HSN, Pack and GST % (defaulting to `12`).
+  Name, Batch number, Expiry (date), MRP ₹ (whole strip/pack), Purchase rate ₹, Sale rate ₹
+  (excl. GST, whole strip/pack), Quantity in tablets (all required), plus optional Units per pack
+  (tablets/strip), HSN, Pack and GST % (defaulting to `12`). A filled units-per-pack stores MRP
+  per tablet and the per-tablet ex-GST price, so Strip Qty is set on the first save. An empty
+  Pack label becomes `N TABLET`. Blank units-per-pack leaves Strip Qty as `—`. JSON, CSV, and PDF
+  imports that omit `unitsPerPack` are unchanged. Topping up an existing batch number only adds
+  quantity.
 - **Import purchase list** modal: drag-and-drop / browse file input
   (`.pdf,.json,.csv`) and a paste textarea pre-filled with a one-item JSON sample.
 - Feedback strip: red error line, amber `parseWarnings` banner, green import summary line.
 - **QR labels for imported items** panel — only after an import that returned barcodes.
-- **Catalog (N)** table: an expand toggle (▸/▾), S No, Name, HSN, Pack, GST, Barcode, Price,
-  Quantity, Remaining, Actions (label ▤ / edit ✎ / delete 🗑, plus the expand ▸) — a single edit icon
+- **Catalog (N)** table: an expand toggle (▸/▾), S No, Name, HSN, Pack, Exp. Date, MRP (Pack),
+  Selling price (excl. GST), Strip Qty, Price, Quantity, Remaining, GST, Actions (label ▤ / edit ✎ / delete 🗑, plus the expand ▸) — a single edit icon
   per row, which opens everything for that row (product fields and all of its batches) in one modal;
   there is no second edit icon inside the expanded batch panel. Each icon shows a
-  tooltip on hover or focus (Show batches, Barcode / QR label, Edit product, Delete product). **S No** is just the row's position
-  in the list (not a stored id). The `Pharmacy`/`Retail` Type column shown in earlier versions of
+  tooltip on hover or focus (Show batches, Barcode / QR label, Edit product, Delete product). **S No** is the row's place
+  in the current result, continuing across pages (page 1 is 1–100, page 2 starts at 101). It is not a stored id. The `Pharmacy`/`Retail` Type column shown in earlier versions of
   this screen was removed — `product.isPharmacy` is still returned by the API and still drives
   pharmacy-only behaviour elsewhere (batch/expiry handling, FEFO), it's just not displayed as its
-  own column here any more. **Quantity** is
+  own column here any more. **Pack** keeps the unit word from `products.pack_size` but takes its
+  count from the soonest sellable batch's `unitsPerPack` (`catalogBatch`), so a stored label like
+  `"10 TABLE"` shows `"15 TABLE"` once that batch is 15. With no sellable batch the stored label
+  is shown, or `—` when it is empty. Listing the catalog does not write `pack_size`. **Exp. Date**,
+  **MRP (Pack)**, **Selling price (excl. GST)**, and **Strip Qty** are that same batch, using the
+  accordion's formulas (`mrpPaise * (unitsPerPack ?? 1)` and `stripQuantityLabel()`). They are `—`
+  when `catalogBatch` is absent. **Price** stays the product catalog price and can differ from the
+  batch selling price. **GST** sits immediately before Actions. Barcode is not a column on this row.
+  **Quantity** is
   `totalReceivedQuantity` — lifetime units ever added to stock (opening stock, purchases,
   adjustments in, transfers in, sale returns); **Remaining** is `availableQuantity` — units
   sellable right now (non-expired batch stock for pharmacy products, `inventory_balances` for
@@ -76,9 +89,14 @@ Both import endpoints return a `ProductImportSummary`
   a product with no movement history shows `—` in both columns.
 - **Batch accordion** — clicking the ▸ toggle on a product row expands an inline sub-table listing
   every batch of that product with the same column set as the vendor invoice PDF and the Purchase
-  Import Review screen, plus one extra: S No, HSN Code, Batch No., Exp. Date, MRP (Pack),
-  **Purchase price**, Quantity, **Strip Qty**, Amount, Taxable Amount, CGST %, CGST Amount, SGST %,
-  SGST Amount, Total ([ProductsPage.tsx `BatchAccordion`](../../apps/web/src/pages/ProductsPage.tsx)).
+  Import Review screen, plus the product barcode and one extra: S No, HSN Code, Batch No., Barcode, Exp. Date, MRP (Pack),
+  **Purchase price**, **Selling price (excl. GST)**, Quantity, **Strip Qty**, Amount, Taxable Amount,
+  CGST %, CGST Amount, SGST %, SGST Amount, Total, **Profit**
+  ([ProductsPage.tsx `BatchAccordion`](../../apps/web/src/pages/ProductsPage.tsx)).
+  Selling price is the stored whole-strip ex-GST price. Profit is the same ex-GST sale minus
+  purchase amount the Edit modal shows (`batchProfitLine()`). A batch whose expiry is before today
+  is marked **Expired** and tinted; it stays in this table. Catalog **Remaining** still leaves that
+  stock out, which is why Remaining can be lower than the quantities listed here.
   Batches are fetched once per product (`GET /v1/products/:productId/batches`) and cached in
   `batchesByProduct` state; re-expanding the same product does not refetch. **Purchase price** here
   is the batch's `purchasePricePaise` (what the pharmacy paid per unit) — this column used to be
@@ -110,7 +128,7 @@ Both import endpoints return a `ProductImportSummary`
   (replacing the batch section's own separate 50vh scroll area — one scrollbar, not two), and the
   error message + **Save changes** button sit in a footer (`.edit-modal-footer`, divider line above
   it) pinned at the bottom, always visible without scrolling. Each batch card has a small header row
-  (`.edit-batch-row-header`) reading "Batch 1", "Batch 2", … plus the batch number once typed, so
+  (`.edit-batch-row-header`) reading "Batch 1", "Batch 2", … plus the batch number, so
   cards are distinguishable at a glance on a product with several batches. The batch's live
   Amount/Taxable/CGST/SGST/Total summary (`.batch-live-totals`) is shown as a tinted strip
   (`--primary-tint`) instead of a plain dashed divider, to read as a computed result rather than
@@ -120,49 +138,34 @@ Both import endpoints return a `ProductImportSummary`
     batch section below already used) — Name+SKU on one row, HSN+Pack label on the next, Default
     selling price alone on the last — instead of one full-width field per row, to match the batch
     section's layout and fit more of the form on screen without scrolling. Collapses back to a single
-    column under 520px. **Pack label** (`products.pack_size`, renamed from the earlier plain "Pack")
-    is free text shown on the catalog list (e.g. `"10 TAB"`) — it is *not* the numeric
-    tablets-per-strip value that drives Strip Qty/POS strip pricing, and changing it does not affect
-    any batch's strip math. It commonly shows the same number as a batch's own **"Units per pack"**
-    field below (e.g. both read `10`); they are two independently stored fields that typically agree
-    because they were set from the same import, not one field shown twice — **Units per pack** is the
-    one that actually drives strip/tablet pricing math. Editing Pack label itself never touches Units
-    per pack. Saving a batch with a *changed* Units per pack goes the other direction, though: the
-    PATCH handler re-derives Pack label's leading number from the new count (see "Pack label is also
-    synced" below), so the two stay visually in step after a batch edit instead of only agreeing by
-    coincidence. (An explanatory helper line under the field was tried and then removed at the user's
-    request — this is a single-item edit modal, not a place that needs inline teaching text.)
-    **Default selling price** (`products.selling_price_paise`, label changed from the earlier plain
-    "Selling price" to stop it reading as a duplicate of each batch's own field below it — a short
-    helper line under the field says so) is a genuinely separate stored row from each batch's own
-    selling price, but it is **one-way kept in sync from whichever batch you last saved**: `PATCH
-    .../batches/:batchId` ([catalog.routes.ts:340](../../apps/local-server/src/routes/catalog.routes.ts:340))
-    writes the batch row, then — when the save changed that batch's Selling price or Units per pack —
-    also calls `updateProduct()` with the same resolved `sellingPricePaise` /`unitsPerPack` /
-    `unitSellingPricePaise`, mirroring the sync `purchases.repository.ts confirm()` already does for a
-    `MATCHED` import line, so the catalog list's **Price** column (bound to this same product-level
-    field) never goes stale the moment a batch is edited. Editing **Default selling price** directly
-    (with no batch change) still writes only the product row, same as before. If a product has
-    multiple batches, saving a non-"primary" one still overwrites the catalog-level default with
-    *that* batch's price — same accepted tradeoff the import-confirm sync already has. The field
-    remains the retail product's only price (retail products have no batches), and for a pharmacy
-    product it's the **fallback** `build-sale-commit.ts` charges when the FEFO-allocated batch isn't
+    column under 520px. **SKU** and **Batch number** are display-only. The lot id is not sent on
+    save, so a batch cannot be renamed away from the purchase and the sale that already point at it.
+    **Pack label** (`products.pack_size`) is free text stored on the product (e.g. `"10 TABLET"`). The catalog column derives its leading number from the soonest sellable batch; this field itself is still the stored text. It
+    is not the numeric tablets-per-strip value that drives Strip Qty. When the product has batches,
+    Pack label is display-only and its leading number follows Units per pack as you type (`"10
+    TABLET"` and 20 becomes `"20 TABLET"`; a label with no leading number stays as text). A product
+    with no batches (retail) still types Pack label directly. **Units per pack** remains the field
+    that drives strip/tablet pricing math.
+    **Default selling price** (`products.selling_price_paise`) is the catalog Price column. When the
+    product has batches it is display-only: a single batch shows that batch's selling price as soon
+    as the modal opens, and editing any batch's selling price updates this box while you type (the
+    batch you just edited wins, same as the save). Unit selling price stays disabled and keeps
+    showing strip price ÷ units. A product with no batches still types this price; retail charges it
+    GST-inclusive. Save sends the pack label and catalog price shown in those boxes, then writes the
+    batch fields without a batch number. The batch PATCH still mirrors price and pack onto the
+    product; the screen writes the shown values again afterwards so the catalog keeps the batch you
+    just typed. For a pharmacy product this field is also the **fallback** `build-sale-commit.ts`
+    charges when the FEFO-allocated batch isn't
     "coherent" (missing `unitsPerPack`/`unitSellingPricePaise` — see the coherent-set rule in
     `docs/BUSINESS_RULES.md`); when the batch *is* coherent, POS charges the batch's own price instead
-    and this field is not used for that sale.
-    **Pack label is also synced, but only its leading number.** When a batch save changes Units per
-    pack, the same PATCH handler derives a new `products.pack_size` via
-    `deriveUpdatedPackLabel(existingPackSize, newUnitsPerPack)` — it swaps only the leading numeral in
-    the existing label (`"10 TABLET"` + `15` → `"15 TABLET"`), keeping whatever unit word was already
-    there; a label with no leading number is left untouched, and no label (`null`) stays `null`. This
-    exists so the Pack label shown on the catalog list doesn't visibly disagree with the strip count
-    you just changed — it does **not** make Pack label and Units per pack the same field: Pack label
-    is still free text with no effect on any strip/tablet math, it just now tracks the number.
+    and this field is not used for that sale. The server still has
+    `deriveUpdatedPackLabel` for a batch PATCH that changes units: it swaps only the leading numeral
+    (`"10 TABLET"` + `15` → `"15 TABLET"`). The edit screen applies that same rule while you type.
   - **Batches section** — one card per batch (hidden entirely when the product has no batches, no
     empty placeholder shown), each with: Batch number, Expiry date, Purchase price ₹, MRP ₹ (whole
-    strip/pack), **Selling price ₹ — this batch, whole strip/pack** (label changed the same way, to
-    make clear it's this batch's own price, independent of the product's Default selling price
-    above), Units per pack (tablets/strip, blank = not strip-priced), Unit selling price ₹ (per
+    strip/pack), **Selling price ₹ — this batch, whole strip/pack** (this is the price you type;
+    Default selling price above follows it), Units per pack (tablets/strip, blank = not strip-priced),
+    Unit selling price ₹ (per
     tablet, blank = not strip-priced), and Quantity.
     **MRP is displayed and edited as the whole-strip figure**, same convention as Selling price, even
     though `product_batches.mrp_paise` stores it per base unit (per tablet) — `toEditBatchRow()`
@@ -179,8 +182,12 @@ Both import endpoints return a `ProductImportSummary`
     broken rather than deliberately locked. `disabled` greys it out, matching every other
     non-editable control in this modal, and carries a `title` tooltip explaining it's derived.
     Changing Units per pack (or
-    the strip selling price) updates only that per-tablet figure; it does not change the strip
-    selling price. Save always sends `Math.round(sellingPricePaise / unitsPerPack)`, including when
+    the strip selling price) updates that per-tablet figure; it does not change the strip
+    selling price. It does change Quantity when the current tablet count is a whole number of
+    strips: 100 tablets at 10 per strip is 10 strips, so 15 per strip becomes 150 tablets. Save
+    posts that difference through `adjustStock()`, which is what updates the batch quantity and
+    the catalog Quantity column. A count that is not a whole number of the old strip is left as
+    it is. Save always sends `Math.round(sellingPricePaise / unitsPerPack)`, including when
     an older per-tablet price (a ÷10 figure after the pack was changed to 12) is still what the batch
     had stored. Clearing Units per pack also clears Unit selling price. The PATCH route applies the
     same derivation and likewise does not rewrite `sellingPricePaise` because the pack size changed.
@@ -194,9 +201,9 @@ Both import endpoints return a `ProductImportSummary`
     `batchInvoiceLine()` from that card's *current* Purchase price × Quantity input values (not the
     saved batch) on every keystroke — editing Quantity or Purchase price updates it immediately,
     before Save. This was added because the batch accordion's read-only figures previously only ever
-    reflected the saved batch, so nothing updated while the modal was open; editing Units per pack
-    alone correctly leaves this preview unchanged, since Amount/Total are purchase price × quantity
-    and don't depend on strip grouping.
+    reflected the saved batch, so nothing updated while the modal was open. Editing Units per pack
+    also changes this preview when it rescales Quantity, because Amount/Total are purchase price ×
+    quantity.
   - **The same live preview also shows Sale Taxable Amount / Sales total (incl. GST) / Profit /
     Margin**, via `batchProfitLine()` — added so changing a batch's Selling price or Units per pack
     shows its profit impact immediately, without saving first. Reuses the identical GST-net approach
@@ -263,8 +270,10 @@ Both import endpoints return a `ProductImportSummary`
   imports that omit `sellingPrice`, only the single-item form now always sends one. The server caps
   it at MRP the same way Purchase Import Review does (`catalog.service.ts`:
   `sellingPricePaise cannot exceed mrpPaise`).
-- **Delete is a soft delete** — it PATCHes `isActive: false` after a `window.confirm`. Nothing is
-  removed from the database.
+- **Delete is permanent** — `DELETE /v1/products/:id` removes the product, its batches, its stock
+  ledger, and its barcodes after a `window.confirm`. Purchase-invoice lines keep their text
+  snapshot and drop the product link, so the same name can be added again. A product that is
+  already on a sale or a sale return is refused; those bills still point at the row.
 - **File type decides the route:** `.pdf` (by MIME or extension) uploads to the PDF importer;
   anything else is read as text with `FileReader`, dropped into the paste box, and pushed through
   `parseImportText`.
@@ -287,15 +296,16 @@ Both import endpoints return a `ProductImportSummary`
   `runImport` are handled there.
 - Import summaries are additive-free: starting a new import clears the previous summary, warnings
   and error.
-- A product with no barcode gets `—` in the Barcode column and no label button.
+- A product with no barcode gets `—` in the batch grid's Barcode column and no label button.
 
 ## Known gaps
 
-- **No pagination, search, sort or filter** on the catalog table — every active product renders at
-  once.
-- No way to reactivate a soft-deleted product, and deleted rows simply vanish from the list.
+- **No sort** on the catalog table — rows stay in name order. Search and paging are in place:
+  one box above the table (`Medicine name, HSN, batch no or barcode`) and Previous / Next under
+  it, 100 products a page, over the whole active catalog rather than a silent cap of 500. The
+  heading count is the number of matches, not the length of the current page.
 - Edit cannot change GST %, category, or the pharmacy/retail flag.
-- `window.confirm` for delete; no undo.
+- `window.confirm` for delete; no undo. A product already on a sale cannot be deleted.
 - The PDF importer is written against Credence Pharma invoices specifically — other suppliers are
   `TBD — needs confirmation`.
 - The batch section of **Edit product** has no delete-batch action, and cannot change a batch's

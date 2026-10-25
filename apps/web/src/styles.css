@@ -1177,15 +1177,17 @@ textarea {
   background: #f8fafc;
 }
 
+/* 14 columns: expand toggle, S No, Name, HSN, Pack, Exp. Date, MRP (Pack),
+   Selling price (excl. GST), Strip Qty, Price, Quantity, Remaining, GST,
+   Actions. Widths must be kept in sync with the number of <th>s in
+   ProductsPage.tsx's catalog table — a column added/removed there without a
+   matching update here leaves the tail column(s) at 0 width, squeezing
+   headers/icons together. */
 .catalog-table {
   table-layout: fixed;
+  min-width: 1280px;
 }
 
-/* 11 columns: expand toggle, S No, Name, HSN, Pack, GST, Barcode, Price,
-   Quantity, Remaining, Actions. Widths must be kept in sync with the number
-   of <th>s in ProductsPage.tsx's catalog table — a column added/removed
-   there without a matching update here leaves the tail column(s) at 0
-   width, squeezing headers/icons together. */
 .catalog-table th:nth-child(1),
 .catalog-table td:nth-child(1) {
   width: 3%;
@@ -1198,7 +1200,7 @@ textarea {
 
 .catalog-table th:nth-child(3),
 .catalog-table td:nth-child(3) {
-  width: 23%;
+  width: 14%;
   white-space: normal;
   word-break: break-word;
   line-height: 1.35;
@@ -1216,14 +1218,12 @@ textarea {
 
 .catalog-table th:nth-child(6),
 .catalog-table td:nth-child(6) {
-  width: 6%;
+  width: 8%;
 }
 
 .catalog-table th:nth-child(7),
 .catalog-table td:nth-child(7) {
-  width: 13%;
-  white-space: normal;
-  word-break: break-word;
+  width: 8%;
 }
 
 .catalog-table th:nth-child(8),
@@ -1233,22 +1233,37 @@ textarea {
 
 .catalog-table th:nth-child(9),
 .catalog-table td:nth-child(9) {
-  width: 8%;
+  width: 6%;
 }
 
 .catalog-table th:nth-child(10),
 .catalog-table td:nth-child(10) {
-  width: 8%;
+  width: 7%;
 }
 
 .catalog-table th:nth-child(11),
 .catalog-table td:nth-child(11) {
-  width: 12%;
+  width: 6%;
+}
+
+.catalog-table th:nth-child(12),
+.catalog-table td:nth-child(12) {
+  width: 6%;
+}
+
+.catalog-table th:nth-child(13),
+.catalog-table td:nth-child(13) {
+  width: 5%;
+}
+
+.catalog-table th:nth-child(14),
+.catalog-table td:nth-child(14) {
+  width: 10%;
 }
 
 /* Customers directory has its own columns (Name, Phone, Gender, Email, Age,
    Address, Actions). Do not reuse .catalog-table here — that class is sized
-   for Inventory's 11 columns, which pinned Name at 3% and Gender at 23%. */
+   for Inventory's 14 columns, which pinned Name at 3% and Gender at 23%. */
 .customers-table {
   table-layout: fixed;
   width: 100%;
@@ -1330,6 +1345,18 @@ textarea {
 .batch-table th {
   color: #627d98;
   font-size: 0.7rem;
+  text-transform: uppercase;
+}
+
+.batch-table tr.batch-row-expired td {
+  background: #fff5f5;
+}
+
+.batch-expired-tag {
+  margin-left: 6px;
+  color: #c53030;
+  font-size: 0.75rem;
+  font-weight: 600;
   text-transform: uppercase;
 }
 
@@ -2173,9 +2200,23 @@ button.icon-btn.done:active:not(:disabled) {
   font-weight: 500;
 }
 
+.suggestion-prices {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .suggestion-price {
   color: #5b7a75;
   font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+.suggestion-tablet {
+  color: #829ab1;
+  font-size: 0.75rem;
   white-space: nowrap;
 }
 

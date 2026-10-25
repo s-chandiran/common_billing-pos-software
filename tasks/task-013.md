@@ -2,9 +2,26 @@
 
 > Numbering note: no `task-001`–`task-012` exist yet (`tasks/` was empty scaffolding before this file). Created as `task-013` per explicit request; renumber/backfill earlier tasks separately if the sequential convention needs to be made whole.
 
-## Status: Backend implemented, UI not started
+## Status: Backend + UI implemented
 
-Migration `018_sale_returns_voids.sql`, domain-core (`buildReturnCommit`, `SalesService.returnSale`/`voidSale`), repository (`SqliteSalesRepository.returnSaleAtomic`/`voidSaleAtomic`), routes (`POST /v1/sales/:id/returns`, `POST /v1/sales/:id/void`), and permissions (`sales.return`, `sales.void`, manager-only) are done — see `docs/BUSINESS_RULES.md` §Returns & Cancel and `docs/API.md` §Sales for the as-built shapes. **Not done:** web POS UI (no sale-lookup/history screen exists yet to build a return/void flow on top of — see "UI" in Scope below), and automated tests beyond what's in this task file's acceptance criteria (verify before relying on it — tests were not run as part of this change per this session's operating instructions).
+Migration `018_sale_returns_voids.sql`, domain-core (`buildReturnCommit`, `SalesService.returnSale`/`voidSale`), repository (`SqliteSalesRepository.returnSaleAtomic`/`voidSaleAtomic`), routes (`POST /v1/sales/:id/returns`, `POST /v1/sales/:id/void`), and permissions (`sales.return`, `sales.void`) are done — see `docs/BUSINESS_RULES.md` §Returns & Cancel and `docs/API.md` §Sales for the as-built shapes.
+
+**UI now built** on the Sales screen (`apps/web/src/pages/SalesPage.tsx` row actions + new `apps/web/src/components/ReturnModal.tsx`) — see `docs/screens/sales.md` § Returns and void. `CASHIER` now holds both permissions (migration `051_cashier_return_void_permissions.sql`, since the originally manager-only restriction above was revisited: a cashier needs to process a return/void without a SUPER_ADMIN logging in for them).
+
+**Correctness fixes made alongside the UI** (found while tracing the backend to build the UI on top of it, not part of the original task):
+- `build-return-commit.ts`: several lines in one request targeting the same `saleItemId` are now summed before the over-return check, instead of validated independently (closes a request that could return a line twice past what's left).
+- `build-return-commit.ts`: refund proration (`lineTotalPaise`/`cgstPaise`/`sgstPaise`/`mrpPaise`) now floors every chunk except the one completing the line, which gets the exact remainder — so several partial returns on one line always sum back to the original amount exactly, never off by a paisa from compounding `Math.round` error.
+- `sales.repository.ts` `voidSaleAtomic`: now refuses with `409 CONFLICT` if the sale already has any return (previously only checked `sales.status`, which stays `COMPLETED` after a partial return — void could double-reverse stock/refund on top of what the return already did).
+
+Files touched: `packages/domain-core/src/sales/{sales.types.ts,build-return-commit.ts}`,
+`apps/local-server/src/infrastructure/database/repositories/sales.repository.ts`,
+`apps/local-server/src/infrastructure/database/seed.ts`,
+`apps/local-server/src/infrastructure/database/migrations/051_cashier_return_void_permissions.sql`,
+`apps/web/src/api/pos-api.ts`, `apps/web/src/components/{ReturnModal,SaleDetailModal}.tsx`,
+`apps/web/src/pages/SalesPage.tsx`, `apps/local-server/src/sales-return.test.ts` (new),
+`docs/{screens/sales.md,BUSINESS_RULES.md}`.
+
+**Not verified in this change** (per this session's operating instructions — implement only, run/test on explicit request): the new `sales-return.test.ts` suite has not been executed, nor has `npm run build`/`typecheck`, nor has the UI been exercised in a browser. Run these before relying on it.
 
 ## Why
 

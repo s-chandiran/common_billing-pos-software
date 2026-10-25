@@ -66,6 +66,22 @@ export async function registerCustomersRoutes(
     },
   );
 
+  app.get(
+    '/v1/customers/:id/credit-ledger',
+    { preHandler: [...protectedPreHandlers, authorize(CAN_VIEW)] },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const { page, pageSize } = request.query as { page?: string; pageSize?: string };
+      // 404s on a foreign/missing customer before touching the ledger table.
+      await customersService.getCustomer(shopId(request), id);
+      const result = await customersRepo.listCreditLedger(shopId(request), id, {
+        page: page ? Number(page) : 1,
+        pageSize: pageSize ? Number(pageSize) : 20,
+      });
+      reply.send({ success: true, data: result, requestId: request.id });
+    },
+  );
+
   app.post(
     '/v1/customers',
     { preHandler: [...protectedPreHandlers, authorize(CAN_WRITE)] },

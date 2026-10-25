@@ -48,6 +48,9 @@ export interface CreateSaleRequest {
   createdBy: string | null;
   items: SaleLineRequest[];
   payments: SalePaymentRequest[];
+  /** Pure payment-method substitute, validated against `payments` + this = total. Requires
+   *  `customerId`. See docs/domain/customer-store-credit.md. */
+  storeCreditAppliedPaise?: Paise;
   customerId?: string | null;
   notes?: string | null;
   doctorName?: string | null;
@@ -126,6 +129,7 @@ export interface SaleCommitPayload {
   discountPaise: Paise;
   totalPaise: Paise;
   mrpTotalPaise: Paise;
+  storeCreditAppliedPaise: Paise;
   items: SaleCommitItem[];
   payments: SalePaymentRequest[];
   movements: SaleCommitMovement[];
@@ -139,6 +143,7 @@ export interface SaleResult {
   subtotalPaise: Paise;
   totalPaise: Paise;
   mrpTotalPaise: Paise;
+  storeCreditAppliedPaise: Paise;
   items: Array<{
     id: string;
     productId: string;
@@ -176,6 +181,8 @@ export interface ReturnSaleItemRequest {
   quantity: number;
 }
 
+export type RefundMethod = 'CASH' | 'CARD' | 'UPI' | 'STORE_CREDIT';
+
 export interface ReturnSaleRequest {
   shopId: string;
   saleId: string;
@@ -184,10 +191,16 @@ export interface ReturnSaleRequest {
   createdBy: string | null;
   reason: string | null;
   items: ReturnSaleItemRequest[];
+  /** STORE_CREDIT requires the sale to carry a customer — checked in the repository against
+   *  the sale's own customer_id, never trusted from the request. */
+  refundMethod: RefundMethod;
 }
 
-/** An original sale line plus how much of it has already been returned, as loaded
- *  from the DB — the building block buildReturnCommit validates requested quantities against. */
+/** An original sale line plus how much of it has already been returned/refunded, as loaded
+ *  from the DB — the building block buildReturnCommit validates requested quantities against
+ *  and uses as the base for exact-remainder proration (see proratedShare in
+ *  build-return-commit.ts). The `alreadyRefunded*` fields are the sums of every prior
+ *  `sale_return_items` row's corresponding column for this sale item — zero if never returned. */
 export interface SaleItemForReturn {
   id: string;
   productId: string;
@@ -198,6 +211,10 @@ export interface SaleItemForReturn {
   mrpPaise: Paise;
   cgstPaise: Paise;
   sgstPaise: Paise;
+  alreadyRefundedLineTotalPaise: Paise;
+  alreadyRefundedMrpPaise: Paise;
+  alreadyRefundedCgstPaise: Paise;
+  alreadyRefundedSgstPaise: Paise;
 }
 
 export interface ReturnCommitLine {
@@ -223,6 +240,7 @@ export interface ReturnSaleResult {
   returnNumber: string;
   saleId: string;
   totalRefundPaise: Paise;
+  refundMethod: RefundMethod;
   items: ReturnCommitLine[];
   createdAt: string;
 }

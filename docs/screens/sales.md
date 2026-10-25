@@ -111,13 +111,36 @@ laggy earlier query cannot overwrite a newer result (same guard as `CustomersPag
 - **A `VOID` or `CANCELLED` bill still prints.** The receipt renderers do not check status, so a
   reprinted voided bill looks identical to a live one. Flagged as a gap below.
 
+## Returns and void
+
+Each row for a `COMPLETED` bill gets two extra action buttons, each gated on its own permission
+(`sales.return`/`sales.void` — both held by `CASHIER` as of this change, see
+[BUSINESS_RULES.md](../BUSINESS_RULES.md) § Returns & Cancel):
+
+- **Return (↩)** opens `ReturnModal` (`apps/web/src/components/ReturnModal.tsx`), which fetches
+  `GET /v1/sales/:id` and lists every line that still has something returnable (`quantity -
+  returnedQuantity > 0`) with an editable "Return qty" input capped at that line's remaining
+  quantity, plus a strip-equivalent hint (`qty / unitsPerPack`) when the product has strip
+  pricing. Submitting posts to `POST /v1/sales/:id/returns` and shows the computed amount as
+  **"Refund due: ₹X"** — this app has no payment gateway, so a return only records the refund
+  owed and reverses stock; it never moves money itself. The quantities/remaining shown are a UX
+  convenience only — the server always re-validates from a fresh, row-locked read (see
+  `buildReturnCommit`/`returnSaleAtomic` in `sales.repository.ts`). A return that completes every
+  line on the bill flips its status to `CANCELLED` ("Returned" in the Status column); a partial
+  one leaves it `COMPLETED` with the remaining quantity updated.
+- **Void (⊘)** shows a `confirm()` dialog naming the bill's invoice number and total, then an
+  optional reason prompt, before posting to `POST /v1/sales/:id/void`. Void is refused with
+  `409 CONFLICT` ("Sale already has a return and cannot be voided") once any return exists on the
+  sale — the error message is surfaced verbatim rather than a generic failure, since the backend
+  is the single source of truth for this (the row-list doesn't pre-fetch each sale's return state
+  to avoid an extra query per row).
+
+`SaleDetailModal` also shows each line's already-returned quantity (a "—" when never returned)
+and a "Partially returned" note next to the status line when `hasReturns` is true on a still-
+`COMPLETED` bill.
+
 ## Known gaps
 
-- **Line items are read-only.** Clicking an invoice number opens `SaleDetailModal`
-  (`GET /v1/sales/:id`, `sales.view`): items with batch/expiry, discount, GST included, total and
-  tenders. It offers no edit, return or void action, and no Print/PDF button of its own (use the row's).
-- **No returns or void UI.** `POST /v1/sales/:id/returns` and `POST /v1/sales/:id/void` exist and
-  are unreachable from any screen — this screen is their natural home (`tasks/task-013.md`).
 - **A reprinted VOID/CANCELLED bill carries no "cancelled" marking** on the receipt or PDF.
 - **No customer column or customer filter in this screen.** Sales are linked to customers
   (`sales.customer_id`, written by POS Checkout), but the list only shows `patient_name`; the

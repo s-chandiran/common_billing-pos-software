@@ -222,7 +222,7 @@ Expiry date is validated against "today" by `validateBatchExpiryDate` (from `dom
 
 **Not documented in the old per-module docs but present in code:** `GET /v1/products` (list all), `PATCH` field-level whitelist, `gstRatePercent` on products/batches.
 
-Every product returned by `GET /v1/products`, `GET /v1/products/search` and `GET /v1/products/:id` also carries two server-computed stock fields (`hydrateProduct()` in `catalog.repository.ts`): `availableQuantity` (units sellable right now — non-expired batch stock for pharmacy products, `inventory_balances.quantity` otherwise) and `totalReceivedQuantity` (lifetime units ever added via `stock_movements` with a positive `quantity_change` — opening stock, purchases, adjustments in, transfers in, sale returns). Neither is accepted on write.
+Every product returned by `GET /v1/products`, `GET /v1/products/search` and `GET /v1/products/:id` also carries two server-computed stock fields (`hydrateProduct()` in `catalog.repository.ts`): `availableQuantity` (units sellable right now — non-expired batch stock for pharmacy products, `inventory_balances.quantity` otherwise) and `totalReceivedQuantity` (lifetime units ever added via `stock_movements` with a positive `quantity_change` — opening stock, purchases, adjustments in, transfers in, sale returns). Neither is accepted on write. A pharmacy product with an in-stock, unexpired batch also carries `catalogBatch` (`expiryDate`, per-tablet `mrpPaise`, `unitsPerPack`, whole-strip ex-GST `sellingPricePaise`, `quantity`) for the Inventory row. A label-barcode search replaces that snapshot with the pinned batch. Checkout does not read `catalogBatch`; the coherent-set fields (`batchSellingPricePaise`, `batchUnitsPerPack`, `batchUnitSellingPricePaise`) are unchanged.
 
 ## Customers (`customers.routes.ts`)
 
@@ -669,6 +669,22 @@ Per-pharmacy terminal licensing. Guard: `authenticate` + license guard, then `te
 **`X-Terminal-Key` header:** `POST /v1/sales`, `POST /v1/sales/:id/returns` and `POST /v1/sales/:id/void`
 require it. Missing/unknown/revoked/other-shop key gives `403 TERMINAL_NOT_REGISTERED`. The sale's
 `terminal_id` is derived from the key; the request body never names a terminal.
+
+## Shifts (`shifts.routes.ts`)
+
+Optional cash-drawer tracking for the terminal on the access token. Guard: `authenticate` + license
+guard, then `sales.create`, except force-close which requires `shifts.view`. Nothing on these routes
+reads `X-Terminal-Key` or a client-supplied terminal id. A sale does not call them.
+
+| Method | Path | Notes |
+|--------|------|-------|
+| POST | `/v1/shifts/open` | Body `{ openingFloatPaise }` (`openShiftSchema`, integer paise ≥ 0). `201` `ShiftView`. `409` when this terminal already has an `OPEN` shift. `404` if the token's terminal is not in the shop. |
+| GET | `/v1/shifts/current` | `ShiftSummaryView` or `null`. Expected cash, movements, and every payment method are computed, not stored. |
+| POST | `/v1/shifts/current/movements` | Body `{ type: 'CASH_IN' \| 'CASH_OUT', amountPaise, reason }` (reason 1–200). `201`. `409` message `NO_OPEN_SHIFT` when none is open. |
+| POST | `/v1/shifts/current/close` | Body `{ countedCashPaise, closingNote? }`. Returns the closed summary including signed `variancePaise`. Variance never rejects the call. |
+| GET | `/v1/shifts/history` | `{ items, page, pageSize, total }`. `page` default 1, `pageSize` default 20, max 100. Without `shifts.view`, `terminalId` / `from` / `to` are ignored and rows are `opened_by` = the caller. `mine=1` applies that same limit even for an admin. `from` is inclusive, `to` is exclusive, compared to `opened_at`. |
+| GET | `/v1/shifts/:id` | `ShiftSummaryView`. `404` unless the shift is in the caller's shop and (they opened it or they have `shifts.view`). |
+| POST | `/v1/shifts/:id/force-close` | `shifts.view`. Body `{ countedCashPaise?, closingNote? }`, both optional. No counted cash leaves `variancePaise` null. `404` for another shop. `409` if the shift is already closed. Audit action `SHIFT_FORCE_CLOSED` with `{ by: 'admin-force-close', expectedCashPaise, countedCashPaise, variancePaise }`. |
 
 ## Users (`users.routes.ts`)
 

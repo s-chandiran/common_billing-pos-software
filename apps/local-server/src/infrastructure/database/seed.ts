@@ -32,7 +32,14 @@ const ROLES: SeedRole[] = [
   {
     id: 'role-cashier',
     name: 'CASHIER',
-    permissions: ['sales.create', 'sales.view', 'customers.create', 'customers.view'],
+    permissions: [
+      'sales.create',
+      'sales.view',
+      'sales.return',
+      'sales.void',
+      'customers.create',
+      'customers.view',
+    ],
   },
   {
     id: 'role-inventory-manager',
@@ -76,6 +83,10 @@ const ALL_PERMISSIONS = [
     description: 'View and edit integration configuration (WhatsApp)',
   },
   { code: 'terminals.manage', description: 'Register, pair and revoke POS terminals' },
+  {
+    code: 'shifts.view',
+    description: 'View shift history across all terminals and force-close a stuck shift',
+  },
   {
     code: 'users.manage',
     description: 'Create and manage additional logins for this shop, within the paid seat limit',

@@ -13,7 +13,8 @@ export type AppView =
   | 'sales'
   | 'gst-summary'
   | 'reports'
-  | 'settings';
+  | 'settings'
+  | 'shift';
 
 const FALLBACK_BRAND = 'SRP Web Solutions';
 

@@ -7,6 +7,7 @@ import {
   createProductSchema,
   pharmacyImportSchema,
   assignLabelBarcodesSchema,
+  productListQuerySchema,
   productSearchSchema,
   updateBatchSchema,
   updateProductSchema,
@@ -110,8 +111,19 @@ export async function registerCatalogRoutes(
     '/v1/products',
     { preHandler: [...protectedPreHandlers, authorize('products.view')] },
     async (request, reply) => {
-      const products = await catalogService.listProducts(shopId(request));
-      reply.send({ success: true, data: products, requestId: request.id });
+      const query = productListQuerySchema.parse(request.query);
+      const page = query.page;
+      const pageSize = query.pageSize;
+      const { products, total } = await catalogService.listProducts(shopId(request), {
+        limit: pageSize,
+        offset: (page - 1) * pageSize,
+        ...(query.q ? { q: query.q } : {}),
+      });
+      reply.send({
+        success: true,
+        data: { items: products, page, pageSize, total },
+        requestId: request.id,
+      });
     },
   );
 
@@ -236,6 +248,7 @@ export async function registerCatalogRoutes(
             ...(line.freeQuantity ? { freeQuantity: line.freeQuantity } : {}),
             ...(line.hsnCode ? { hsnCode: line.hsnCode } : {}),
             ...(line.packSize ? { packSize: line.packSize } : {}),
+            ...(line.unitsPerPack !== undefined ? { unitsPerPack: line.unitsPerPack } : {}),
             ...(line.gstRatePercent !== undefined ? { gstRatePercent: line.gstRatePercent } : {}),
           })),
         );
@@ -276,6 +289,21 @@ export async function registerCatalogRoutes(
             : {}),
         });
         reply.status(201).send({ success: true, data: product, requestId: request.id });
+      } catch (err) {
+        mapDomainError(err);
+      }
+    },
+  );
+
+  app.delete(
+    '/v1/products/:id',
+    { preHandler: [...protectedPreHandlers, authorize('products.update')] },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      try {
+        const deleted = await catalogRepo.deleteProduct(shopId(request), id);
+        if (!deleted) throw new DomainError('NOT_FOUND', 'Product not found');
+        reply.send({ success: true, data: { id }, requestId: request.id });
       } catch (err) {
         mapDomainError(err);
       }

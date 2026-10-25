@@ -89,8 +89,11 @@ export class CatalogService {
     return product;
   }
 
-  listProducts(shopId: string, limit?: number): Promise<Product[]> {
-    return this.deps.catalogRepo.listProducts(shopId, limit ?? 500);
+  listProducts(
+    shopId: string,
+    query: { limit: number; offset: number; q?: string } = { limit: 100, offset: 0 },
+  ): Promise<{ products: Product[]; total: number }> {
+    return this.deps.catalogRepo.listProducts(shopId, query);
   }
 
   /**
@@ -189,6 +192,17 @@ export class CatalogService {
       const name = line.name.trim();
       const batchNumber = line.batchNumber.trim();
       const sellingPricePaise = line.sellingPricePaise ?? line.mrpPaise;
+      const unitsPerPack =
+        line.unitsPerPack != null && line.unitsPerPack >= 1 ? Math.trunc(line.unitsPerPack) : null;
+      // MRP is entered as the whole strip when a strip size is set, and stored per tablet.
+      const mrpPaise = unitsPerPack != null ? Math.round(line.mrpPaise / unitsPerPack) : line.mrpPaise;
+      const unitSellingPricePaise =
+        unitsPerPack != null ? Math.round(sellingPricePaise / unitsPerPack) : null;
+      const packSize = line.packSize?.trim()
+        ? line.packSize
+        : unitsPerPack != null
+          ? `${unitsPerPack} TABLET`
+          : undefined;
 
       try {
         if (!name) {
@@ -236,7 +250,8 @@ export class CatalogService {
             barcodes: [barcode],
             ...(line.gstRatePercent !== undefined ? { gstRatePercent: line.gstRatePercent } : {}),
             ...(line.hsnCode ? { hsnCode: line.hsnCode } : {}),
-            ...(line.packSize ? { packSize: line.packSize } : {}),
+            ...(packSize ? { packSize } : {}),
+            ...(unitsPerPack != null ? { unitsPerPack, unitSellingPricePaise } : {}),
           });
           productId = created.id;
           productsCreated++;
@@ -267,8 +282,9 @@ export class CatalogService {
             expiryDate: line.expiryDate,
             purchasePricePaise: line.purchasePricePaise,
             sellingPricePaise,
-            mrpPaise: line.mrpPaise,
+            mrpPaise,
             quantity,
+            ...(unitsPerPack != null ? { unitsPerPack, unitSellingPricePaise } : {}),
           });
           batchesAdded++;
           results.push({

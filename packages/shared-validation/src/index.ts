@@ -221,6 +221,9 @@ export const createSaleSchema = z.object({
   customerId: uuidSchema.optional(),
   items: z.array(saleItemSchema).min(1),
   payments: z.array(salePaymentSchema).min(1),
+  /** Pure payment-method substitute — covers part of the total alongside `payments`, never
+   *  reduces the taxable amount. Requires `customerId`. See docs/domain/customer-store-credit.md. */
+  storeCreditAppliedPaise: paiseSchema.optional(),
   notes: z.string().max(500).optional(),
   doctorName: z.string().max(200).optional().nullable(),
   patientName: z.string().max(200).optional().nullable(),
@@ -236,10 +239,15 @@ export const returnSaleItemSchema = z.object({
   quantity: z.number().int().positive(),
 });
 
+/** STORE_CREDIT additionally requires the sale to carry a customer; checked server-side,
+ *  never assumed from the body. CASH/CARD/UPI are recorded only — see refund-method gotcha. */
+export const refundMethodSchema = z.enum(['CASH', 'CARD', 'UPI', 'STORE_CREDIT']);
+
 export const createReturnSchema = z.object({
   clientTransactionId: uuidSchema,
   items: z.array(returnSaleItemSchema).min(1),
   reason: z.string().max(500).optional().nullable(),
+  refundMethod: refundMethodSchema.default('CASH'),
 });
 
 export type CreateReturnInput = z.infer<typeof createReturnSchema>;
@@ -265,6 +273,16 @@ export const saleSearchSchema = z.object({
 });
 
 export type SaleSearchInput = z.infer<typeof saleSearchSchema>;
+
+/** Query for the Inventory catalog (GET /v1/products). `q` matches name, HSN, any batch
+ *  number, the product barcode, or a printed batch label barcode. */
+export const productListQuerySchema = z.object({
+  q: z.string().trim().max(100).optional(),
+  page: z.coerce.number().int().positive().default(1),
+  pageSize: z.coerce.number().int().positive().max(100).default(100),
+});
+
+export type ProductListQuery = z.infer<typeof productListQuerySchema>;
 
 export const drugScheduleSchema = z.enum(['NONE', 'H', 'H1', 'X']);
 
@@ -479,6 +497,8 @@ export const pharmacyImportLineSchema = z.object({
   freeQuantity: z.number().int().nonnegative().optional(),
   hsnCode: z.string().max(16).optional(),
   packSize: z.string().max(64).optional(),
+  /** Tablets per strip. When set, `mrp` is the whole-strip MRP and is stored per tablet. */
+  unitsPerPack: z.number().int().positive().max(100000).optional(),
   gstRatePercent: z.number().nonnegative().max(100).optional(),
 });
 
@@ -661,6 +681,38 @@ export const registerTerminalSchema = z.object({
 });
 
 export type RegisterTerminalInput = z.infer<typeof registerTerminalSchema>;
+
+/** Opening float for the terminal's current drawer. A sale does not require this. */
+export const openShiftSchema = z.object({
+  openingFloatPaise: z.number().int().min(0),
+});
+
+export type OpenShiftInput = z.infer<typeof openShiftSchema>;
+
+/** Cash added to or removed from the open drawer's float. */
+export const shiftMovementSchema = z.object({
+  type: z.enum(['CASH_IN', 'CASH_OUT']),
+  amountPaise: z.number().int().positive(),
+  reason: z.string().trim().min(1).max(200),
+});
+
+export type ShiftMovementInput = z.infer<typeof shiftMovementSchema>;
+
+/** Counted drawer at close. Variance is recorded and never rejects the close. */
+export const closeShiftSchema = z.object({
+  countedCashPaise: z.number().int().min(0),
+  closingNote: z.string().trim().max(500).optional(),
+});
+
+export type CloseShiftInput = z.infer<typeof closeShiftSchema>;
+
+/** Admin force-close. Both fields are optional — the drawer may not have been counted. */
+export const forceCloseShiftSchema = z.object({
+  countedCashPaise: z.number().int().min(0).optional(),
+  closingNote: z.string().trim().max(500).optional(),
+});
+
+export type ForceCloseShiftInput = z.infer<typeof forceCloseShiftSchema>;
 
 /** Vendor-only. Total entitlement = plan.included_terminals + extraTerminals. */
 export const setTerminalEntitlementSchema = z.object({

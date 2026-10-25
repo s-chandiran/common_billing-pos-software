@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm run build
+
+      - run: npm run typecheck
+
+      - run: npm test
+        env:
+          # DB-backed suites (auth/tenant-isolation/etc.) self-skip without DB_* —
+          # see the "Testing on Windows / MySQL" gotcha in .claude/CLAUDE.md. Wiring
+          # a real MySQL service container for CI is a separate follow-up; this job
+          # intentionally runs only the DB-independent subset for now.
+          CI: true
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm audit --audit-level=high
+        continue-on-error: true

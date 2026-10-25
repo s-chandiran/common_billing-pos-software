@@ -11,6 +11,9 @@ export interface Customer {
   address: string | null;
   gender: GenderCode | null;
   isActive: boolean;
+  /** Running store-credit balance owed to the customer (docs/domain/customer-store-credit.md).
+   *  Never negative; earned by a STORE_CREDIT return, spent at a later checkout. */
+  creditBalancePaise: number;
   createdAt: string;
   updatedAt: string;
 }

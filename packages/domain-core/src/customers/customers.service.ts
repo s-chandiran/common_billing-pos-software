@@ -122,7 +122,21 @@ export class CustomersService {
     if (patch.age !== undefined) next.age = validateAge(patch.age);
     if (patch.address !== undefined) next.address = optionalText(patch.address);
     if (patch.gender !== undefined) next.gender = validateGender(patch.gender);
-    if (patch.isActive !== undefined) next.isActive = patch.isActive;
+    if (patch.isActive !== undefined) {
+      // Blocked while a store-credit balance is outstanding (docs/domain/customer-store-credit.md,
+      // resolved) — keeps the customer visible/collectible until the shop's liability to them
+      // is settled, rather than a liability quietly becoming unreachable.
+      if (patch.isActive === false) {
+        const current = await this.getCustomer(shopId, id);
+        if (current.creditBalancePaise > 0) {
+          throw new DomainError(
+            'CONFLICT',
+            'Cannot deactivate a customer with an outstanding store-credit balance',
+          );
+        }
+      }
+      next.isActive = patch.isActive;
+    }
 
     const updated = await this.deps.customersRepo.updateCustomer(
       shopId,

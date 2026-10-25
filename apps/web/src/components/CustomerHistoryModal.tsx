@@ -1,6 +1,13 @@
 import { useEffect, useState } from 'react';
 import { formatPaise } from '@retail-pos/shared-utils';
-import { listSales, type Customer, type SaleListResult, type SaleStatus } from '../api/pos-api.js';
+import {
+  listCustomerCreditLedger,
+  listSales,
+  type Customer,
+  type CreditLedgerResult,
+  type SaleListResult,
+  type SaleStatus,
+} from '../api/pos-api.js';
 import { ApiError } from '../api/client.js';
 import { getAccessToken } from '../lib/session.js';
 import { SaleDetailModal } from './SaleDetailModal.js';
@@ -8,6 +15,117 @@ import { IconEye } from './ActionIcons.js';
 import { TooltipButton } from './TooltipButton.js';
 
 const PAGE_SIZE = 20;
+
+const CREDIT_DIRECTION_LABELS: Record<'EARNED' | 'SPENT', string> = {
+  EARNED: 'Earned (return)',
+  SPENT: 'Spent (sale)',
+};
+
+/** Balance + ledger for one customer's running store-credit balance
+ *  (docs/domain/customer-store-credit.md). Loads its own small page lazily — this
+ *  section is usually empty, so it shouldn't slow down the sales-history load above it. */
+function StoreCreditSection({ customer }: { customer: Customer }) {
+  const token = getAccessToken();
+  const [ledger, setLedger] = useState<CreditLedgerResult | null>(null);
+  const [ledgerPage, setLedgerPage] = useState(1);
+  const [ledgerError, setLedgerError] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    if (!token || !expanded) return;
+    let cancelled = false;
+    setLedgerError(null);
+    listCustomerCreditLedger(token, customer.id, { page: ledgerPage, pageSize: PAGE_SIZE })
+      .then((data) => {
+        if (!cancelled) setLedger(data);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setLedgerError(
+            err instanceof ApiError || err instanceof Error ? err.message : 'Could not load store credit history',
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [token, customer.id, ledgerPage, expanded]);
+
+  const totalPages = ledger ? Math.max(1, Math.ceil(ledger.total / PAGE_SIZE)) : 1;
+
+  return (
+    <div className="store-credit-section" style={{ marginTop: 16 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <p style={{ margin: 0 }}>
+          Store credit balance: <strong>{formatPaise(customer.creditBalancePaise)}</strong>
+        </p>
+        <button type="button" className="link-button" onClick={() => setExpanded((v) => !v)}>
+          {expanded ? 'Hide history' : 'Show history'}
+        </button>
+      </div>
+
+      {expanded ? (
+        <>
+          {ledgerError ? <p className="error">{ledgerError}</p> : null}
+          {!ledger && !ledgerError ? <p className="muted">Loading…</p> : null}
+          {ledger && ledger.items.length === 0 ? (
+            <p className="muted list-empty">No store-credit activity yet.</p>
+          ) : null}
+          {ledger && ledger.items.length > 0 ? (
+            <>
+              <div className="table-wrap">
+                <table className="dashboard-table table-card-mobile">
+                  <thead>
+                    <tr>
+                      <th>Date</th>
+                      <th>Type</th>
+                      <th>Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {ledger.items.map((entry) => (
+                      <tr key={entry.id}>
+                        <td data-label="Date">{new Date(entry.createdAt).toLocaleString()}</td>
+                        <td data-label="Type">{CREDIT_DIRECTION_LABELS[entry.direction]}</td>
+                        <td data-label="Amount">
+                          {entry.direction === 'EARNED' ? '+' : '-'}
+                          {formatPaise(entry.amountPaise)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {totalPages > 1 ? (
+                <div className="row-actions">
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={ledgerPage <= 1}
+                    onClick={() => setLedgerPage((p) => p - 1)}
+                  >
+                    Previous
+                  </button>
+                  <span className="muted">
+                    Page {ledgerPage} of {totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={ledgerPage >= totalPages}
+                    onClick={() => setLedgerPage((p) => p + 1)}
+                  >
+                    Next
+                  </button>
+                </div>
+              ) : null}
+            </>
+          ) : null}
+        </>
+      ) : null}
+    </div>
+  );
+}
 
 const STATUS_LABELS: Record<SaleStatus, string> = {
   COMPLETED: 'Completed',
@@ -145,6 +263,8 @@ export function CustomerHistoryModal({ customer, onClose }: CustomerHistoryModal
               ) : null}
             </>
           ) : null}
+
+          <StoreCreditSection customer={customer} />
         </div>
       </div>
       {openSaleId ? <SaleDetailModal saleId={openSaleId} onClose={() => setOpenSaleId(null)} /> : null}

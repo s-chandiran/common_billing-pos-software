@@ -127,6 +127,25 @@ export function lineStripRatePaise(line: CartLine): number {
   return line.exGstUnitPricePaise ?? line.unitPricePaise;
 }
 
+/** Search-row prices, ex-GST, matching the cart's Strip Rate and the per-tablet charge basis.
+ *  A strip-priced product quotes the strip as the main figure (that is what Enter adds) and
+ *  the tablet beside it. A product with no strip quotes the single unit price once. */
+export function searchSuggestionPrices(product: AddableProduct): {
+  primaryPaise: number;
+  unitsPerPack: number | null;
+  tabletPaise: number | null;
+} {
+  const { unitsPerPack, stripPricePaise } = resolveStripPricing(product);
+  if (unitsPerPack != null && unitsPerPack >= 1 && stripPricePaise != null) {
+    return {
+      primaryPaise: stripPricePaise,
+      unitsPerPack,
+      tabletPaise: exGstUnitPricePaise(product),
+    };
+  }
+  return { primaryPaise: exGstUnitPricePaise(product), unitsPerPack: null, tabletPaise: null };
+}
+
 /** Quantity a Strip-mode +/- step or add moves by; Tablet mode always steps by 1 base unit. */
 export function unitStep(line: Pick<CartLine, 'unitMode' | 'unitsPerPack'>): number {
   return line.unitMode === 'STRIP' ? (line.unitsPerPack ?? 1) : 1;

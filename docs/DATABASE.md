@@ -742,6 +742,7 @@ Migrations live in `apps/local-server/src/infrastructure/database/migrations/`, 
 | `044_platform_notification_credentials.sql` | `platform_notification_credentials` - runtime provider connection details (SMTP, Meta WhatsApp) for platform notifications. Plain values in `value_plain`, secrets AES-256-GCM in `value_encrypted`; the master key stays in the environment. See § 29 |
 | `043_platform_notification_settings.sql` | `platform_notification_settings` — platform-wide email/WhatsApp enable + sandbox/live mode and per-event toggles (8 allow-listed keys, all seeded off/sandbox). State only; no credentials; no shop/tenant scope. See § 28 |
 | `042_signup_otp.sql` | `signup_verifications` — hashed one-time codes bound to channel + normalized email/phone target, 10 min expiry, 5-attempt limit, `suppressed` rows for registered targets. See § 27 and `docs/screens/signup.md` |
+| `052_shift_cash_drawer.sql` | `shifts`, `shift_movements`. One `OPEN` shift per terminal is enforced in application code, not by a unique index. Permission `shifts.view` granted to `SUPER_ADMIN`. See `docs/BUSINESS_RULES.md` § Shift & Cash-Drawer Management |
 
 \*Original names from `005`; renamed by `007`.
 

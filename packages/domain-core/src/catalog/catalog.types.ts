@@ -76,6 +76,12 @@ export interface Product {
   batchUnitsPerPack?: number | null;
   batchUnitSellingPricePaise?: Paise | null;
   /**
+   * Display snapshot of the earliest sellable batch (or the pinned label batch).
+   * Inventory uses this for Pack, expiry, MRP, ex-GST selling price, and strip qty.
+   * It is not the coherent-set used by checkout — those fields stay above.
+   */
+  catalogBatch?: CatalogStockBatch | null;
+  /**
    * Units that checkout can actually sell right now.
    * Pharmacy: sum of non-expired batch quantities. Other products: inventory_balances.
    */
@@ -88,6 +94,17 @@ export interface Product {
   totalReceivedQuantity?: number;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Inventory-list snapshot of one batch. Display only; checkout must not read it. */
+export interface CatalogStockBatch {
+  expiryDate: string;
+  /** Per tablet, same storage as product_batches.mrp_paise. */
+  mrpPaise: Paise;
+  unitsPerPack: number | null;
+  /** Whole-strip ex-GST selling price, same figure as the batch grid. */
+  sellingPricePaise: Paise;
+  quantity: number;
 }
 
 export interface ProductBatch {
@@ -152,6 +169,8 @@ export interface PharmacyImportLineInput {
   freeQuantity?: number;
   hsnCode?: string | null;
   packSize?: string | null;
+  /** Tablets per strip. `mrpPaise` is the whole-strip MRP and is stored per tablet. */
+  unitsPerPack?: number | null;
   gstRatePercent?: number;
 }
 
@@ -204,7 +223,12 @@ export interface CatalogRepository {
   ): Promise<Product | null>;
   findProduct(shopId: string, id: string): Promise<Product | null>;
   findProductByName(shopId: string, name: string): Promise<Product | null>;
-  listProducts(shopId: string, limit?: number): Promise<Product[]>;
+  /** Active products, one page. `q` is a contains-match on name, HSN, batch number, product
+   *  barcode, or batch label barcode. Blank `q` is the full active catalog. */
+  listProducts(
+    shopId: string,
+    query?: { limit?: number; offset?: number; q?: string },
+  ): Promise<{ products: Product[]; total: number }>;
   /**
    * Runs exactly one query per call. `match` picks the name pattern: 'PREFIX' (default) for
    * `name LIKE 'term%'`, 'CONTAINS' for `name LIKE '%term%'`. Deciding whether to run the

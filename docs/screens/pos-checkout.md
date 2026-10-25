@@ -107,7 +107,10 @@ table scrolls internally, so the checkout panel is never pushed off screen by a 
   Closing the modal calls `POST /v1/scanner/sessions/:id/close`. There is no websocket/SSE
   anywhere in this codebase — this is deliberately polling, the same "near-live" pattern as the
   Dashboard's 60s refresh, just faster because it needs to feel live mid-bill.
-- A small **🎥** icon button next to it keeps the original single-device behaviour: it opens
+- **Shift** is still wired (`onOpenShift` → `AppView` `shift`, [shift.md](shift.md)) but the
+  **💰 Shift** button in this row is hidden (`hidden` on the button). Opening a shift is optional
+  and never blocks Charge. Remove `hidden` to show the button again.
+- A small **🎥** icon button in the same row keeps the original single-device behaviour: it opens
   `CameraScannerModal` ([CameraScannerModal.tsx](../../apps/web/src/components/CameraScannerModal.tsx))
   and decodes from *this* device's own camera via `@zxing/browser`'s `BrowserMultiFormatReader` (no
   format restriction — 1D barcodes, QR, DataMatrix, etc. are all tried), for a desktop/laptop with
@@ -127,7 +130,7 @@ table scrolls internally, so the checkout panel is never pushed off screen by a 
 - **Keys** opens a modal listing the keyboard shortcuts, grouped into **The Bill** (F1/F2/F3/F5/F6/F9)
   and **Lines** (the row-level Enter/Ctrl+Delete behaviour) — previously a flat list, restyled into
   two cards to match the reference's grouped layout; also reachable from the bill bar's `?` icon.
-- Suggestion dropdown (max 10) showing name + selling price.
+- Suggestion dropdown (max 10) showing the name and the ex-GST price of what Enter will add. A strip-priced medicine shows the strip price (`₹30.00 / strip`) with the per-tablet price smaller beside it (`₹1.50 / tab`). A product with no strip shows its single unit price. Both figures are ex-GST, the same numbers the cart's Strip Rate and the per-tablet charge basis use.
 - Status line (green) and error line (red) sit under the bar.
 
 **Cart table** (`.cart-table`) — header with live item count and **Clear**; columns

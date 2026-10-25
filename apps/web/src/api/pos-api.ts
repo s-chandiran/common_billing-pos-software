@@ -74,6 +74,7 @@ export interface SaleResult {
   subtotalPaise: number;
   totalPaise: number;
   mrpTotalPaise: number;
+  storeCreditAppliedPaise: number;
   items: Array<{
     id: string;
     productId: string;
@@ -430,6 +431,8 @@ export function createSale(
       batchId?: string;
     }>;
     payments: Array<{ method: 'CASH' | 'CARD' | 'UPI'; amountPaise: number }>;
+    /** Pure payment-method substitute; requires customerId. See docs/domain/customer-store-credit.md. */
+    storeCreditAppliedPaise?: number;
     doctorName?: string;
     customerId?: string;
     patientName?: string;
@@ -441,6 +444,73 @@ export function createSale(
   // The server derives the sale's terminal from this key; the body never names one.
   const terminalKey = getTerminalKey();
   return apiRequest<SaleResult>('/v1/sales', {
+    method: 'POST',
+    token,
+    ...(terminalKey ? { headers: { 'X-Terminal-Key': terminalKey } } : {}),
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface ReturnSaleLine {
+  saleItemId: string;
+  productId: string;
+  batchId: string | null;
+  quantity: number;
+  lineTotalPaise: number;
+  cgstPaise: number;
+  sgstPaise: number;
+  mrpPaise: number;
+}
+
+export type RefundMethod = 'CASH' | 'CARD' | 'UPI' | 'STORE_CREDIT';
+
+export interface ReturnSaleResult {
+  id: string;
+  returnNumber: string;
+  saleId: string;
+  totalRefundPaise: number;
+  refundMethod: RefundMethod;
+  items: ReturnSaleLine[];
+  createdAt: string;
+}
+
+/** `sales.return` + a registered terminal (same gate as createSale) — see sales.routes.ts.
+ *  STORE_CREDIT requires the sale to carry a customer; the server 400s otherwise. */
+export function returnSale(
+  token: string,
+  saleId: string,
+  payload: {
+    clientTransactionId: string;
+    items: Array<{ saleItemId: string; quantity: number }>;
+    reason?: string | null;
+    refundMethod?: RefundMethod;
+  },
+) {
+  const terminalKey = getTerminalKey();
+  return apiRequest<ReturnSaleResult>(`/v1/sales/${encodeURIComponent(saleId)}/returns`, {
+    method: 'POST',
+    token,
+    ...(terminalKey ? { headers: { 'X-Terminal-Key': terminalKey } } : {}),
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface VoidSaleResult {
+  id: string;
+  voidNumber: string;
+  saleId: string;
+  createdAt: string;
+}
+
+/** `sales.void` + a registered terminal (same gate as createSale). Refused with 409 CONFLICT
+ *  when the sale already has a return — see the voidSaleAtomic guard in sales.repository.ts. */
+export function voidSale(
+  token: string,
+  saleId: string,
+  payload: { clientTransactionId: string; reason?: string | null },
+) {
+  const terminalKey = getTerminalKey();
+  return apiRequest<VoidSaleResult>(`/v1/sales/${encodeURIComponent(saleId)}/void`, {
     method: 'POST',
     token,
     ...(terminalKey ? { headers: { 'X-Terminal-Key': terminalKey } } : {}),
@@ -586,6 +656,19 @@ export interface CatalogProduct {
   hsnCode?: string | null;
   packSize?: string | null;
   barcodes: string[];
+  /**
+   * Soonest sellable batch, for the catalog row only. Absent when the product has no
+   * in-stock, unexpired batch. Checkout does not read this.
+   */
+  catalogBatch?: {
+    expiryDate: string;
+    /** Per tablet. */
+    mrpPaise: number;
+    unitsPerPack: number | null;
+    /** Whole-strip ex-GST selling price. */
+    sellingPricePaise: number;
+    quantity: number;
+  } | null;
   /** Units currently sellable (non-expired batch stock for pharmacy, inventory_balances otherwise). */
   availableQuantity?: number;
   /** Lifetime units ever added to stock (purchases, opening stock, adjustments in, returns). */
@@ -604,6 +687,7 @@ export interface PharmacyImportLineInput {
   freeQuantity?: number;
   hsnCode?: string;
   packSize?: string;
+  unitsPerPack?: number;
   gstRatePercent?: number;
 }
 
@@ -653,9 +737,12 @@ export interface SaleDetail {
   discountPaise: number;
   taxPaise: number;
   totalPaise: number;
+  /** Null for a walk-in sale. Store credit as a refund method is only offered when set. */
+  customerId: string | null;
   patientName: string | null;
   doctorName: string | null;
   items: Array<{
+    saleItemId: string;
     productName: string;
     batchNumber: string | null;
     expiryDate: string | null;
@@ -664,16 +751,40 @@ export interface SaleDetail {
     lineTotalPaise: number;
     cgstRatePercent: number;
     sgstRatePercent: number;
+    /** Sum of this line's prior returns, 0 if never returned. Display only — the return/void
+     *  endpoints always recompute from a fresh server-side read, never trust this. */
+    returnedQuantity: number;
+    /** For the strip-equivalent hint (quantity / unitsPerPack); null when the product has no
+     *  strip pricing. */
+    unitsPerPack: number | null;
   }>;
   payments: Array<{ method: string; amountPaise: number }>;
+  /** True once any line on this sale has a return. Gates the Void button — void is refused
+   *  server-side once this is true (see the voidSaleAtomic guard). */
+  hasReturns: boolean;
 }
 
 export function getSale(token: string, saleId: string) {
   return apiRequest<SaleDetail>(`/v1/sales/${encodeURIComponent(saleId)}`, { token });
 }
 
-export function listProducts(token: string) {
-  return apiRequest<CatalogProduct[]>('/v1/products', { token });
+export interface CatalogListResult {
+  items: CatalogProduct[];
+  page: number;
+  pageSize: number;
+  total: number;
+}
+
+export function listProducts(
+  token: string,
+  params: { q?: string; page?: number; pageSize?: number } = {},
+) {
+  const usp = new URLSearchParams();
+  if (params.q) usp.set('q', params.q);
+  if (params.page) usp.set('page', String(params.page));
+  if (params.pageSize) usp.set('pageSize', String(params.pageSize));
+  const query = usp.toString();
+  return apiRequest<CatalogListResult>(`/v1/products${query ? `?${query}` : ''}`, { token });
 }
 
 export interface LabelBatch {
@@ -782,6 +893,10 @@ export interface UpdateProductInput {
   isActive?: boolean;
 }
 
+export function deleteProduct(token: string, id: string) {
+  return apiRequest<{ id: string }>(`/v1/products/${id}`, { method: 'DELETE', token });
+}
+
 export function updateProduct(token: string, id: string, patch: UpdateProductInput) {
   return apiRequest<CatalogProduct>(`/v1/products/${id}`, {
     method: 'PATCH',
@@ -880,6 +995,8 @@ export interface Customer {
   address: string | null;
   gender: GenderCode | null;
   isActive: boolean;
+  /** Running store-credit balance owed to the customer. Never negative. */
+  creditBalancePaise: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -917,9 +1034,39 @@ export function updateCustomer(token: string, id: string, patch: Partial<Custome
   });
 }
 
-/** Soft delete — the API flips is_active, it does not remove the row. */
+/** Soft delete — the API flips is_active, it does not remove the row. Refused (409) while
+ *  the customer has an outstanding store-credit balance. */
 export function deleteCustomer(token: string, id: string) {
   return apiRequest<Customer>(`/v1/customers/${id}`, { method: 'DELETE', token });
+}
+
+export interface CreditLedgerEntry {
+  id: string;
+  direction: 'EARNED' | 'SPENT';
+  amountPaise: number;
+  saleId: string | null;
+  saleReturnId: string | null;
+  createdAt: string;
+}
+
+export interface CreditLedgerResult {
+  items: CreditLedgerEntry[];
+  total: number;
+}
+
+export function listCustomerCreditLedger(
+  token: string,
+  customerId: string,
+  params: { page?: number; pageSize?: number } = {},
+) {
+  const usp = new URLSearchParams();
+  if (params.page) usp.set('page', String(params.page));
+  if (params.pageSize) usp.set('pageSize', String(params.pageSize));
+  const query = usp.toString();
+  return apiRequest<CreditLedgerResult>(
+    `/v1/customers/${customerId}/credit-ledger${query ? `?${query}` : ''}`,
+    { token },
+  );
 }
 
 export type PurchaseMatchStatus = 'MATCHED' | 'UNMATCHED' | 'NEW' | 'SKIPPED';
@@ -1230,6 +1377,124 @@ export function getStockReport(token: string, q: string) {
 
 export function downloadReport(token: string, path: string, params: Record<string, string | undefined>) {
   return apiRequestBlob(`${path}${reportSearch(params)}`, token);
+}
+
+export interface ShiftView {
+  id: string;
+  shopId: string;
+  terminalId: string;
+  status: 'OPEN' | 'CLOSED';
+  openingFloatPaise: number;
+  openedBy: string | null;
+  openedAt: string;
+  countedCashPaise: number | null;
+  closingNote: string | null;
+  closedBy: string | null;
+  closedAt: string | null;
+  createdAt: string;
+}
+
+export interface ShiftMovementView {
+  id: string;
+  shiftId: string;
+  type: 'CASH_IN' | 'CASH_OUT';
+  amountPaise: number;
+  reason: string | null;
+  createdBy: string | null;
+  createdAt: string;
+}
+
+export interface PaymentMethodTotal {
+  method: string;
+  totalPaise: number;
+  txCount: number;
+}
+
+export interface ShiftSummaryView extends ShiftView {
+  movements: ShiftMovementView[];
+  payments: PaymentMethodTotal[];
+  cashSalesPaise: number;
+  cashRefundsPaise: number;
+  expectedCashPaise: number;
+  variancePaise: number | null;
+}
+
+export interface ShiftHistoryPage {
+  items: ShiftView[];
+  page: number;
+  pageSize: number;
+  total: number;
+}
+
+export interface ShiftHistoryQuery {
+  mine?: boolean;
+  terminalId?: string;
+  from?: string;
+  to?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+function shiftHistorySearch(query: ShiftHistoryQuery): string {
+  const params = new URLSearchParams();
+  if (query.mine) params.set('mine', '1');
+  if (query.terminalId) params.set('terminalId', query.terminalId);
+  if (query.from) params.set('from', query.from);
+  if (query.to) params.set('to', query.to);
+  if (query.page) params.set('page', String(query.page));
+  if (query.pageSize) params.set('pageSize', String(query.pageSize));
+  const text = params.toString();
+  return text ? `?${text}` : '';
+}
+
+export function openShift(token: string, openingFloatPaise: number) {
+  return apiRequest<ShiftView>('/v1/shifts/open', {
+    method: 'POST',
+    token,
+    body: JSON.stringify({ openingFloatPaise }),
+  });
+}
+
+export function getCurrentShift(token: string) {
+  return apiRequest<ShiftSummaryView | null>('/v1/shifts/current', { token });
+}
+
+export function recordShiftMovement(
+  token: string,
+  input: { type: 'CASH_IN' | 'CASH_OUT'; amountPaise: number; reason: string },
+) {
+  return apiRequest<ShiftMovementView>('/v1/shifts/current/movements', {
+    method: 'POST',
+    token,
+    body: JSON.stringify(input),
+  });
+}
+
+export function closeShift(token: string, countedCashPaise: number, closingNote?: string) {
+  return apiRequest<ShiftSummaryView>('/v1/shifts/current/close', {
+    method: 'POST',
+    token,
+    body: JSON.stringify({ countedCashPaise, closingNote: closingNote || undefined }),
+  });
+}
+
+export function listShiftHistory(token: string, query: ShiftHistoryQuery) {
+  return apiRequest<ShiftHistoryPage>(`/v1/shifts/history${shiftHistorySearch(query)}`, { token });
+}
+
+export function getShift(token: string, shiftId: string) {
+  return apiRequest<ShiftSummaryView>(`/v1/shifts/${shiftId}`, { token });
+}
+
+export function forceCloseShift(token: string, shiftId: string, countedCashPaise?: number, closingNote?: string) {
+  return apiRequest<ShiftSummaryView>(`/v1/shifts/${shiftId}/force-close`, {
+    method: 'POST',
+    token,
+    body: JSON.stringify({
+      ...(countedCashPaise != null ? { countedCashPaise } : {}),
+      ...(closingNote ? { closingNote } : {}),
+    }),
+  });
 }
 
 export interface TerminalView {

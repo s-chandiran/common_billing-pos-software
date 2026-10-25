@@ -123,7 +123,7 @@ describe('catalog vertical slice', () => {
     expect(batchRes.statusCode).toBe(400);
   });
 
-  it('rejects batch where sellingPricePaise exceeds mrpPaise', async () => {
+  it('stores a selling price above MRP unchanged', async () => {
     const productRes = await app.inject({
       method: 'POST',
       url: '/v1/products',
@@ -149,7 +149,9 @@ describe('catalog vertical slice', () => {
         quantity: 10,
       },
     });
-    expect(batchRes.statusCode).toBe(400);
+    expect(batchRes.statusCode).toBe(201);
+    expect(batchRes.json().data.sellingPricePaise).toBe(1500);
+    expect(batchRes.json().data.mrpPaise).toBe(1000);
   });
 
   it('round-trips each drug schedule value', async () => {

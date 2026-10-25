@@ -10,7 +10,11 @@ Files here: `nginx.prod.conf`, `admin-allow.conf`, `backup.sh`; overlay: `../doc
 4. Replace `pos.example.com` in `deploy/nginx.prod.conf` (3 places) with your domain.
 5. Certificate: `mkdir -p /var/www/certbot`, then run certbot in standalone mode once
    (`certbot certonly --standalone -d <domain>`, nothing else may hold port 80) so
-   `/etc/letsencrypt/live/<domain>/` exists. Renewal: cron `certbot renew --webroot -w /var/www/certbot --deploy-hook "docker compose -f docker-compose.yml -f docker-compose.prod.yml exec web nginx -s reload"`.
+   `/etc/letsencrypt/live/<domain>/` exists. Renewal is automated via `deploy/certbot-renew.sh`
+   (same cron convention as the backup script below) — add once via `crontab -e`:
+   `0 3 * * * cd /opt/retail-pos && ./deploy/certbot-renew.sh >> /var/log/certbot-renew.log 2>&1`.
+   certbot only actually renews within the last 30 days of validity, so a daily run is a
+   no-op most days; the script's `--deploy-hook` reloads nginx only on a real renewal.
 6. `cp .env.example .env` and fill **every** value (see below). Set `FRONTEND_ORIGIN` and `PUBLIC_BASE_URL` to `https://<domain>`.
 7. Edit `deploy/admin-allow.conf` to your office/VPN IP(s). Until you do, the vendor portal returns 403 to everyone.
 

@@ -4,13 +4,15 @@ import {
   fetchInvoicePdfBlob,
   fetchInvoiceHtml,
   listSales,
+  voidSale,
   type SaleListItem,
   type SaleStatus,
 } from '../api/pos-api.js';
 import { ApiError } from '../api/client.js';
 import { downloadBlob, printReceiptHtml } from '../lib/print.js';
-import { getAccessToken } from '../lib/session.js';
+import { getAccessToken, userHasPermission } from '../lib/session.js';
 import { SaleDetailModal } from '../components/SaleDetailModal.js';
+import { ReturnModal } from '../components/ReturnModal.js';
 import { IconEye } from '../components/ActionIcons.js';
 import { TooltipButton } from '../components/TooltipButton.js';
 
@@ -52,11 +54,21 @@ export function SalesPage() {
   const [to, setTo] = useState('');
   const [status, setStatus] = useState<SaleStatus | ''>('');
   const [detailId, setDetailId] = useState<string | null>(null);
+  const [returnTargetId, setReturnTargetId] = useState<string | null>(null);
+  // Bumped after a successful return/void to re-run the list fetch below without duplicating it.
+  const [refreshTick, setRefreshTick] = useState(0);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  // Which row's Print/PDF button is mid-flight, so only that row disables.
-  const [busy, setBusy] = useState<{ id: string; kind: 'print' | 'pdf' } | null>(null);
+  // Which row's Print/PDF/Void button is mid-flight, so only that row disables.
+  const [busy, setBusy] = useState<{ id: string; kind: 'print' | 'pdf' | 'void' } | null>(null);
+
+  const canReturn = userHasPermission('sales.return');
+  const canVoid = userHasPermission('sales.void');
+
+  // Reuse the same clientTransactionId when retrying an identical void after a failure (same
+  // convention as PosPage's checkout / ReturnModal) — any change of target sale produces a new id.
+  const pendingVoid = useRef<{ key: string; id: string } | null>(null);
 
   // Guards against a slow earlier filter combination overwriting a newer one.
   const requestSeq = useRef(0);
@@ -96,7 +108,7 @@ export function SalesPage() {
     }, SEARCH_DEBOUNCE_MS);
 
     return () => clearTimeout(timer);
-  }, [token, search, from, to, status, page]);
+  }, [token, search, from, to, status, page, refreshTick]);
 
   // Any filter change invalidates the current page number — page 4 of the old
   // result set is rarely a page at all in the new one.
@@ -125,6 +137,37 @@ export function SalesPage() {
       downloadBlob(blob, `${sale.invoiceNumber}.pdf`);
     } catch (err) {
       setError(errorMessage(err, 'Could not download the invoice PDF'));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleVoid(sale: SaleListItem) {
+    if (!token) return;
+    const confirmed = window.confirm(
+      `Void bill ${sale.invoiceNumber} (${formatPaise(sale.totalPaise)})? This fully reverses the sale ` +
+        'and restocks every item. This cannot be undone from here.',
+    );
+    if (!confirmed) return;
+
+    const reason = window.prompt('Reason for void (optional):', '') ?? '';
+    const key = JSON.stringify({ saleId: sale.id, reason });
+    if (pendingVoid.current?.key !== key) {
+      pendingVoid.current = { key, id: crypto.randomUUID() };
+    }
+
+    setBusy({ id: sale.id, kind: 'void' });
+    setError(null);
+    try {
+      await voidSale(token, sale.id, {
+        clientTransactionId: pendingVoid.current.id,
+        ...(reason.trim() ? { reason: reason.trim() } : {}),
+      });
+      setRefreshTick((t) => t + 1);
+    } catch (err) {
+      // Surfaced verbatim — e.g. the backend's "Sale already has a return and cannot be voided"
+      // when a partial return happened after the list last loaded.
+      setError(errorMessage(err, 'Could not void this sale'));
     } finally {
       setBusy(null);
     }
@@ -297,6 +340,28 @@ export function SalesPage() {
                           >
                             {busy?.id === sale.id && busy.kind === 'pdf' ? '…' : '⬇'}
                           </TooltipButton>
+                          {sale.status === 'COMPLETED' && canReturn ? (
+                            <TooltipButton
+                              type="button"
+                              className="ghost icon-btn"
+                              tooltip={`Return items from ${sale.invoiceNumber}`}
+                              onClick={() => setReturnTargetId(sale.id)}
+                              disabled={busy !== null}
+                            >
+                              ↩
+                            </TooltipButton>
+                          ) : null}
+                          {sale.status === 'COMPLETED' && canVoid ? (
+                            <TooltipButton
+                              type="button"
+                              className="ghost icon-btn danger"
+                              tooltip={`Void ${sale.invoiceNumber}`}
+                              onClick={() => void handleVoid(sale)}
+                              disabled={busy !== null}
+                            >
+                              {busy?.id === sale.id && busy.kind === 'void' ? '…' : '⊘'}
+                            </TooltipButton>
+                          ) : null}
                         </div>
                       </td>
                     </tr>
@@ -334,6 +399,13 @@ export function SalesPage() {
         )}
       </section>
       {detailId ? <SaleDetailModal saleId={detailId} onClose={() => setDetailId(null)} /> : null}
+      {returnTargetId ? (
+        <ReturnModal
+          saleId={returnTargetId}
+          onClose={() => setReturnTargetId(null)}
+          onDone={() => setRefreshTick((t) => t + 1)}
+        />
+      ) : null}
     </div>
   );
 }

@@ -123,6 +123,9 @@ export async function registerSalesRoutes(
           ...(item.batchId !== undefined ? { batchId: item.batchId } : {}),
         })),
         payments: body.payments,
+        ...(body.storeCreditAppliedPaise !== undefined
+          ? { storeCreditAppliedPaise: body.storeCreditAppliedPaise }
+          : {}),
         ...(body.customerId !== undefined ? { customerId: body.customerId } : {}),
         ...(body.notes !== undefined ? { notes: body.notes } : {}),
         ...(body.doctorName !== undefined ? { doctorName: body.doctorName } : {}),
@@ -158,6 +161,7 @@ export async function registerSalesRoutes(
         createdBy: request.auth?.sub ?? null,
         reason: body.reason ?? null,
         items: body.items,
+        refundMethod: body.refundMethod,
       });
 
       reply.status(201).send({ success: true, data: result, requestId: request.id });

@@ -26,6 +26,17 @@ describe('parseImportText', () => {
     expect(lines[0]?.quantity).toBe(50);
   });
 
+  it('keeps units per pack and ignores it when omitted', () => {
+    const withPack = parseImportText(`[
+      {"name":"SWASACE","batchNumber":"B1","expiryDate":"2028-08-30","mrp":53,"saleRate":12,"sellingPrice":30,"quantity":200,"unitsPerPack":20}
+    ]`);
+    expect(withPack[0]?.unitsPerPack).toBe(20);
+    const without = parseImportText(`[
+      {"name":"SWASACE","batchNumber":"B1","expiryDate":"2028-08-30","mrp":53,"saleRate":12,"quantity":200}
+    ]`);
+    expect(without[0]?.unitsPerPack).toBeUndefined();
+  });
+
   it('keeps HSN, pack and GST from JSON', () => {
     const lines = parseImportText(`[
       {"name":"Amlodipine 5mg","batchNumber":"A1","expiryDate":"2028-05-31","mrp":53.65,"saleRate":5.9,"quantity":30,"hsnCode":"300490","packSize":"10x10","gstRatePercent":12}

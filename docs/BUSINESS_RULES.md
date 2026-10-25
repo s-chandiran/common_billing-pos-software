@@ -575,6 +575,22 @@ Desktop POS currently hardcodes a single `CASH` payment equal to the cart total.
 
 Future: cash-drawer pulse on CASH completion (hardware integration, see `ARCHITECTURE.md` § Printing & Hardware). Payment breakdown by method is available via `GET /v1/reports/daily-sales` and `GET /v1/reports/sales-summary`.
 
+## Shift & Cash-Drawer Management
+
+A shift is an optional record of one terminal's drawer. It does not gate `POST /v1/sales`. At most one row per terminal has `status = 'OPEN'`. That rule is a `SELECT ... FOR UPDATE` on the `terminals` row followed by a check, not a database unique index — MySQL cannot express `WHERE status = 'OPEN'`.
+
+Expected cash is recomputed whenever a shift is read or closed. It is not stored on `shifts`. The window is `[opened_at, windowEnd)`, where `windowEnd` is `closed_at` for a closed shift and the current UTC time while it is open.
+
+```
+expected = opening float + Σ CASH_IN − Σ CASH_OUT + cash sales − cash refunds
+```
+
+Cash sales are `CASH` payments on this terminal's sales created inside the window (`COMPLETED`, `VOID`, or `CANCELLED`). A sale that was voided or fully returned inside the window is left out (its net cash is zero). A void or full return after `closed_at` does not change that closed shift. Cash refunds are the cash share of partial returns inside the window, returns of sales rung before the shift, and cash from voids of those earlier sales. The cash share is `refund × cash paid / sale total`, integer paise; a refund equal to the sale total uses the cash tender exactly. A pure UPI or card refund subtracts nothing. The summary still lists every payment method; only cash changes the expected figure.
+
+`variance = counted cash − expected cash`. It is stored in the close audit row and never blocks the close. Force-close with no counted cash leaves the variance null.
+
+A cashier's open, movement, and close reuse `sales.create` and the terminal on the access token. `shifts.view` (SUPER_ADMIN) lists every terminal and force-closes a stuck shift. Without that permission, history is limited to shifts the caller opened (`?mine=1` does the same even for an admin).
+
 ## Sales & Invoice
 
 **Customer linking.** A sale may carry `customerId`; it is stored in `sales.customer_id` and forms that customer's purchase history. Rules: (1) the id must be an **active** customer of the **same shop** — checked inside the sale transaction, `404 Customer not found` otherwise, so a client-supplied id never links to another pharmacy's record; (2) the customer is optional — walk-in bills keep `customer_id = NULL`; (3) the bill's `patient_name`/`patient_phone` are what the operator typed at the till and are a per-bill snapshot, not a live join — editing the customer later does not rewrite past bills; (4) a phone on the bill enqueues the WhatsApp invoice notification (see notification outbox). Bills created before linking existed carry no customer and cannot be backfilled.
@@ -597,11 +613,11 @@ See `DATABASE.md` §14 for the full sale-commit transaction sequence and `API.md
 
 **Sale return** — `POST /v1/sales/:id/returns`, partial or full, restocks the **original batch** per line (FEFO reverse allocation resolved as same-batch, not a new/generic batch, for pharmacy expiry/batch traceability). Creates compensating `stock_movements` with `movement_type = 'SALE_RETURN'`, linked via `reference_id` to the new `sale_returns` row. `sales.status` moves to `CANCELLED` only once every line is fully returned; a partial return leaves the sale `COMPLETED` with a linked `sale_returns`/`sale_return_items` record.
 
-**Void** — `POST /v1/sales/:id/void`, a separate endpoint from return: full-sale reversal only (no partial support), sets `sales.status = 'VOID'`, one void per sale. Reverses all line stock via `SALE_RETURN` movements tagged `reference_type = 'SALE_VOID'` (no dedicated `VOID` movement type exists in the enum). Not restricted to same business day — that constraint was considered but not implemented; revisit if needed.
+**Void** — `POST /v1/sales/:id/void`, a separate endpoint from return: full-sale reversal only (no partial support), sets `sales.status = 'VOID'`, one void per sale. Reverses all line stock via `SALE_RETURN` movements tagged `reference_type = 'SALE_VOID'` (no dedicated `VOID` movement type exists in the enum). Not restricted to same business day — that constraint was considered but not implemented; revisit if needed. **Void is refused once the sale has any return** — `voidSaleAtomic` checks `EXISTS (SELECT 1 FROM sale_returns WHERE sale_id = ?)` right after its `sales` row lock and throws `409 CONFLICT` ("Sale already has a return and cannot be voided"); without this a partial return (which leaves `sales.status = 'COMPLETED'`, not `CANCELLED`) could still be voided afterward, reversing the *full* original quantity on top of what the return already restocked/refunded — double-counting both. Both `returnSaleAtomic` and `voidSaleAtomic` lock the `sales` row `FOR UPDATE` as their first statement, so a concurrent return and void on the same sale always serialize — the check never races against a return that's still mid-transaction.
 
-Both endpoints require a manager-level permission (`sales.return` / `sales.void`) that the seeded `CASHIER` role does not have.
+`CASHIER` holds both `sales.return`/`sales.void` as of migration `051_cashier_return_void_permissions.sql` (idempotent `role_permissions` backfill, since `seed.ts`'s permission lists only apply to a brand-new database — see the "New roles/permissions need a migration *and* a seed.ts edit" gotcha). Enforcement is server-side via `authorize()` preHandlers on both routes regardless of role, so this is additive, not the only gate.
 
-**Partial returns** — supported: a return request lists `{ saleItemId, quantity }` pairs; each line's tax/MRP refund is prorated from the original line's per-unit amounts. Over-return (requesting more than `quantity - already returned` on a line) is rejected with `VALIDATION_ERROR`. Payment-method-level refund tracking (e.g. which payment a cash vs. card refund came from) is out of scope — only the stock/status/amount side is implemented.
+**Partial returns** — supported: a return request lists `{ saleItemId, quantity }` pairs; each line's tax/MRP refund is prorated from the original line's per-unit amounts. Several lines in one request targeting the *same* `saleItemId` are summed before the over-return check runs, not validated independently — a request like `[{saleItemId, quantity: 4}, {saleItemId, quantity: 4}]` against a line with only 7 remaining is rejected as one combined request of 8, not as two individually-valid requests of 4. Over-return (requesting more than `quantity - already returned - already requested in this same call` on a line) is rejected with `VALIDATION_ERROR`, and nothing is written — the whole request is validated before any DB write. **Proration is exact, not merely rounded**: every chunk except the one that completes the line uses `Math.floor((field * takeQty) / totalQty)`; the completing chunk (the return that brings `alreadyReturned + takeQty` to the full line quantity) instead gets the exact remainder (`fieldTotal - alreadyRefunded`), so several partial returns on one line always sum back to the original line's `lineTotalPaise`/`cgstPaise`/`sgstPaise`/`mrpPaise` exactly, to the paisa — never short or over from compounding floor/round error (see `proratedShare()` in `build-return-commit.ts`). Payment-method-level refund tracking (e.g. which payment a cash vs. card refund came from) is out of scope — only the stock/status/amount side is implemented, and no payment gateway exists in this codebase, so a return only records the refund *owed*; it never moves money.
 
 **Document numbering** — returns and voids each get their own number from a dedicated `return_sequences` table (keyed by shop + document type + date), separate from `invoice_sequences`, so the statutory sales invoice sequence is never disrupted by a return/void.
 
@@ -611,9 +627,9 @@ Both endpoints require a manager-level permission (`sales.return` / `sales.void`
 | `SALE_RETURN` movement type in enum | Yes |
 | Return tables (`sale_returns`, `sale_return_items`, `sale_voids`, `return_sequences`) | Yes |
 | Return/void API | Yes |
-| UI for returns/void | No — API only, see `tasks/task-013.md` |
+| UI for returns/void | Yes — Sales screen row actions + `ReturnModal`, see `docs/screens/sales.md` |
 
-Dependencies once built: audit log (for return authorization trail), payment reversal logic.
+Dependencies still open: payment reversal logic (no payment gateway exists; a return/void only records the refund owed or restocks, never moves money).
 
 ## Error Handling
 

@@ -23,6 +23,7 @@ interface Pharmacy {
   productId: string;
   customerId: string;
   saleId: string;
+  shiftId: string;
 }
 
 describe.skipIf(!hasDb)('tenant isolation', () => {
@@ -51,14 +52,30 @@ describe.skipIf(!hasDb)('tenant isolation', () => {
       payload: { tenantCode, username: 'owner', password: PASSWORD },
     });
     expect(login.statusCode).toBe(200);
-    const token = login.json().data.accessToken as string;
-    const auth = { authorization: `Bearer ${token}` };
+    let token = login.json().data.accessToken as string;
 
-    const reg = await app.inject({ method: 'POST', url: '/v1/terminals/register', headers: auth, payload: {} });
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/v1/terminals/register',
+      headers: { authorization: `Bearer ${token}` },
+      payload: {},
+    });
     expect(reg.statusCode).toBe(201);
     const terminalKey = reg.json().data.deviceKey as string;
     const terminalId = reg.json().data.terminal.id as string;
-    const full = { ...auth, 'x-terminal-key': terminalKey };
+
+    // The first login happened before a terminal existed, so its JWT has no terminal.
+    // Shift routes read that claim (requireTerminalId), not X-Terminal-Key.
+    await dbClient.run('DELETE FROM sessions WHERE user_id = ?', provisioned.userId);
+    const relogin = await app.inject({
+      method: 'POST',
+      url: '/v1/auth/login',
+      payload: { tenantCode, username: 'owner', password: PASSWORD },
+    });
+    expect(relogin.statusCode).toBe(200);
+    token = relogin.json().data.accessToken as string;
+    expect(relogin.json().data.terminal?.id).toBe(terminalId);
+    const full = { authorization: `Bearer ${token}`, 'x-terminal-key': terminalKey };
 
     const product = await app.inject({
       method: 'POST',
@@ -99,6 +116,14 @@ describe.skipIf(!hasDb)('tenant isolation', () => {
     });
     expect(sale.statusCode).toBe(201);
 
+    const shift = await app.inject({
+      method: 'POST',
+      url: '/v1/shifts/open',
+      headers: full,
+      payload: { openingFloatPaise: 0 },
+    });
+    expect(shift.statusCode).toBe(201);
+
     return {
       tenantCode,
       userId: provisioned.userId,
@@ -108,6 +133,7 @@ describe.skipIf(!hasDb)('tenant isolation', () => {
       productId,
       customerId,
       saleId: sale.json().data.id as string,
+      shiftId: shift.json().data.id as string,
     };
   }
 
@@ -170,6 +196,7 @@ describe.skipIf(!hasDb)('tenant isolation', () => {
       ['invoice.pdf', (p) => `/v1/sales/${p.saleId}/invoice.pdf`],
       ['stock movements', (p) => `/v1/inventory/products/${p.productId}/movements`],
       ['stock reconcile', (p) => `/v1/inventory/products/${p.productId}/reconcile`],
+      ['shift', (p) => `/v1/shifts/${p.shiftId}`],
     ];
     it.each(reads)('%s', async (_name, url) => {
       const res = await inject('GET', url(a), b);

@@ -4,6 +4,7 @@ import {
   canAddUnit,
   chargedUnitPricePaise,
   lineStripRatePaise,
+  searchSuggestionPrices,
   cartGstTotals,
   cartNetTotalPaise,
   cartTotalPaise,
@@ -114,6 +115,7 @@ describe('cart', () => {
       name: 'SWASACE P',
       sellingPricePaise: 3000,
       unitsPerPack: 20,
+      unitSellingPricePaise: 100,
       gstRatePercent: 5,
       mrpPaise: 265,
       isPharmacy: true,
@@ -122,6 +124,23 @@ describe('cart', () => {
     const line = addProduct(createCart(), product).lines[0];
     expect(line?.unitPricePaise).toBe(158);
     expect(lineStripRatePaise(line!)).toBe(3000);
+    expect(searchSuggestionPrices(product)).toEqual({
+      primaryPaise: 3000,
+      unitsPerPack: 20,
+      tabletPaise: 150,
+    });
+  });
+
+  it('quotes the batch strip in search, not the catalog price', () => {
+    expect(searchSuggestionPrices({
+      id: 'p',
+      name: 'Med',
+      sellingPricePaise: 4000,
+      unitsPerPack: 10,
+      batchSellingPricePaise: 3000,
+      batchUnitsPerPack: 20,
+      batchUnitSellingPricePaise: 100,
+    })).toEqual({ primaryPaise: 3000, unitsPerPack: 20, tabletPaise: 150 });
   });
 
   it('shows the ex-GST unit price as Strip Rate when the product has no strip', () => {
@@ -136,6 +155,14 @@ describe('cart', () => {
     expect(line.unitPricePaise).toBe(560);
     expect(line.stripPricePaise).toBeNull();
     expect(lineStripRatePaise(line)).toBe(500);
+    expect(searchSuggestionPrices({
+      id: 'loose',
+      name: 'Loose',
+      sellingPricePaise: 500,
+      gstRatePercent: 12,
+      mrpPaise: 600,
+      isPharmacy: true,
+    })).toEqual({ primaryPaise: 500, unitsPerPack: null, tabletPaise: null });
   });
 
   it('leaves a retail price unchanged', () => {

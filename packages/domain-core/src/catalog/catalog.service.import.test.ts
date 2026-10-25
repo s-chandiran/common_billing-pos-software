@@ -57,7 +57,7 @@ function makeRepo(overrides: Partial<CatalogRepository> = {}): CatalogRepository
     updateProduct: vi.fn(),
     findProduct: vi.fn(),
     findProductByName: vi.fn(async () => null),
-    listProducts: vi.fn(async () => []),
+    listProducts: vi.fn(async () => ({ products: [], total: 0 })),
     searchProducts: vi.fn(async () => []),
     listBarcodes: vi.fn(async () => []),
     addProductBarcode: vi.fn(async () => undefined),
@@ -150,6 +150,48 @@ describe('CatalogService.importPharmacyLines', () => {
     );
     expect(catalogRepo.createBatch).toHaveBeenCalledWith(
       expect.objectContaining({ quantity: 32 }),
+    );
+  });
+
+  it('stores a strip as whole-strip ex-GST sale price and per-tablet MRP', async () => {
+    const catalogRepo = makeRepo();
+    const service = new CatalogService({
+      catalogRepo,
+      validateExpiryDate: () => undefined,
+      generateId: () => 'new-prod-id',
+      generateBarcode: () => '2000000000008',
+      now: () => new Date('2026-08-31T00:00:00.000Z'),
+    });
+
+    await service.importPharmacyLines('shop-1', [
+      {
+        name: 'SWASACE P',
+        batchNumber: 'B1',
+        expiryDate: '2028-08-30',
+        mrpPaise: 5300,
+        purchasePricePaise: 1200,
+        sellingPricePaise: 3000,
+        quantity: 200,
+        unitsPerPack: 20,
+      },
+    ]);
+
+    expect(catalogRepo.createProduct).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sellingPricePaise: 3000,
+        unitsPerPack: 20,
+        unitSellingPricePaise: 150,
+        packSize: '20 TABLET',
+      }),
+    );
+    expect(catalogRepo.createBatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sellingPricePaise: 3000,
+        mrpPaise: 265,
+        unitsPerPack: 20,
+        unitSellingPricePaise: 150,
+        quantity: 200,
+      }),
     );
   });
 

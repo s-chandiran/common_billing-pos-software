@@ -2,6 +2,7 @@ import { randomInt } from 'node:crypto';
 import type {
   CatalogRepository,
   Category,
+  CatalogStockBatch,
   CreateBatchInput,
   CreateCategoryInput,
   CreateProductInput,
@@ -91,6 +92,33 @@ type BatchRow = {
 export function buildNameLikePattern(q: string, match: ProductNameMatch = 'PREFIX'): string {
   const escaped = q.replace(/[\\%_]/g, (c) => `\\${c}`);
   return match === 'CONTAINS' ? `%${escaped}%` : `${escaped}%`;
+}
+
+/** Extra AND-clause for the catalog list. Empty when `q` is blank. The same pattern is
+ *  bound five times: name, HSN, product barcode, batch number, batch label barcode. */
+function catalogListSearchClause(q: string | undefined): { sql: string; params: string[] } {
+  const term = q?.trim();
+  if (!term) return { sql: '', params: [] };
+  const pattern = buildNameLikePattern(term, 'CONTAINS');
+  return {
+    sql: ` AND (
+      p.name LIKE ? ESCAPE '\\\\'
+      OR p.hsn_code LIKE ? ESCAPE '\\\\'
+      OR EXISTS (
+        SELECT 1 FROM product_barcodes b
+        WHERE b.product_id = p.id AND b.barcode LIKE ? ESCAPE '\\\\'
+      )
+      OR EXISTS (
+        SELECT 1 FROM product_batches pb
+        WHERE pb.product_id = p.id AND pb.shop_id = p.shop_id
+          AND (
+            pb.batch_number LIKE ? ESCAPE '\\\\'
+            OR pb.label_barcode LIKE ? ESCAPE '\\\\'
+          )
+      )
+    )`,
+    params: [pattern, pattern, pattern, pattern, pattern],
+  };
 }
 
 export class SqliteCatalogRepository implements CatalogRepository {
@@ -284,6 +312,70 @@ export class SqliteCatalogRepository implements CatalogRepository {
     return this.findProduct(shopId, id);
   }
 
+  /** Removes the catalog row, its batches, and its stock. Sale lines keep their product id,
+   *  so a product that has been billed is refused. Purchase-invoice links are cleared; the
+   *  invoice text snapshot stays. */
+  async deleteProduct(shopId: string, productId: string): Promise<boolean> {
+    return runInTransaction(this.pool, async (tx) => {
+      const existing = await tx.get<{ id: string }>(
+        'SELECT id FROM products WHERE id = ? AND shop_id = ?',
+        productId,
+        shopId,
+      );
+      if (!existing) return false;
+
+      const sold = await tx.get<{ id: string }>(
+        `SELECT si.id AS id FROM sale_items si
+         JOIN sales s ON s.id = si.sale_id
+         WHERE si.product_id = ? AND s.shop_id = ?
+         LIMIT 1`,
+        productId,
+        shopId,
+      );
+      if (sold) {
+        throw new Error('CONFLICT:This product is on a sale and cannot be deleted');
+      }
+
+      const returned = await tx.get<{ id: string }>(
+        `SELECT sri.id AS id FROM sale_return_items sri
+         JOIN sale_returns sr ON sr.id = sri.sale_return_id
+         WHERE sri.product_id = ? AND sr.shop_id = ?
+         LIMIT 1`,
+        productId,
+        shopId,
+      );
+      if (returned) {
+        throw new Error('CONFLICT:This product is on a sale return and cannot be deleted');
+      }
+
+      await tx.run(
+        `UPDATE purchase_invoice_items
+         SET product_id = NULL, barcode_id = NULL, qrcode_id = NULL
+         WHERE product_id = ?
+           AND invoice_id IN (SELECT id FROM purchase_invoices WHERE shop_id = ?)`,
+        productId,
+        shopId,
+      );
+      await tx.run(
+        'DELETE FROM stock_movements WHERE product_id = ? AND shop_id = ?',
+        productId,
+        shopId,
+      );
+      await tx.run(
+        'DELETE FROM inventory_balances WHERE product_id = ? AND shop_id = ?',
+        productId,
+        shopId,
+      );
+      await tx.run(
+        'DELETE FROM product_batches WHERE product_id = ? AND shop_id = ?',
+        productId,
+        shopId,
+      );
+      const removed = await tx.run('DELETE FROM products WHERE id = ? AND shop_id = ?', productId, shopId);
+      return removed.changes > 0;
+    });
+  }
+
   async findProduct(shopId: string, id: string): Promise<Product | null> {
     const row = await this.db.get<ProductRow>(
       'SELECT * FROM products WHERE shop_id = ? AND id = ?',
@@ -306,16 +398,30 @@ export class SqliteCatalogRepository implements CatalogRepository {
     return this.hydrateProduct(row);
   }
 
-  async listProducts(shopId: string, limit = 50): Promise<Product[]> {
-    const rows = await this.db.all<ProductRow>(
-      `SELECT * FROM products
-       WHERE shop_id = ? AND is_active = 1
-       ORDER BY name LIMIT ?`,
-      shopId,
-      limit,
-    );
+  async listProducts(
+    shopId: string,
+    query: { limit?: number; offset?: number; q?: string } = {},
+  ): Promise<{ products: Product[]; total: number }> {
+    const limit = query.limit ?? 100;
+    const offset = query.offset ?? 0;
+    const search = catalogListSearchClause(query.q);
+    const where = `FROM products p WHERE p.shop_id = ? AND p.is_active = 1${search.sql}`;
+    const whereParams: unknown[] = [shopId, ...search.params];
 
-    return Promise.all(rows.map((r) => this.hydrateProduct(r)));
+    const countRow = await this.db.get<{ total: number | string }>(
+      `SELECT COUNT(*) AS total ${where}`,
+      ...whereParams,
+    );
+    const total = Math.trunc(Number(countRow?.total ?? 0));
+
+    const rows = await this.db.all<ProductRow>(
+      `SELECT p.* ${where} ORDER BY p.name LIMIT ? OFFSET ?`,
+      ...whereParams,
+      limit,
+      offset,
+    );
+    const products = await Promise.all(rows.map((row) => this.hydrateProduct(row)));
+    return { products, total };
   }
 
   async searchProducts(
@@ -597,10 +703,11 @@ export class SqliteCatalogRepository implements CatalogRepository {
       | {
           batch_number: string;
           expiry_date: string;
-          mrp_paise: number;
-          selling_price_paise: number;
+          mrp_paise: number | string;
+          selling_price_paise: number | string;
           units_per_pack: number | null;
-          unit_selling_price_paise: number | null;
+          unit_selling_price_paise: number | string | null;
+          quantity: number | string;
         }
       | undefined;
     if (row.is_pharmacy) {
@@ -624,12 +731,14 @@ export class SqliteCatalogRepository implements CatalogRepository {
       earliestBatch = await this.db.get<{
         batch_number: string;
         expiry_date: string;
-        mrp_paise: number;
-        selling_price_paise: number;
+        mrp_paise: number | string;
+        selling_price_paise: number | string;
         units_per_pack: number | null;
-        unit_selling_price_paise: number | null;
+        unit_selling_price_paise: number | string | null;
+        quantity: number | string;
       }>(
-        `SELECT batch_number, expiry_date, mrp_paise, selling_price_paise, units_per_pack, unit_selling_price_paise
+        `SELECT batch_number, expiry_date, mrp_paise, selling_price_paise, units_per_pack,
+                unit_selling_price_paise, quantity
          FROM product_batches
          WHERE shop_id = ? AND product_id = ? AND quantity > 0 AND expiry_date >= ?
          ORDER BY expiry_date ASC LIMIT 1`,
@@ -702,7 +811,7 @@ export class SqliteCatalogRepository implements CatalogRepository {
         ? {
             batchNumber: earliestBatch.batch_number,
             expiryDate: earliestBatch.expiry_date,
-            mrpPaise: earliestBatch.mrp_paise,
+            mrpPaise: Number(earliestBatch.mrp_paise),
           }
         : {}),
       // Coherent-set rule: only surface the batch's strip/tablet pricing when the batch
@@ -711,11 +820,12 @@ export class SqliteCatalogRepository implements CatalogRepository {
       // — callers fall back to the product-level set as a whole instead.
       ...(earliestBatch && earliestBatch.units_per_pack != null && earliestBatch.unit_selling_price_paise != null
         ? {
-            batchSellingPricePaise: earliestBatch.selling_price_paise,
-            batchUnitsPerPack: earliestBatch.units_per_pack,
-            batchUnitSellingPricePaise: earliestBatch.unit_selling_price_paise,
+            batchSellingPricePaise: Number(earliestBatch.selling_price_paise),
+            batchUnitsPerPack: Math.trunc(Number(earliestBatch.units_per_pack)),
+            batchUnitSellingPricePaise: Number(earliestBatch.unit_selling_price_paise),
           }
         : {}),
+      ...(earliestBatch ? { catalogBatch: toCatalogBatch(earliestBatch) } : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -848,8 +958,25 @@ export class SqliteCatalogRepository implements CatalogRepository {
       batchSellingPricePaise: coherent ? Number(batch.selling_price_paise) : null,
       batchUnitsPerPack: coherent ? unitsPerPack : null,
       batchUnitSellingPricePaise: coherent ? unitSelling : null,
+      catalogBatch: toCatalogBatch(batch),
     };
   }
+}
+
+function toCatalogBatch(batch: {
+  expiry_date: string;
+  mrp_paise: number | string;
+  selling_price_paise: number | string;
+  units_per_pack: number | null;
+  quantity: number | string;
+}): CatalogStockBatch {
+  return {
+    expiryDate: batch.expiry_date,
+    mrpPaise: Number(batch.mrp_paise),
+    unitsPerPack: batch.units_per_pack == null ? null : Math.trunc(Number(batch.units_per_pack)),
+    sellingPricePaise: Number(batch.selling_price_paise),
+    quantity: Math.trunc(Number(batch.quantity)),
+  };
 }
 
 function mapCategory(row: CategoryRow): Category {

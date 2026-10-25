@@ -73,6 +73,7 @@ export function SaleDetailModal({ saleId, onClose }: SaleDetailModalProps) {
           <>
             <p className="muted" style={{ margin: 0 }}>
               {new Date(sale.createdAt).toLocaleString()} · {STATUS_LABELS[sale.status] ?? sale.status}
+              {sale.hasReturns && sale.status === 'COMPLETED' ? ' · Partially returned' : ''}
               {sale.patientName ? ` · ${sale.patientName}` : ''}
               {sale.doctorName ? ` · Dr. ${sale.doctorName}` : ''}
             </p>
@@ -82,6 +83,7 @@ export function SaleDetailModal({ saleId, onClose }: SaleDetailModalProps) {
                   <tr>
                     <th>Item</th>
                     <th style={{ textAlign: 'right' }}>Qty</th>
+                    <th style={{ textAlign: 'right' }}>Returned</th>
                     <th style={{ textAlign: 'right' }}>Rate</th>
                     <th style={{ textAlign: 'right' }}>Amount</th>
                   </tr>
@@ -99,6 +101,7 @@ export function SaleDetailModal({ saleId, onClose }: SaleDetailModalProps) {
                         ) : null}
                       </td>
                       <td style={{ textAlign: 'right' }}>{item.quantity}</td>
+                      <td style={{ textAlign: 'right' }}>{item.returnedQuantity > 0 ? item.returnedQuantity : '—'}</td>
                       <td style={{ textAlign: 'right' }}>{formatPaise(item.unitPricePaise)}</td>
                       <td style={{ textAlign: 'right' }}>{formatPaise(item.lineTotalPaise)}</td>
                     </tr>

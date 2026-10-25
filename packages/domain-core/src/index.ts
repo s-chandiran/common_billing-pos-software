@@ -100,6 +100,7 @@ export type {
 } from './sales/sales.types.js';
 export type {
   CatalogRepository,
+  CatalogStockBatch,
   Category,
   CreateBatchInput,
   CreateCategoryInput,

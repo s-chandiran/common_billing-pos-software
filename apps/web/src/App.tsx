@@ -5,6 +5,7 @@ import { SESSION_EXPIRED_EVENT } from './lib/auth-refresh.js';
 import { LoginPage } from './pages/LoginPage.js';
 import { SignupPage } from './pages/SignupPage.js';
 import { PosPage } from './pages/PosPage.js';
+import { ShiftPage } from './pages/ShiftPage.js';
 import { DashboardPage } from './pages/DashboardPage.js';
 import { ProductsPage } from './pages/ProductsPage.js';
 import { BarcodeLabelsPage } from './pages/BarcodeLabelsPage.js';
@@ -141,7 +142,8 @@ export function App() {
         </div>
       ) : null}
       {view === 'dashboard' ? <DashboardPage onNavigate={openScreen} /> : null}
-      {view === 'pos' ? <PosPage /> : null}
+      {view === 'pos' ? <PosPage onOpenShift={() => openScreen('shift')} /> : null}
+      {view === 'shift' ? <ShiftPage onBack={() => openScreen('pos')} /> : null}
       {view === 'inventory' ? <ProductsPage /> : null}
       {view === 'barcode-labels' ? <BarcodeLabelsPage /> : null}
       {view === 'purchases' ? (

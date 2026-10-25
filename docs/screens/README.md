@@ -33,7 +33,8 @@ shown only with `reports.view`. A group the user has no permission for is omitte
 permitted screen renders as that screen's own button (no one-item menu). The group button stays
 highlighted while any of its screens is open, including Purchase review. Click opens a menu; Escape,
 a click outside, or picking an item closes it, and only one menu is open at a time. POS Checkout is
-shown to every signed-in user. The mobile hamburger list below stays flat (every permitted screen,
+shown to every signed-in user. **Shift** (`shift`) is not in this bar. The POS Checkout button that
+opened it is hidden for now; Back on that screen still returns to checkout. The mobile hamburger list below stays flat (every permitted screen,
 not grouped). Theme colours are CSS variables on `:root` in `styles.css` (`--primary` teal
 `#0f766e`, etc.).
 - **Plan badge** (`.app-topnav-plan-badge`) reads `getStoredLicense()` (`pos.license`, set at
@@ -146,6 +147,7 @@ Every `<button>` gets the same behaviour from one block in `apps/web/src/styles.
 | Phone Scanner (phone-side page, opened by QR from POS Checkout) | *(pre-auth, token in URL)* | [phone-scan.md](phone-scan.md) |
 | Dashboard | `dashboard` | [dashboard.md](dashboard.md) — KPIs, quick actions, stock/expiry alerts |
 | POS Checkout | `pos` | [pos-checkout.md](pos-checkout.md) |
+| Shift | `shift` | [shift.md](shift.md) — not in the top nav; the POS Checkout button is hidden for now |
 | Inventory / Products | `inventory` | [inventory-products.md](inventory-products.md) |
 | Barcode Labels | `barcode-labels` | [barcode-labels.md](barcode-labels.md) |
 | Purchases → Purchase | `purchases` | [purchase-import.md](purchase-import.md) |

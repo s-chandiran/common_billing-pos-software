@@ -1,7 +1,17 @@
 import { Fragment, useEffect, useRef, useState, type FormEvent } from 'react';
-import { addGstCapped, formatPaise, toPaise } from '@retail-pos/shared-utils';
+
+const CATALOG_PAGE_SIZE = 100;
+import { addGstCapped, formatPaise } from '@retail-pos/shared-utils';
+import {
+  formatRupeeInput,
+  paiseToRupeeInput,
+  rupeeInputToPaise,
+  rupeePaiseOrZero,
+  sanitizeRupeeTyping,
+} from '../lib/rupee-input.js';
 import {
   adjustStock,
+  deleteProduct,
   importProducts,
   importProductsFromPdf,
   listProductBatches,
@@ -50,9 +60,19 @@ function moneySigned(paise: number): string {
  *  Returns '' when the pack size isn't set, and never adjusts the strip price itself. */
 function derivedUnitSellingPriceInput(sellingPriceRupees: string, unitsPerPack: string): string {
   const units = unitsPerPack.trim() ? Math.trunc(Number(unitsPerPack)) : NaN;
-  const selling = Number(sellingPriceRupees);
-  if (!Number.isInteger(units) || units < 1 || !Number.isFinite(selling)) return '';
-  return (Math.round(toPaise(selling) / units) / 100).toString();
+  const sellingPaise = rupeeInputToPaise(sellingPriceRupees);
+  if (!Number.isInteger(units) || units < 1 || !Number.isFinite(sellingPaise)) return '';
+  return paiseToRupeeInput(Math.round(sellingPaise / units));
+}
+
+/** "10 TABLET" + 20 → "20 TABLET". A label with no leading number is left unchanged.
+ *  Same rule as deriveUpdatedPackLabel on the batch PATCH. */
+function derivePackLabel(existingPackSize: string | null, unitsPerPack: number): string | null {
+  if (!existingPackSize) return null;
+  const match = existingPackSize.match(/^(\d+(?:\.\d+)?)\s*(.*)$/);
+  if (!match) return existingPackSize;
+  const [, , unitWord] = match;
+  return unitWord ? `${unitsPerPack} ${unitWord}` : String(unitsPerPack);
 }
 
 /** One batch's local, in-progress edit state inside the combined "Edit product" modal —
@@ -68,23 +88,27 @@ interface EditBatchRow {
   /** Whole strip/pack selling price (₹). */
   sellingPrice: string;
   unitsPerPack: string;
+  /** Pack size the current `quantity` (tablets) was counted with. Kept when the field is cleared
+   *  mid-typing so 10 → 15 still scales 100 tablets to 150. */
+  quantityUnits: number | null;
   /** Derived, read-only — strip selling price ÷ units per pack. */
   unitSellingPrice: string;
   quantity: string;
 }
 
 function toEditBatchRow(batch: ProductBatch): EditBatchRow {
-  const sellingPriceRupees = (batch.sellingPricePaise / 100).toString();
   const unitsPerPack = batch.unitsPerPack != null ? String(batch.unitsPerPack) : '';
+  const sellingPrice = paiseToRupeeInput(batch.sellingPricePaise);
   return {
     batchId: batch.id,
     batchNumber: batch.batchNumber,
     expiryDate: batch.expiryDate,
-    purchasePrice: (batch.purchasePricePaise / 100).toString(),
-    mrp: ((batch.mrpPaise * (batch.unitsPerPack ?? 1)) / 100).toString(),
-    sellingPrice: sellingPriceRupees,
+    purchasePrice: paiseToRupeeInput(batch.purchasePricePaise),
+    mrp: paiseToRupeeInput(batch.mrpPaise * (batch.unitsPerPack ?? 1)),
+    sellingPrice,
     unitsPerPack,
-    unitSellingPrice: derivedUnitSellingPriceInput(sellingPriceRupees, unitsPerPack),
+    quantityUnits: batch.unitsPerPack ?? null,
+    unitSellingPrice: derivedUnitSellingPriceInput(sellingPrice, unitsPerPack),
     quantity: String(batch.quantity),
   };
 }
@@ -93,14 +117,35 @@ function toEditBatchRow(batch: ProductBatch): EditBatchRow {
  *  current batch quantity/prices rather than the original invoice snapshot, so it
  *  stays correct after sales reduce stock or a batch's price is edited. GST % is
  *  split evenly into CGST/SGST, matching how sale line items are taxed elsewhere. */
+/** Same calendar day the catalog Remaining figure uses, so a batch marked here is the one
+ *  left out of that count. */
+function isBatchExpired(expiryDate: string): boolean {
+  return expiryDate < new Date().toISOString().slice(0, 10);
+}
+
 /** Whole strips represented by a batch's tablet quantity, for purchasing decisions —
  *  loose tablets left over (not a full strip) are called out separately rather than
  *  silently dropped. `—` when the batch has no strip pricing set. */
-function stripQuantityLabel(batch: ProductBatch): string {
+function stripQuantityLabel(batch: { quantity: number; unitsPerPack: number | null }): string {
   if (!batch.unitsPerPack) return '—';
   const strips = Math.floor(batch.quantity / batch.unitsPerPack);
   const remainder = batch.quantity % batch.unitsPerPack;
   return remainder > 0 ? `${strips} + ${remainder} tabs` : `${strips}`;
+}
+
+/** Catalog Pack cell. The stored label can lag the batch, so the count comes from the
+ *  soonest sellable batch and only the unit word is kept from the label. */
+function catalogPackLabel(packSize: string | null | undefined, unitsPerPack: number | null | undefined): string {
+  if (unitsPerPack != null && unitsPerPack >= 1) {
+    const existing = packSize?.trim() ?? '';
+    if (!existing) return String(unitsPerPack);
+    const match = existing.match(/^(\d+(?:\.\d+)?)\s*(.*)$/);
+    if (!match) return String(unitsPerPack);
+    const unitWord = match[2] ?? '';
+    return unitWord ? `${unitsPerPack} ${unitWord}` : String(unitsPerPack);
+  }
+  const stored = packSize?.trim();
+  return stored ? stored : '—';
 }
 
 function batchInvoiceLine(
@@ -148,6 +193,11 @@ export function ProductsPage() {
 
   const [products, setProducts] = useState<CatalogProduct[]>([]);
   const [loading, setLoading] = useState(true);
+  const [catalogQuery, setCatalogQuery] = useState('');
+  const [appliedQuery, setAppliedQuery] = useState('');
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const requestSeq = useRef(0);
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [summary, setSummary] = useState<ProductImportSummary | null>(null);
@@ -164,6 +214,7 @@ export function ProductsPage() {
   const [saleRate, setSaleRate] = useState('');
   const [sellingPrice, setSellingPrice] = useState('');
   const [quantity, setQuantity] = useState('');
+  const [unitsPerPack, setUnitsPerPack] = useState('');
   const [hsnCode, setHsnCode] = useState('');
   const [packSize, setPackSize] = useState('');
   const [gstRatePercent, setGstRatePercent] = useState('12');
@@ -196,6 +247,60 @@ export function ProductsPage() {
     setEditBatchRows((rows) => rows.map((row) => (row.batchId === batchId ? { ...row, ...patch } : row)));
   }
 
+  function onBatchSellingPrice(batchId: string, next: string, unitsPerPack: string) {
+    const sellingPrice = sanitizeRupeeTyping(next);
+    updateEditBatchRow(batchId, {
+      sellingPrice,
+      unitSellingPrice: derivedUnitSellingPriceInput(sellingPrice, unitsPerPack),
+    });
+    if (editBatchRows.length > 0) setEditSellingPrice(sellingPrice);
+  }
+
+  function onBatchSellingPriceBlur(batchId: string, raw: string, unitsPerPack: string) {
+    const sellingPrice = formatRupeeInput(raw);
+    updateEditBatchRow(batchId, {
+      sellingPrice,
+      unitSellingPrice: derivedUnitSellingPriceInput(sellingPrice, unitsPerPack),
+    });
+    if (editBatchRows.length > 0) setEditSellingPrice(sellingPrice);
+  }
+
+  function onBatchUnitsPerPack(batchId: string, next: string, sellingPrice: string) {
+    const nextUnits = next.trim() ? Math.trunc(Number(next)) : NaN;
+    setEditBatchRows((rows) =>
+      rows.map((row) => {
+        if (row.batchId !== batchId) return row;
+        let quantity = row.quantity;
+        let quantityUnits = row.quantityUnits;
+        // Same number of strips, new tablets per strip. 100 tablets at 10 per strip is 10 strips;
+        // 15 per strip is 150 tablets. Loose tablets (not a whole strip) are left as they are.
+        if (
+          Number.isInteger(nextUnits) &&
+          nextUnits >= 1 &&
+          quantityUnits != null &&
+          quantityUnits >= 1 &&
+          nextUnits !== quantityUnits
+        ) {
+          const tablets = Math.trunc(Number(row.quantity));
+          if (Number.isInteger(tablets) && tablets >= 0 && tablets % quantityUnits === 0) {
+            quantity = String((tablets / quantityUnits) * nextUnits);
+          }
+          quantityUnits = nextUnits;
+        }
+        return {
+          ...row,
+          unitsPerPack: next,
+          quantity,
+          quantityUnits,
+          unitSellingPrice: derivedUnitSellingPriceInput(sellingPrice, next),
+        };
+      }),
+    );
+    if (Number.isInteger(nextUnits) && nextUnits >= 1) {
+      setEditPackSize((current) => derivePackLabel(current, nextUnits) ?? current);
+    }
+  }
+
   async function refetchBatches(productId: string) {
     if (!token) return;
     const batches = await listProductBatches(token, productId);
@@ -205,14 +310,13 @@ export function ProductsPage() {
 
   function batchRowChanged(row: EditBatchRow, original: ProductBatch): boolean {
     const unitsPerPack = row.unitsPerPack.trim() ? Math.trunc(Number(row.unitsPerPack)) : null;
-    const wholePackMrpPaise = toPaise(Number(row.mrp));
+    const wholePackMrpPaise = rupeeInputToPaise(row.mrp);
     const mrpPaise = unitsPerPack ? Math.round(wholePackMrpPaise / unitsPerPack) : wholePackMrpPaise;
     return (
-      row.batchNumber.trim() !== original.batchNumber ||
       row.expiryDate !== original.expiryDate ||
-      toPaise(Number(row.purchasePrice)) !== original.purchasePricePaise ||
+      rupeeInputToPaise(row.purchasePrice) !== original.purchasePricePaise ||
       mrpPaise !== original.mrpPaise ||
-      toPaise(Number(row.sellingPrice)) !== original.sellingPricePaise ||
+      rupeeInputToPaise(row.sellingPrice) !== original.sellingPricePaise ||
       unitsPerPack !== (original.unitsPerPack ?? null) ||
       Math.trunc(Number(row.quantity)) !== original.quantity
     );
@@ -232,13 +336,23 @@ export function ProductsPage() {
         const original = originalBatches.find((b) => b.id === row.batchId);
         if (!original || !batchRowChanged(row, original)) continue;
         const unitsPerPack = row.unitsPerPack.trim() ? Math.trunc(Number(row.unitsPerPack)) : null;
-        const sellingPricePaise = toPaise(Number(row.sellingPrice));
+        const sellingPricePaise = rupeeInputToPaise(row.sellingPrice);
+        if (!Number.isFinite(sellingPricePaise)) {
+          throw new Error('Selling price must be a rupee amount with up to 2 decimal places');
+        }
         // row.mrp is entered/displayed as whole-strip MRP (see toEditBatchRow); convert to the
-        // per-tablet value product_batches.mrp_paise actually stores. sellingPricePaise is now the
-        // ex-GST price (docs/domain/gst-on-top-pricing.md) — GST is added and capped at this MRP
-        // at sale time, so there is nothing to reject here even when selling price exceeds MRP.
-        const wholePackMrpPaise = toPaise(Number(row.mrp));
+        // per-tablet value product_batches.mrp_paise actually stores. sellingPricePaise is the
+        // ex-GST price the user typed (docs/domain/gst-on-top-pricing.md). GST is added and capped
+        // at this MRP at sale time. A price at or above MRP is stored as typed.
+        const wholePackMrpPaise = rupeeInputToPaise(row.mrp);
+        if (!Number.isFinite(wholePackMrpPaise)) {
+          throw new Error('MRP must be a rupee amount with up to 2 decimal places');
+        }
         const mrpPaise = unitsPerPack ? Math.round(wholePackMrpPaise / unitsPerPack) : wholePackMrpPaise;
+        const purchasePricePaise = rupeeInputToPaise(row.purchasePrice);
+        if (!Number.isFinite(purchasePricePaise)) {
+          throw new Error('Purchase price must be a rupee amount with up to 2 decimal places');
+        }
         const newQuantity = Math.trunc(Number(row.quantity));
         const quantityDelta = newQuantity - original.quantity;
         if (quantityDelta !== 0 && !canAdjustStock) {
@@ -253,9 +367,8 @@ export function ProductsPage() {
           batch: original,
           quantityDelta,
           payload: {
-            batchNumber: row.batchNumber.trim(),
             expiryDate: row.expiryDate,
-            purchasePricePaise: toPaise(Number(row.purchasePrice)),
+            purchasePricePaise,
             mrpPaise,
             sellingPricePaise,
             unitsPerPack,
@@ -264,12 +377,15 @@ export function ProductsPage() {
         });
       }
 
+      const catalogPricePaise = rupeeInputToPaise(editSellingPrice);
+      if (!Number.isFinite(catalogPricePaise)) {
+        throw new Error('Selling price must be a rupee amount with up to 2 decimal places');
+      }
       await updateProduct(token, editTarget.id, {
         name: editName.trim(),
-        sku: editSku.trim() || null,
         hsnCode: editHsnCode.trim() || null,
         packSize: editPackSize.trim() || null,
-        sellingPricePaise: toPaise(Number(editSellingPrice)),
+        sellingPricePaise: catalogPricePaise,
       });
 
       for (const { batch, quantityDelta, payload } of batchUpdates) {
@@ -283,6 +399,16 @@ export function ProductsPage() {
           });
         }
         await updateBatch(token, editTarget.id, batch.id, payload);
+      }
+
+      // A batch save mirrors that lot's price and pack onto the product. Write the values
+      // shown in the disabled fields again so the catalog keeps the batch the user just typed,
+      // not whichever lot happened to be saved last.
+      if (batchUpdates.length > 0 && editBatchRows.length > 0) {
+        await updateProduct(token, editTarget.id, {
+          packSize: editPackSize.trim() || null,
+          sellingPricePaise: catalogPricePaise,
+        });
       }
 
       const productId = editTarget.id;
@@ -302,18 +428,31 @@ export function ProductsPage() {
     setEditSku(product.sku ?? '');
     setEditHsnCode(product.hsnCode ?? '');
     setEditPackSize(product.packSize ?? '');
-    setEditSellingPrice((product.sellingPricePaise / 100).toString());
+    setEditSellingPrice(paiseToRupeeInput(product.sellingPricePaise));
     setEditError(null);
     const cached = batchesByProduct[product.id];
     const batches = cached ?? (await refetchBatches(product.id)) ?? [];
     setEditBatchRows(batches.map(toEditBatchRow));
+    if (batches.length === 1) {
+      const source = batches[0]!;
+      setEditSellingPrice(paiseToRupeeInput(source.sellingPricePaise));
+      if (source.unitsPerPack != null && source.unitsPerPack >= 1) {
+        setEditPackSize(derivePackLabel(product.packSize ?? null, source.unitsPerPack) ?? product.packSize ?? '');
+      }
+    }
   }
 
   async function handleDelete(product: CatalogProduct) {
     if (!token) return;
-    if (!window.confirm(`Delete "${product.name}"? It will be removed from the catalog.`)) return;
+    if (
+      !window.confirm(
+        `Permanently delete "${product.name}"? Its batches and stock are removed, and you can add it again. This cannot be undone.`,
+      )
+    ) {
+      return;
+    }
     try {
-      await updateProduct(token, product.id, { isActive: false });
+      await deleteProduct(token, product.id);
       await refresh();
     } catch (err) {
       setError(err instanceof ApiError || err instanceof Error ? err.message : 'Delete failed');
@@ -322,9 +461,36 @@ export function ProductsPage() {
 
   async function refresh() {
     if (!token) return;
-    const list = await listProducts(token);
-    setProducts(list);
+    const seq = ++requestSeq.current;
+    const result = await listProducts(token, {
+      ...(appliedQuery ? { q: appliedQuery } : {}),
+      page,
+      pageSize: CATALOG_PAGE_SIZE,
+    });
+    if (seq !== requestSeq.current) return;
+    if (result.items.length === 0 && page > 1 && result.total > 0) {
+      setPage(Math.max(1, Math.ceil(result.total / CATALOG_PAGE_SIZE)));
+      return;
+    }
+    setProducts(result.items);
+    setTotal(result.total);
   }
+
+  const appliedQueryRef = useRef(appliedQuery);
+  appliedQueryRef.current = appliedQuery;
+
+  useEffect(() => {
+    const handle = window.setTimeout(() => {
+      const next = catalogQuery.trim();
+      if (appliedQueryRef.current !== next) setPage(1);
+      setAppliedQuery(next);
+    }, 300);
+    return () => window.clearTimeout(handle);
+  }, [catalogQuery]);
+
+  useEffect(() => {
+    setExpandedProductId(null);
+  }, [page, appliedQuery]);
 
   async function toggleExpand(productId: string) {
     if (expandedProductId === productId) {
@@ -347,10 +513,33 @@ export function ProductsPage() {
 
   useEffect(() => {
     if (!token) return;
-    refresh()
-      .catch((err) => setError(err instanceof ApiError ? err.message : 'Failed to load products'))
-      .finally(() => setLoading(false));
-  }, [token]);
+    let cancelled = false;
+    const seq = ++requestSeq.current;
+    listProducts(token, {
+      ...(appliedQuery ? { q: appliedQuery } : {}),
+      page,
+      pageSize: CATALOG_PAGE_SIZE,
+    })
+      .then((result) => {
+        if (cancelled || seq !== requestSeq.current) return;
+        if (result.items.length === 0 && page > 1 && result.total > 0) {
+          setPage(Math.max(1, Math.ceil(result.total / CATALOG_PAGE_SIZE)));
+          return;
+        }
+        setProducts(result.items);
+        setTotal(result.total);
+      })
+      .catch((err) => {
+        if (cancelled || seq !== requestSeq.current) return;
+        setError(err instanceof ApiError ? err.message : 'Failed to load products');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [token, page, appliedQuery]);
 
   async function runImport(text: string): Promise<boolean> {
     if (!token) return false;
@@ -380,6 +569,7 @@ export function ProductsPage() {
     setSaleRate('');
     setSellingPrice('');
     setQuantity('');
+    setUnitsPerPack('');
     setHsnCode('');
     setPackSize('');
     setGstRatePercent('12');
@@ -402,6 +592,7 @@ export function ProductsPage() {
         saleRate: Number(saleRate),
         sellingPrice: Number(sellingPrice),
         quantity: Number(quantity),
+        ...(unitsPerPack.trim() ? { unitsPerPack: Math.trunc(Number(unitsPerPack)) } : {}),
         ...(hsnCode.trim() ? { hsnCode: hsnCode.trim() } : {}),
         ...(packSize.trim() ? { packSize: packSize.trim() } : {}),
         ...(gstRatePercent.trim() ? { gstRatePercent: Number(gstRatePercent) } : {}),
@@ -519,7 +710,7 @@ export function ProductsPage() {
                   />
                 </label>
                 <label>
-                  MRP (₹)
+                  MRP (₹) — whole strip/pack
                   <input
                     type="number"
                     min="0.01"
@@ -545,7 +736,7 @@ export function ProductsPage() {
                   />
                 </label>
                 <label>
-                  Sale rate (₹)
+                  Sale rate (₹, excl. GST) — whole strip/pack
                   <input
                     type="number"
                     min="0.01"
@@ -559,7 +750,7 @@ export function ProductsPage() {
               </div>
               <div className="form-row-2">
                 <label>
-                  Quantity
+                  Quantity (tablets)
                   <input
                     type="number"
                     min="1"
@@ -570,6 +761,24 @@ export function ProductsPage() {
                     disabled={importing}
                   />
                 </label>
+                <label>
+                  Units per pack (tablets / strip)
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    placeholder="Leave blank if not strip-priced"
+                    value={unitsPerPack}
+                    onChange={(e) => setUnitsPerPack(e.target.value)}
+                    disabled={importing}
+                  />
+                </label>
+              </div>
+              <p className="muted">
+                Sale rate and MRP are the whole strip, excluding GST. GST is added at the counter.
+                Leave units per pack blank when this product is not sold as a strip.
+              </p>
+              <div className="form-row-2">
                 <label>
                   HSN
                   <input value={hsnCode} onChange={(e) => setHsnCode(e.target.value)} disabled={importing} />
@@ -713,12 +922,29 @@ export function ProductsPage() {
       ) : null}
 
       <section className="panel">
-        <h3>Catalog ({products.length})</h3>
+        <label>
+          Search
+          <input
+            type="search"
+            value={catalogQuery}
+            onChange={(e) => setCatalogQuery(e.target.value)}
+            placeholder="Medicine name, HSN, batch no or barcode"
+            aria-label="Medicine name, HSN, batch no or barcode"
+            autoComplete="off"
+          />
+        </label>
+      </section>
+
+      <section className="panel">
+        <h3>Catalog ({total})</h3>
         {loading ? (
           <p className="muted">Loading products…</p>
         ) : products.length === 0 ? (
-          <p className="muted list-empty">No products yet. Import above to add stock.</p>
+          <p className="muted list-empty">
+            {appliedQuery ? 'No products match that search.' : 'No products yet. Import above to add stock.'}
+          </p>
         ) : (
+          <>
           <div className="table-wrap">
             <table className="dashboard-table catalog-table table-card-mobile">
               <thead>
@@ -728,11 +954,14 @@ export function ProductsPage() {
                   <th>Name</th>
                   <th>HSN</th>
                   <th>Pack</th>
-                  <th>GST</th>
-                  <th>Barcode</th>
+                  <th>Exp. Date</th>
+                  <th>MRP (Pack)</th>
+                  <th>Selling price (excl. GST)</th>
+                  <th>Strip Qty</th>
                   <th>Price</th>
                   <th>Quantity</th>
                   <th>Remaining</th>
+                  <th>GST</th>
                   <th>Actions</th>
                 </tr>
               </thead>
@@ -740,6 +969,7 @@ export function ProductsPage() {
                 {products.map((product, index) => {
                   const barcode = product.barcodes[0];
                   const expanded = expandedProductId === product.id;
+                  const stock = product.catalogBatch;
                   return (
                     <Fragment key={product.id}>
                       <tr>
@@ -755,15 +985,22 @@ export function ProductsPage() {
                             {expanded ? '▾' : '▸'}
                           </TooltipButton>
                         </td>
-                        <td data-label="S No">{index + 1}</td>
+                        <td data-label="S No">{(page - 1) * CATALOG_PAGE_SIZE + index + 1}</td>
                         <td data-label="Name">{product.name}</td>
                         <td data-label="HSN">{product.hsnCode ?? '—'}</td>
-                        <td data-label="Pack">{product.packSize ?? '—'}</td>
-                        <td data-label="GST">{product.gstRatePercent != null ? `${product.gstRatePercent}%` : '—'}</td>
-                        <td data-label="Barcode">{barcode ?? '—'}</td>
+                        <td data-label="Pack">{catalogPackLabel(product.packSize, stock?.unitsPerPack)}</td>
+                        <td data-label="Exp. Date">{stock?.expiryDate ?? '—'}</td>
+                        <td data-label="MRP (Pack)">
+                          {stock ? money(stock.mrpPaise * (stock.unitsPerPack ?? 1)) : '—'}
+                        </td>
+                        <td data-label="Selling price (excl. GST)">
+                          {stock ? money(stock.sellingPricePaise) : '—'}
+                        </td>
+                        <td data-label="Strip Qty">{stock ? stripQuantityLabel(stock) : '—'}</td>
                         <td data-label="Price">{money(product.sellingPricePaise)}</td>
                         <td data-label="Quantity">{product.totalReceivedQuantity ?? '—'}</td>
                         <td data-label="Remaining">{product.availableQuantity ?? '—'}</td>
+                        <td data-label="GST">{product.gstRatePercent != null ? `${product.gstRatePercent}%` : '—'}</td>
                         <td data-label="Actions">
                           <div className="row-actions">
                             {barcode ? (
@@ -792,7 +1029,7 @@ export function ProductsPage() {
                               <TooltipButton
                                 type="button"
                                 className="ghost icon-btn danger"
-                                tooltip="Delete product"
+                                tooltip="Delete permanently"
                                 aria-label={`Delete ${product.name}`}
                                 onClick={() => void handleDelete(product)}
                               >
@@ -804,7 +1041,7 @@ export function ProductsPage() {
                       </tr>
                       {expanded ? (
                         <tr className="batch-accordion-row">
-                          <td colSpan={11}>
+                          <td colSpan={14}>
                             {batchesLoadingId === product.id ? (
                               <p className="muted">Loading batches…</p>
                             ) : batchesError ? (
@@ -814,6 +1051,7 @@ export function ProductsPage() {
                                 batches={batchesByProduct[product.id] ?? []}
                                 hsnCode={product.hsnCode ?? null}
                                 gstRatePercent={product.gstRatePercent ?? 0}
+                                barcode={barcode ?? null}
                               />
                             )}
                           </td>
@@ -825,6 +1063,33 @@ export function ProductsPage() {
               </tbody>
             </table>
           </div>
+          <div className="pagination">
+            <span className="muted pagination-summary">
+              {total} product{total === 1 ? '' : 's'} total
+            </span>
+            <div className="pagination-controls">
+              <button
+                type="button"
+                className="ghost"
+                disabled={page <= 1}
+                onClick={() => setPage((current) => Math.max(1, current - 1))}
+              >
+                ← Previous
+              </button>
+              <span className="pagination-page">
+                Page {page} of {Math.max(1, Math.ceil(total / CATALOG_PAGE_SIZE))}
+              </span>
+              <button
+                type="button"
+                className="ghost"
+                disabled={page * CATALOG_PAGE_SIZE >= total}
+                onClick={() => setPage((current) => current + 1)}
+              >
+                Next →
+              </button>
+            </div>
+          </div>
+          </>
         )}
       </section>
 
@@ -863,7 +1128,7 @@ export function ProductsPage() {
                   </label>
                   <label>
                     SKU
-                    <input value={editSku} onChange={(e) => setEditSku(e.target.value)} disabled={editSaving} />
+                    <input value={editSku} title="Assigned when the product is created" readOnly disabled />
                   </label>
                 </div>
                 <div className="form-row-2">
@@ -873,29 +1138,36 @@ export function ProductsPage() {
                   </label>
                   <label>
                     Pack label
-                    <input value={editPackSize} onChange={(e) => setEditPackSize(e.target.value)} disabled={editSaving} />
+                    <input
+                      value={editPackSize}
+                      onChange={(e) => setEditPackSize(e.target.value)}
+                      title={editBatchRows.length > 0 ? 'Follows Units per pack' : undefined}
+                      readOnly={editBatchRows.length > 0}
+                      disabled={editBatchRows.length > 0 || editSaving}
+                    />
                   </label>
                 </div>
                 <div className="form-row-2">
                   <label>
                     Default selling price (₹{editTarget.isPharmacy ? ', excl. GST' : ', incl. GST'})
                     <input
-                      type="number"
-                      min="0.01"
-                      step="0.01"
+                      inputMode="decimal"
                       value={editSellingPrice}
-                      onChange={(e) => setEditSellingPrice(e.target.value)}
-                      required
-                      disabled={editSaving}
+                      onChange={(e) => setEditSellingPrice(sanitizeRupeeTyping(e.target.value))}
+                      onBlur={() => setEditSellingPrice(formatRupeeInput(editSellingPrice))}
+                      title={editBatchRows.length > 0 ? "Follows this batch's selling price" : undefined}
+                      required={editBatchRows.length === 0}
+                      readOnly={editBatchRows.length > 0}
+                      disabled={editBatchRows.length > 0 || editSaving}
                     />
                   </label>
                 </div>
                 <p className="muted">
-                  This is the product's catalog default — used when a batch has no price of its own.
-                  Each batch below has its own selling price, which is what's actually charged at the
-                  counter whenever a batch has one set.
+                  {editBatchRows.length > 0
+                    ? 'Pack label follows Units per pack. Default selling price follows the batch selling price you are editing. SKU and batch number stay with the product and the lot.'
+                    : 'This product has no batch, so the selling price and pack label are entered here. SKU stays as assigned.'}
                   {editTarget.isPharmacy
-                    ? ' Pharmacy products: GST is added and capped at MRP when charged, same as the batch Selling price fields below.'
+                    ? ' Pharmacy products: GST is added and capped at MRP when charged.'
                     : ' Retail products have no batches and no MRP cap — this price is charged exactly as entered, GST-inclusive, unchanged.'}
                 </p>
 
@@ -903,16 +1175,16 @@ export function ProductsPage() {
                   <div className="edit-batches-section">
                     <h4>Batches</h4>
                     {editBatchRows.map((row, index) => {
-                      const purchasePricePaise = toPaise(Number(row.purchasePrice) || 0);
+                      const purchasePricePaise = rupeePaiseOrZero(row.purchasePrice);
                       const quantity = Math.trunc(Number(row.quantity) || 0);
                       const line = batchInvoiceLine({ purchasePricePaise, quantity }, editTarget.gstRatePercent ?? 0);
                       const unitsPerPackNum = row.unitsPerPack.trim() ? Math.trunc(Number(row.unitsPerPack)) : null;
                       const profit = batchProfitLine(
                         {
-                          sellingPricePaise: toPaise(Number(row.sellingPrice) || 0),
+                          sellingPricePaise: rupeePaiseOrZero(row.sellingPrice),
                           unitsPerPack: unitsPerPackNum,
                           quantity,
-                          mrpPaise: toPaise(Number(row.mrp) || 0),
+                          mrpPaise: rupeePaiseOrZero(row.mrp),
                         },
                         line.amountPaise,
                         editTarget.gstRatePercent ?? 0,
@@ -928,9 +1200,9 @@ export function ProductsPage() {
                               Batch number
                               <input
                                 value={row.batchNumber}
-                                onChange={(e) => updateEditBatchRow(row.batchId, { batchNumber: e.target.value })}
-                                required
-                                disabled={editSaving}
+                                title="The lot id. It stays with this batch's purchases and sales."
+                                readOnly
+                                disabled
                               />
                             </label>
                             <label>
@@ -948,11 +1220,14 @@ export function ProductsPage() {
                             <label>
                               Purchase price (₹)
                               <input
-                                type="number"
-                                min="0"
-                                step="0.01"
+                                inputMode="decimal"
                                 value={row.purchasePrice}
-                                onChange={(e) => updateEditBatchRow(row.batchId, { purchasePrice: e.target.value })}
+                                onChange={(e) =>
+                                  updateEditBatchRow(row.batchId, { purchasePrice: sanitizeRupeeTyping(e.target.value) })
+                                }
+                                onBlur={() =>
+                                  updateEditBatchRow(row.batchId, { purchasePrice: formatRupeeInput(row.purchasePrice) })
+                                }
                                 required
                                 disabled={editSaving}
                               />
@@ -960,11 +1235,10 @@ export function ProductsPage() {
                             <label>
                               MRP (₹) — whole strip/pack
                               <input
-                                type="number"
-                                min="0.01"
-                                step="0.01"
+                                inputMode="decimal"
                                 value={row.mrp}
-                                onChange={(e) => updateEditBatchRow(row.batchId, { mrp: e.target.value })}
+                                onChange={(e) => updateEditBatchRow(row.batchId, { mrp: sanitizeRupeeTyping(e.target.value) })}
+                                onBlur={() => updateEditBatchRow(row.batchId, { mrp: formatRupeeInput(row.mrp) })}
                                 required
                                 disabled={editSaving}
                               />
@@ -974,17 +1248,10 @@ export function ProductsPage() {
                             <label>
                               Selling price (₹, excl. GST) — this batch, whole strip/pack
                               <input
-                                type="number"
-                                min="0.01"
-                                step="0.01"
+                                inputMode="decimal"
                                 value={row.sellingPrice}
-                                onChange={(e) => {
-                                  const next = e.target.value;
-                                  updateEditBatchRow(row.batchId, {
-                                    sellingPrice: next,
-                                    unitSellingPrice: derivedUnitSellingPriceInput(next, row.unitsPerPack),
-                                  });
-                                }}
+                                onChange={(e) => onBatchSellingPrice(row.batchId, e.target.value, row.unitsPerPack)}
+                                onBlur={() => onBatchSellingPriceBlur(row.batchId, row.sellingPrice, row.unitsPerPack)}
                                 required
                                 disabled={editSaving}
                               />
@@ -997,13 +1264,7 @@ export function ProductsPage() {
                                 step="1"
                                 placeholder="Leave blank if not strip-priced"
                                 value={row.unitsPerPack}
-                                onChange={(e) => {
-                                  const next = e.target.value;
-                                  updateEditBatchRow(row.batchId, {
-                                    unitsPerPack: next,
-                                    unitSellingPrice: derivedUnitSellingPriceInput(row.sellingPrice, next),
-                                  });
-                                }}
+                                onChange={(e) => onBatchUnitsPerPack(row.batchId, e.target.value, row.sellingPrice)}
                                 disabled={editSaving}
                               />
                             </label>
@@ -1012,9 +1273,7 @@ export function ProductsPage() {
                             <label>
                               Unit selling price (₹, excl. GST) — per tablet
                               <input
-                                type="number"
-                                min="0.01"
-                                step="0.01"
+                                inputMode="decimal"
                                 placeholder="Set tablets per strip to calculate"
                                 value={row.unitSellingPrice}
                                 disabled
@@ -1037,9 +1296,10 @@ export function ProductsPage() {
                           {row.unitsPerPack.trim() ? (
                             <p className="muted">
                               Per tablet is the strip selling price ÷ tablets per strip. Changing tablets per
-                              strip does not change the strip price. Both are entered excluding GST — GST is
-                              added and capped at MRP when the customer is charged (see Sale Taxable Amount /
-                              Sales total below).
+                              strip does not change the strip price. Quantity keeps the same number of strips:
+                              100 tablets at 10 per strip becomes 150 when the strip is 15. Both prices are
+                              entered excluding GST — GST is added and capped at MRP when the customer is
+                              charged (see Sale Taxable Amount / Sales total below).
                             </p>
                           ) : null}
                           {!canAdjustStock ? (
@@ -1114,17 +1374,18 @@ export function ProductsPage() {
   );
 }
 
-/** Batch-level table for one expanded product row, matching the vendor invoice's own
- *  columns (S No, HSN, Batch No., Exp. Date, MRP, Sale Rate, Quantity, Amount, Taxable
- *  Amount, CGST %, CGST Amount, SGST %, SGST Amount, Total). */
+/** Batch-level table for one expanded product row. Purchase columns match the vendor invoice,
+ *  plus selling price (excl. GST), profit, and an Expired mark on a past expiry date. */
 function BatchAccordion({
   batches,
   hsnCode,
   gstRatePercent,
+  barcode,
 }: {
   batches: ProductBatch[];
   hsnCode: string | null;
   gstRatePercent: number;
+  barcode: string | null;
 }) {
   if (batches.length === 0) {
     return <p className="muted">No batches recorded for this product yet.</p>;
@@ -1136,9 +1397,11 @@ function BatchAccordion({
           <th>S No</th>
           <th>HSN Code</th>
           <th>Batch No.</th>
+          <th>Barcode</th>
           <th>Exp. Date</th>
           <th>MRP (Pack)</th>
           <th>Purchase price</th>
+          <th>Selling price (excl. GST)</th>
           <th>Quantity</th>
           <th>Strip Qty</th>
           <th>Amount</th>
@@ -1148,19 +1411,36 @@ function BatchAccordion({
           <th>SGST %</th>
           <th>SGST Amount</th>
           <th>Total</th>
+          <th>Profit</th>
         </tr>
       </thead>
       <tbody>
         {batches.map((batch, index) => {
           const line = batchInvoiceLine(batch, gstRatePercent);
+          const expired = isBatchExpired(batch.expiryDate);
+          const profit = batchProfitLine(
+            {
+              sellingPricePaise: batch.sellingPricePaise,
+              unitsPerPack: batch.unitsPerPack,
+              quantity: batch.quantity,
+              mrpPaise: batch.mrpPaise * (batch.unitsPerPack ?? 1),
+            },
+            line.amountPaise,
+            gstRatePercent,
+          );
           return (
-            <tr key={batch.id}>
+            <tr key={batch.id} className={expired ? 'batch-row-expired' : undefined}>
               <td data-label="S No">{index + 1}</td>
               <td data-label="HSN Code">{hsnCode ?? '—'}</td>
               <td data-label="Batch No.">{batch.batchNumber}</td>
-              <td data-label="Exp. Date">{batch.expiryDate}</td>
+              <td data-label="Barcode">{barcode ?? '—'}</td>
+              <td data-label="Exp. Date">
+                {batch.expiryDate}
+                {expired ? <span className="batch-expired-tag">Expired</span> : null}
+              </td>
               <td data-label="MRP (Pack)">{money(batch.mrpPaise * (batch.unitsPerPack ?? 1))}</td>
               <td data-label="Purchase price">{money(batch.purchasePricePaise)}</td>
+              <td data-label="Selling price (excl. GST)">{money(batch.sellingPricePaise)}</td>
               <td data-label="Quantity">{batch.quantity}</td>
               <td data-label="Strip Qty">{stripQuantityLabel(batch)}</td>
               <td data-label="Amount">{money(line.amountPaise)}</td>
@@ -1170,6 +1450,7 @@ function BatchAccordion({
               <td data-label="SGST %">{line.sgstPercent}</td>
               <td data-label="SGST Amount">{money(line.sgstPaise)}</td>
               <td data-label="Total">{money(line.totalPaise)}</td>
+              <td data-label="Profit">{moneySigned(profit.profitPaise)}</td>
             </tr>
           );
         })}

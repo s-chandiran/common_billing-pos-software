@@ -24,8 +24,8 @@ import { TooltipButton } from '../components/TooltipButton.js';
 import { TerminalSetupPanel } from '../components/TerminalSetupPanel.js';
 import {
   addProduct,
-  chargedUnitPricePaise,
   lineStripRatePaise,
+  searchSuggestionPrices,
   canAddUnit,
   cartLineKey,
   canSelectStripMode,
@@ -105,7 +105,26 @@ function formatParkedTime(iso: string): string {
   return parsed.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' });
 }
 
-export function PosPage() {
+function SearchSuggestionPrice({ product }: { product: ProductSearchResult }) {
+  const prices = searchSuggestionPrices(product);
+  return (
+    <span className="suggestion-prices">
+      <span className="suggestion-price">
+        {formatPaise(prices.primaryPaise)}
+        {prices.unitsPerPack != null ? ' / strip' : ''}
+      </span>
+      {prices.tabletPaise != null ? (
+        <span className="suggestion-tablet">{formatPaise(prices.tabletPaise)} / tab</span>
+      ) : null}
+    </span>
+  );
+}
+
+interface PosPageProps {
+  onOpenShift: () => void;
+}
+
+export function PosPage({ onOpenShift }: PosPageProps) {
   const token = getAccessToken();
   const userId = getStoredUser()?.id ?? 'anonymous';
   const barcodeRef = useRef<HTMLInputElement>(null);
@@ -131,6 +150,11 @@ export function PosPage() {
   const [customerPhone, setCustomerPhone] = useState('');
   const [customerAge, setCustomerAge] = useState('');
   const [customerAddress, setCustomerAddress] = useState('');
+  // Set only when the cashier picks an existing customer from the name-match dropdown — never
+  // guessed from typed text, since the balance shown must be a real server read. Cleared the
+  // moment the name/phone is edited away from that customer so a stale balance is never relied on.
+  const [attachedCustomer, setAttachedCustomer] = useState<Customer | null>(null);
+  const [storeCreditInput, setStoreCreditInput] = useState('');
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [needsTerminal, setNeedsTerminal] = useState(false);
@@ -238,6 +262,17 @@ export function PosPage() {
 
     return () => clearTimeout(timer);
   }, [customerName, accessToken]);
+
+  // The attached customer (and whatever store credit was about to be applied) is only valid
+  // while the typed name/phone still match the row the balance came from — editing either
+  // away detaches it, so the server is never asked to spend a balance against the wrong id.
+  useEffect(() => {
+    if (!attachedCustomer) return;
+    if (customerName !== attachedCustomer.name || customerPhone !== (attachedCustomer.phone ?? '')) {
+      setAttachedCustomer(null);
+      setStoreCreditInput('');
+    }
+  }, [attachedCustomer, customerName, customerPhone]);
 
   useEffect(() => {
     function onKeyDown(event: globalThis.KeyboardEvent) {
@@ -527,6 +562,7 @@ export function PosPage() {
     setCustomerMatches([]);
     setShowCustomerMatches(false);
     setActiveCustomerIndex(-1);
+    setAttachedCustomer(customer);
     customerPhoneRef.current?.focus();
   }
 
@@ -598,10 +634,16 @@ export function PosPage() {
 
     const billDiscountPaise = parseRupeesToPaise(billDiscountInput) ?? 0;
     const totalPaise = cartNetTotalPaise(cart, billDiscountPaise);
+    const storeCreditAvailablePaise = attachedCustomer?.creditBalancePaise ?? 0;
+    const storeCreditAppliedPaise = Math.max(
+      0,
+      Math.min(parseRupeesToPaise(storeCreditInput) ?? 0, storeCreditAvailablePaise, totalPaise),
+    );
+    const amountDuePaise = totalPaise - storeCreditAppliedPaise;
     // Re-check the cash rule here, not only through the disabled button: a keyboard path or a
     // later UI change must not be able to bill a customer who hasn't handed over enough cash.
     if (paymentMethod === 'CASH') {
-      const cash = cashStatus(totalPaise, parseRupeesToPaise(cashReceived));
+      const cash = cashStatus(amountDuePaise, parseRupeesToPaise(cashReceived));
       if (cash.kind !== 'ok') {
         setError(
           cash.kind === 'empty'
@@ -679,6 +721,7 @@ export function PosPage() {
         items,
         paymentMethod,
         totalPaise,
+        storeCreditAppliedPaise,
         doctor,
         note,
         customerId,
@@ -693,7 +736,8 @@ export function PosPage() {
       const sale = await createSale(accessToken, {
         clientTransactionId: pendingSale.current.id,
         items,
-        payments: [{ method: paymentMethod, amountPaise: totalPaise }],
+        payments: [{ method: paymentMethod, amountPaise: amountDuePaise }],
+        ...(storeCreditAppliedPaise > 0 ? { storeCreditAppliedPaise } : {}),
         ...(doctor ? { doctorName: doctor } : {}),
         ...(note ? { notes: note } : {}),
         ...(age !== null ? { patientAge: age } : {}),
@@ -707,6 +751,8 @@ export function PosPage() {
       setCustomerPhone('');
       setCustomerAge('');
       setCustomerAddress('');
+      setAttachedCustomer(null);
+      setStoreCreditInput('');
       setCashReceived('');
       setBillDiscountInput('');
       setRemark('');
@@ -791,7 +837,15 @@ export function PosPage() {
   const lineDiscountTotalPaise = cartLineDiscountPaise(cart);
   const totalPaise = cartNetTotalPaise(cart, billDiscountPaise);
   const totalDiscountPaise = grossPaise - totalPaise;
-  const cash = cashStatus(totalPaise, parseRupeesToPaise(cashReceived));
+  // Capped at both the customer's balance and what's left of the bill — never more than either,
+  // regardless of what was typed. The server re-checks the balance independently at commit time.
+  const storeCreditAvailablePaise = attachedCustomer?.creditBalancePaise ?? 0;
+  const storeCreditAppliedPaise = Math.max(
+    0,
+    Math.min(parseRupeesToPaise(storeCreditInput) ?? 0, storeCreditAvailablePaise, totalPaise),
+  );
+  const amountDuePaise = totalPaise - storeCreditAppliedPaise;
+  const cash = cashStatus(amountDuePaise, parseRupeesToPaise(cashReceived));
   const cashSatisfied = paymentMethod !== 'CASH' || cash.kind === 'ok';
   // Prices are GST-inclusive, so the summary splits the existing (post-discount) total rather
   // than adding tax on top.
@@ -1149,11 +1203,11 @@ export function PosPage() {
                             onClick={() => selectProduct(product)}
                           >
                             <span className="suggestion-name">{product.name}</span>
-                            <span className={outOfStock ? 'suggestion-stock' : 'suggestion-price'}>
-                              {outOfStock
-                                ? 'Stock not found'
-                                : formatPaise(chargedUnitPricePaise(product))}
-                            </span>
+                            {outOfStock ? (
+                              <span className="suggestion-stock">Stock not found</span>
+                            ) : (
+                              <SearchSuggestionPrice product={product} />
+                            )}
                           </button>
                         </li>
                       );
@@ -1168,6 +1222,11 @@ export function PosPage() {
             </form>
             <button type="button" className="ghost" onClick={() => setPhoneScannerOpen(true)}>
               📷 Phone Scanner
+            </button>
+            {/* Hidden until the drawer flow is ready to show cashiers. onOpenShift still
+                opens the Shift screen — remove `hidden` to put this button back. */}
+            <button type="button" className="ghost" onClick={onOpenShift} hidden>
+              💰 Shift
             </button>
             <TooltipButton
               type="button"
@@ -1510,6 +1569,38 @@ export function PosPage() {
               aria-label="Prescribing doctor"
             />
           </div>
+
+          {attachedCustomer && attachedCustomer.creditBalancePaise > 0 ? (
+            <div className="store-credit-block" style={{ margin: '8px 0' }}>
+              <label>
+                Use store credit (balance: {formatPaise(attachedCustomer.creditBalancePaise)})
+                <input
+                  inputMode="decimal"
+                  value={storeCreditInput}
+                  onChange={(e) => setStoreCreditInput(e.target.value)}
+                  placeholder="0.00"
+                  disabled={checkoutLoading}
+                />
+              </label>
+              <button
+                type="button"
+                className="ghost"
+                disabled={checkoutLoading}
+                onClick={() =>
+                  setStoreCreditInput(
+                    (Math.min(attachedCustomer.creditBalancePaise, totalPaise) / 100).toFixed(2),
+                  )
+                }
+              >
+                Use all
+              </button>
+              {storeCreditAppliedPaise > 0 ? (
+                <p className="muted" style={{ fontSize: '0.85rem', margin: '4px 0 0' }}>
+                  {formatPaise(storeCreditAppliedPaise)} applied — {formatPaise(amountDuePaise)} still due.
+                </p>
+              ) : null}
+            </div>
+          ) : null}
 
           <h3 className="pos-section-title">Payment</h3>
           <div className="pay-modes" role="group" aria-label="Payment method">
