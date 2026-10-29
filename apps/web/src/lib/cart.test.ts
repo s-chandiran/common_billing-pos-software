@@ -12,6 +12,7 @@ import {
   createCart,
   distributeBillDiscount,
   lineDiscountPaise,
+  lineGrossPaise,
   lineGst,
   lineTotalPaise,
   pendingAddQuantity,
@@ -163,6 +164,32 @@ describe('cart', () => {
       mrpPaise: 600,
       isPharmacy: true,
     })).toEqual({ primaryPaise: 500, unitsPerPack: null, tabletPaise: null });
+  });
+
+  it('charges whole strips exactly instead of a rounded per-tablet price times quantity', () => {
+    // Strip Rs.151.05, 10 tablets/strip, no GST, no stored tablet price —
+    // round(15105/10) = 1511/tablet, so the old bug charged 1511 x quantity.
+    const stripMed = {
+      id: 'stripmed',
+      name: 'Strip Med',
+      sellingPricePaise: 15105,
+      unitsPerPack: 10,
+      unitSellingPricePaise: null,
+      mrpPaise: 1000000,
+      gstRatePercent: 0,
+      isPharmacy: true,
+    };
+    const twoStrips = updateQuantity(addProduct(createCart(), stripMed), 'stripmed', 20);
+    // Exact: 2 x 15105 = 30210 (not 2 x 10 x 1511 = 30220, the old overcharge).
+    expect(lineGrossPaise(twoStrips.lines[0]!)).toBe(30210);
+
+    const hundredStrips = updateQuantity(addProduct(createCart(), stripMed), 'stripmed', 1000);
+    // Exact: 100 x 15105 = 1510500 (not 1000 x 1511 = 1511000, a Rs.5 overcharge at this scale).
+    expect(lineGrossPaise(hundredStrips.lines[0]!)).toBe(1510500);
+
+    const withLooseTablet = updateQuantity(addProduct(createCart(), stripMed), 'stripmed', 21);
+    // 2 whole strips (exact, 30210) + 1 loose tablet at the rounded rate (1511) = 31721.
+    expect(lineGrossPaise(withLooseTablet.lines[0]!)).toBe(31721);
   });
 
   it('leaves a retail price unchanged', () => {

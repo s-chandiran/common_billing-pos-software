@@ -335,7 +335,23 @@ export class SqliteReportsRepository implements ReportsRepository {
       `SELECT b.product_id, p.name as product_name, b.batch_quantity, b.batch_value_paise,
               ib.quantity as ledger_quantity, p.gst_rate_percent
        FROM (
-         SELECT product_id, SUM(quantity) as batch_quantity, SUM(quantity * purchase_price_paise) as batch_value_paise
+         -- Prefer the exact purchase-line amount (original_amount_paise/original_base_quantity,
+         -- migration 054) when this batch still corresponds to the one purchase line it was
+         -- created from (original_base_quantity set, nothing sold yet, i.e. quantity still
+         -- equals it) — reconciles exactly with the invoice total. Pre-migration batches, and
+         -- any batch since topped up by a later purchase (original_base_quantity deliberately
+         -- left NULL then, see purchases.repository.ts confirm()), fall back to
+         -- quantity * purchase_price_paise, which can drift from the invoice total by a few
+         -- paise per batch when the per-base-unit cost didn't divide evenly.
+         SELECT product_id, SUM(quantity) as batch_quantity,
+                SUM(
+                  CASE
+                    WHEN original_amount_paise IS NOT NULL AND original_base_quantity > 0
+                         AND quantity = original_base_quantity
+                      THEN original_amount_paise
+                    ELSE quantity * purchase_price_paise
+                  END
+                ) as batch_value_paise
          FROM product_batches
          WHERE shop_id = ? AND quantity > 0 AND expiry_date >= ?
          GROUP BY product_id

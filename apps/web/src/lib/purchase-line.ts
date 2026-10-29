@@ -21,8 +21,16 @@ export function deriveStripPricing(
   item: Pick<PurchaseInvoiceItemView, 'saleRatePaise' | 'packSize'>,
   rateUnit: SaleRateUnit,
 ): { unitSellingPricePaise: number; sellingPricePaise: number } {
-  const tabletPaise =
-    rateUnit === 'STRIP' && item.packSize ? Math.round(item.saleRatePaise / item.packSize) : item.saleRatePaise;
+  // A rate quoted per strip IS the exact strip price — never round it through a per-tablet figure
+  // and multiply back (₹12.38 → round(1238/10)=124 → 1240 silently became ₹12.40, inflating every
+  // total built on it). The per-tablet figure is derived for display only in that case.
+  if (rateUnit === 'STRIP' && item.packSize) {
+    return {
+      unitSellingPricePaise: Math.round(item.saleRatePaise / item.packSize),
+      sellingPricePaise: item.saleRatePaise,
+    };
+  }
+  const tabletPaise = item.saleRatePaise;
   const stripPaise = item.packSize ? tabletPaise * item.packSize : tabletPaise;
   return { unitSellingPricePaise: tabletPaise, sellingPricePaise: stripPaise };
 }
@@ -51,6 +59,26 @@ export function gstFactor(
  *  build-sale-commit.ts, independently. Strip rows use `sellingPricePaise` — the whole-strip ex-GST
  *  price `editReviewField()` keeps in sync with Sale Rate/Tablet Price/pack size/the
  *  Sale-Rate-unit toggle — times quantity; other rows use the ex-GST sale rate times quantity. */
+/**
+ * Computes GST once on the line's exact total ex-GST amount (`unitPaise * quantity`), never
+ * per-unit-then-multiplied — the same rounding-amplification bug fixed elsewhere in this
+ * codebase (see the "Fixed rounding-amplification bug" gotchas in .claude/CLAUDE.md for
+ * build-sale-commit.ts/cart.ts and reports.repository.ts). Rounding a single strip's GST
+ * (`round(unitPaise * (1+rate/100))`) and then multiplying by quantity can differ from the
+ * true total by up to `quantity / 2` paise — e.g. strip ₹12.38 at 5% GST: `round(12.38 * 1.05)
+ * = ₹13.00`/strip × 10 strips = ₹130.00, vs the exact `round(123.80 * 1.05) = ₹129.99` — this
+ * is also the real invoice's own arithmetic (Amount + GST%, once, not per-strip). The MRP cap is
+ * applied against the line's total MRP (`mrpPaise * quantity`) to match, so capping behavior is
+ * unchanged for a line that would have hit the per-unit cap.
+ */
+function lineExactChargedPaise(unitExGstPaise: number, quantity: number, rate: number, mrpPaise: number): number {
+  return addGstCapped(unitExGstPaise * quantity, rate, mrpPaise * quantity).chargedPaise;
+}
+
+function lineExactTaxablePaise(unitExGstPaise: number, quantity: number, rate: number, mrpPaise: number): number {
+  return addGstCapped(unitExGstPaise * quantity, rate, mrpPaise * quantity).taxableAmountPaise;
+}
+
 export function lineSalesPaise(
   item: Pick<
     PurchaseInvoiceItemView,
@@ -68,9 +96,9 @@ export function lineSalesPaise(
   const rate = totalGstRatePercent(item);
   if (isStripTabletRow(item)) {
     if (item.packSize == null || item.packSize <= 0 || item.sellingPricePaise == null) return null;
-    return addGstCapped(item.sellingPricePaise, rate, item.mrpPaise).chargedPaise * item.quantity;
+    return lineExactChargedPaise(item.sellingPricePaise, item.quantity, rate, item.mrpPaise);
   }
-  return addGstCapped(item.saleRatePaise, rate, item.mrpPaise).chargedPaise * item.quantity;
+  return lineExactChargedPaise(item.saleRatePaise, item.quantity, rate, item.mrpPaise);
 }
 
 /** The ex-GST taxable portion of lineSalesPaise() — what the pharmacy actually keeps before GST is
@@ -94,9 +122,9 @@ export function lineSalesExGstPaise(
   const rate = totalGstRatePercent(item);
   if (isStripTabletRow(item)) {
     if (item.packSize == null || item.packSize <= 0 || item.sellingPricePaise == null) return null;
-    return addGstCapped(item.sellingPricePaise, rate, item.mrpPaise).taxableAmountPaise * item.quantity;
+    return lineExactTaxablePaise(item.sellingPricePaise, item.quantity, rate, item.mrpPaise);
   }
-  return addGstCapped(item.saleRatePaise, rate, item.mrpPaise).taxableAmountPaise * item.quantity;
+  return lineExactTaxablePaise(item.saleRatePaise, item.quantity, rate, item.mrpPaise);
 }
 
 /** Sale proceeds minus the purchase amount, both ex-GST — a true comparison for a GST-registered

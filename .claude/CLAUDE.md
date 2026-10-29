@@ -62,7 +62,24 @@ Package-local extras (run inside `apps/local-server`): `npm run db:seed`, `npm r
 - **`request.ip` is only real when `TRUST_PROXY` says so (SEC-02).** `Fastify({ trustProxy: config.trustProxy })` in `app.ts` reads a new `TRUST_PROXY` env key (`config/index.ts`): unset/`false` = trust nobody (default), `true` = trust the immediate hop, any other value passes through to Fastify verbatim (IP, CIDR, list, hop count). Neither setting is universally safe, which is why there is no smart default — behind nginx with it off, every request carries the nginx container's address, so the login limiter degrades into a **global per-account lockout** (anyone can freeze a known `admin`) and every IP-keyed limit becomes one shared counter; with it on while the API is directly exposed, a client forges `X-Forwarded-For` and skips the limits. `docker-compose.yml` sets `TRUST_PROXY=true` because its nginx fronts the API; a bare-metal deployment must leave it unset.
 - **Signup's rate-limit key is the client IP alone — never a body value (SEC-02).** It used to be `ip:tenantCode`, and that value came straight from the request body: rotating it gave one script an unlimited supply of buckets and therefore unlimited tenant creation (signup no longer takes a `tenantCode` at all). Nothing caller-controlled belongs in that key. Login still keys `ip:tenantCode:username` on purpose — there the username names an existing account worth throttling individually. `POST /v1/auth/refresh` and `/v1/auth/logout` are now capped at 60/15min per IP via a shared `tokenRouteRateLimit` in `auth.routes.ts` (both take a bearer-equivalent secret in the body, so both were guessable surfaces); signup no longer needs `hook: 'preHandler'` since its key never reads the body.
 - **One active login per account (`409 ALREADY_LOGGED_IN`).** `AuthService.login()` refuses a second login while any non-revoked, unexpired session of that user has `last_used_at` (else `created_at`) within `ACTIVE_SESSION_WINDOW_MS` (15 min); older sessions are revoked first, so a crashed PC frees the account after 15 idle minutes and a logout frees it immediately. The SYSTEM (vendor) tenant is exempt. `last_used_at` is written by `isSessionRevoked()` (`auth.repository.ts`, the check every route module injects into `authenticate`), throttled to once a minute per session via an in-process map — `refresh()` alone touches it only every ~15 min, too coarse to judge "in use". Do not split that write out of `isSessionRevoked` without updating every `register*Routes` call site. This is independent of user seats and POS terminals. Tests: `auth.service.test.ts`.
-  **The check is atomic:** with a pool, `SqliteSessionRepository.createExclusive()` locks the user row `FOR UPDATE` and checks, revokes stale sessions and inserts in ONE transaction; `AuthService` falls back to the non-atomic read-then-create only for repositories without `createExclusive` (in-memory test fakes, `transaction-runner.ts`). Any new session-creating path must go through `createSessionForUser(..., exclusive)`. The touch map entry is set only after the `last_used_at` UPDATE succeeds, is deleted on revoke (`forgetSessionTouch`), and is pruned above 1000 entries. **Recovery:** `POST /v1/users/:id/force-logout` (`users.manage`, caller's own shop, never self → 409) revokes a user's sessions with a `USER_FORCE_LOGOUT` audit row in the same transaction; Shop Settings → Users has the button. Nothing bypasses the rule automatically.
+  **The check is atomic:** with a pool, `SqliteSessionRepository.createExclusive()` locks the user row `FOR UPDATE` and checks, revokes stale sessions and inserts in ONE transaction; `AuthService` falls back to the non-atomic read-then-create only for repositories without `createExclusive` (in-memory test fakes, `transaction-runner.ts`). Any new session-creating path must go through `createSessionForUser(..., exclusive)`. The touch map entry is set only after the `last_used_at` UPDATE succeeds, is deleted on revoke (`forgetSessionTouch`), and is pruned above 1000 entries. **Recovery:** `POST /v1/users/:id/force-logout` (`users.manage`, caller's own shop, never self → 409) revokes a user's sessions with a `USER_FORCE_LOGOUT` audit row in the same transaction; Shop Settings → Users has the button. Nothing bypasses the rule automatically — in particular, **an admin can never force-logout their own stuck session** (the self-target check is unconditional), so the only ways to clear it are logging out on the other device, or waiting out the window below.
+  **The login page shows a live countdown instead of a static "already logged in" message.**
+  `createExclusive()` (`auth.repository.ts`) now returns `{ created: boolean; retryAfterSeconds?:
+  number }` instead of a bare boolean — when blocked, it computes `retryAfterSeconds` from the
+  **most-recently-active** blocking session (the one with the smallest elapsed time, not the
+  soonest-to-theoretically-expire one), since the block only clears once *every* active session
+  has aged past `ACTIVE_SESSION_WINDOW_MS` — the freshest one is always the limiting factor. The
+  in-memory fallback path in `createSessionForUser()` computes the same figure inline.
+  `alreadyLoggedIn(retryAfterSeconds?)` attaches it as `DomainError.details.retryAfterSeconds`
+  (that field already existed on `DomainError` — nothing used it before this). `error-handler.ts`'s
+  `DomainError` branch now forwards `details` in the JSON response, mirroring what the `AppError`
+  branch already did (it didn't before — a real gap, not a stale check). Web `ApiError`/
+  `ApiEnvelope` (`client.ts`) gained a matching `details` field, threaded through at all four
+  `apiRequest*` throw sites. `LoginPage.tsx`'s two independent forms (email, legacy Pharmacy Code)
+  each track their own `retryDeadlineMs` (a timestamp, not a raw seconds count, so the displayed
+  countdown can't drift) and a shared 1-second ticking effect re-renders both while either is
+  counting down; absent/non-numeric `details.retryAfterSeconds` (an older server, or the rare path
+  that couldn't compute it) just falls back to today's static message, no countdown shown.
 - **Edge hardening in nginx, and the API port is loopback-only.** `docker-compose.yml` publishes the API as `127.0.0.1:3005:3000` (was `0.0.0.0`): everything reaches it through the web container (`/api/` and `/v1/` on 3080/3443), so direct LAN access to 3005 no longer works — use 3080. `apps/web/nginx.conf` (http level) defines the `$blocked_bot` user-agent map (GPTBot, ClaudeBot, CCBot, Bytespider, Google-Extended, …) and two limit zones, `api_per_ip` (50 r/s, burst 100) and `public_per_ip` (10 r/s, burst 20), both 429 — `deploy/nginx.prod.conf` must define the same zones because `nginx-common.conf` references them; `nginx-common.conf` returns 403 to blocked bots, sends `X-Robots-Tag: noindex, nofollow, noarchive, noai, noimageai`, serves a disallow-all `/robots.txt`, applies `public_per_ip` to `/v1/auth/*` and `/v1/scanner/*` (regex location, `/api` prefix stripped via `rewrite`) and `api_per_ip` to the rest of `/api/` and `/v1/`. The key is the address nginx sees: one pharmacy NAT = one bucket, and anything placed in front of nginx must forward the real client IP. robots/UA rules are advisory; real protection is login + firewall. **Not done yet (needs a decision/input):** closing or invite-gating `POST /v1/auth/signup`, restricting `/admin.html` + `/v1/admin/` to an office IP/VPN, real HTTPS + HSTS, Cloudflare/firewall. The go-live checklist and the mandatory cross-pharmacy isolation test live in the plan notes and `docs/SECURITY.md`.
 - **Login counts FAILED attempts only — not `@fastify/rate-limit`.** `POST /v1/auth/login` uses `LoginFailureLimiter` (`shared/security/login-failure-limiter.ts`): 5 failures / 15 min, keyed by SHA-256 of `ip:tenantCode:username` (normalised like the lookup) so one flooded account doesn't lock out other logins behind the same NAT'd IP. `acquire()` reserves a slot synchronously before the password check (parallel guesses can't exceed the cap); a non-`UNAUTHORIZED` outcome (`ALREADY_LOGGED_IN`, licence, disabled tenant) is `refund()`ed and success `reset()`s the key — so correct-password logins never lock anyone out. 429 carries `Retry-After`. **State is per process**: running more than one API instance needs a shared store (DB/Redis) behind the same class. `login_failed` log fields go through `safeLogField()`. Every other limited route still uses `@fastify/rate-limit` (`global: false`, opt-in via `config.rateLimit`).
 - **Monorepo layout:** `apps/web`, `apps/local-server`, `packages/domain-core`, `packages/domain-pharmacy`, `packages/shared-types`, `packages/shared-validation`, `packages/shared-utils`. Dependency direction is one-way: `web → shared-utils` (display only), `local-server → domain-core, domain-pharmacy, shared-*`, `domain-pharmacy → domain-core, shared-*`, `domain-core → shared-*` only. Never let `domain-core`/`domain-pharmacy` import Fastify, MySQL, or React.
@@ -247,6 +264,21 @@ Package-local extras (run inside `apps/local-server`): `npm run db:seed`, `npm r
   `InventoryReportItem.unitPricePaise` for a pharmacy product is a derived weighted-average purchase
   cost (`valuePaise / quantity`) — `valuePaise` is the authoritative figure, not
   `unitPricePaise × quantity`, whenever a product's batches differ in price.
+  **Fixed rounding-amplification bug (migration `054_batch_original_amount.sql`): `purchase_price_paise`
+  is itself a rounded per-base-unit figure** (`costPerBase` in `purchases.repository.ts confirm()` —
+  `Math.round(amountPaise / baseQuantity)` or `Math.round(purchaseCostPaise / packSize)`), so
+  `quantity × purchase_price_paise` could drift from the real invoice total whenever that division
+  wasn't exact — a reporting-only discrepancy (no money changes hands), but the query's own comment
+  used to claim exact reconciliation, which wasn't true in general. `product_batches` gained two
+  nullable columns, `original_amount_paise`/`original_base_quantity`, written **only on the
+  brand-new-batch INSERT path** in `confirm()` with that purchase line's exact
+  `item.amountPaise`/`baseQuantity` — deliberately left `NULL` on the existing-batch UPDATE
+  (top-up) path, since a topped-up batch no longer corresponds to one purchase line and claiming
+  exactness there would be wrong. `getInventoryReport()`'s batch-value `SUM` now uses
+  `original_amount_paise` directly (exact, no rounding at all) whenever a batch still has
+  `quantity === original_base_quantity` (nothing sold from it yet — the common case for a freshly
+  confirmed invoice), falling back to the old `quantity × purchase_price_paise` otherwise
+  (pre-migration batches, or any batch that's been partially sold or topped up).
 - **All three sales reports bucket by shop-local calendar days, through one helper.** `dayWindow()`
   in `reports.repository.ts` is the only definition of a report day, used by `getDailySales`,
   `getSalesSummary` and `getDashboardAnalytics` — `sales.created_at` is an ISO-UTC `VARCHAR`, and
@@ -361,7 +393,81 @@ Package-local extras (run inside `apps/local-server`): `npm run db:seed`, `npm r
   `sellingPricePaise` itself — unchanged from pre-existing behaviour. **Known, accepted
   limitation**: FEFO can split one line across batches with different strip/tablet pricing; the
   single validated `unitPricePaise` is applied to every chunk of that line regardless of which
-  batch it actually lands in — not solved in this slice, see `docs/BUSINESS_RULES.md`.
+  batch it actually lands in — not solved in this slice, see `docs/BUSINESS_RULES.md`. (Narrowed,
+  not eliminated, by the exact-strip-charging fix below: each chunk's own gross is now exact for
+  its own batch's pricing, even though one `unitPricePaise` is still what gets validated/displayed
+  across the whole line.)
+  **Fixed rounding-amplification bug: charging `round(stripPrice / unitsPerPack) × quantity`
+  systematically over/undercharged, scaling with quantity sold, whenever a strip price didn't
+  divide evenly by `unitsPerPack`.** User-reported example: strip ₹151.05, 10 tablets/strip → the
+  only per-tablet price available (no stored `unitSellingPricePaise`) rounds to ₹15.11; 2 strips
+  (20 tablets) charged ₹302.20 vs the true ₹302.10, growing to ₹5 off at 100 strips. Fixed with
+  `resolveLineGross()` in `build-sale-commit.ts` (used by all three money-charging call sites — the
+  retail line, the pinned-batch line, and each FEFO-allocation chunk): when the charge basis is the
+  *derived* per-tablet rate (no stored tablet price), it splits the chunk's quantity into
+  `stripCount = floor(quantity / unitsPerPack)` whole strips — charged **exactly** off the real,
+  un-rounded strip price, one `addGstCapped()` call against the whole-strip MRP
+  (`mrpPaise × unitsPerPack`, since `batch.mrpPaise` is per-tablet) — plus a `looseQty = quantity %
+  unitsPerPack` remainder, still charged at the rounded per-tablet rate but now bounded to at most
+  `unitsPerPack − 1` tablets regardless of how many strips were sold. A line charged at an explicit
+  stored tablet price, or with no strip pricing at all, is unaffected (already exact). **The
+  "derived" test is by value, not by whether a tablet price is stored:** an imported batch always
+  has a stored `unit_selling_price_paise`, but it is exactly `round(strip / unitsPerPack)` — so the
+  split applies whenever the resolved per-tablet price equals that derivation. Only a per-tablet price
+  the reviewer typed (a different value, submitted by the client) is charged tablet × quantity. The
+  till always submits the derived figure, so imported products are whole-strip exact end to end.
+  Regression: "charges an imported batch … by whole strips" in `build-sale-commit.test.ts`. The returned
+  `unitPricePaise` is now a **weighted-average display figure** (`round(grossPaise / quantity)`),
+  not the authoritative charge — `grossPaise`/`lineTotalPaise` is. `applyLineDiscount()` was changed
+  to proportion off each item's `lineTotalPaise` (the exact pre-discount gross at that point)
+  instead of recomputing `unitPricePaise × quantity`, which would otherwise silently drift from the
+  real gross the moment a line mixes exact-strip + rounded-loose pricing. **`apps/web/src/lib/cart.ts`
+  had the identical bug and is fixed the same way** (`lineGrossPaise()` mirrors
+  `resolveLineGross()`, guarded on `line.mrpPaise != null` as the pharmacy/GST-on-top signal) — this
+  matters because `PosPage.tsx` submits the cart's own computed rate to the server as
+  `unitPricePaise`, so client and server must compute the same exact total or the on-screen preview
+  disagrees with what actually gets charged/printed. **`cart.ts`'s `exGstUnitPricePaise()`/
+  `setUnitMode()` deliberately ignore any stored `tabletPricePaise` and always derive from the
+  strip price — this is intentional, not a bug** (a cached tablet price can be stale after a
+  pack-size change; see "prices Tablet mode from the current pack, not a stale per-tablet price"
+  in `cart.test.ts`), unlike the server's `defaultChargedUnitPrice()`, which does prefer a stored
+  tablet price since it reads the DB column fresh at commit time. An earlier pass in this session
+  briefly "fixed" the client to prefer the stored price too, which broke three existing tests
+  encoding this exact intentional behavior — reverted. `lineGrossPaise()`'s exact-strip split
+  therefore triggers whenever the product has strip pricing at all (not gated on a missing
+  tablet price, since the client never trusts one anyway).
+  **Explicitly out of scope, left as a smaller residual**: the bounded loose-tablet remainder, and
+  any line charged at an explicit stored tablet price, still go through one `round()` each — same
+  bug species, but no longer scaling with quantity. `build-return-commit.ts` needed no changes — it
+  prorates already-stored exact `sale_items` totals, never recomputes from rate × quantity.
+  **A third instance of the same bug species was found in Purchase Import Review's own "Sales
+  total (incl. GST)" preview column, `lineSalesPaise()`/`lineSalesExGstPaise()` in
+  `apps/web/src/lib/purchase-line.ts`.** Both used to compute GST on **one strip**
+  (`addGstCapped(sellingPricePaise, rate, mrpPaise).chargedPaise`), round, then multiply by the
+  purchased quantity (strip count) — the same per-unit-rounded-then-multiplied pattern, just with
+  GST% instead of a derived per-tablet price as the thing getting rounded too early. Example (also
+  the real vendor-invoice screenshot that surfaced this): strip ₹12.38, 10 strips, 5% GST —
+  `round(12.38 × 1.05) = ₹13.00`/strip × 10 = ₹130.00, vs. the exact `round(123.80 × 1.05) =
+  ₹129.99` (which is also the real invoice's own printed Total — GST applied once to the line's
+  total, never per-strip). Fixed with two new helpers, `lineExactChargedPaise()`/
+  `lineExactTaxablePaise()`, which call `addGstCapped()` on `unitExGstPaise × quantity` (the
+  exact line total) instead of on one unit — the MRP cap is scaled the same way
+  (`mrpPaise × quantity`) so capping behavior is unchanged for a line that would have hit it.
+  `lineSalesExGstPaise()`'s numeric results are **unchanged** for an uncapped line (the uncapped
+  `taxableAmountPaise` was always just `exGstPaise` either way) — only the GST-inclusive
+  `lineSalesPaise()` total changes. The single-unit "Above MRP after GST" warning in
+  `rowFieldIssues()` is a separate, unaffected `addGstCapped()` call — it's deliberately checking
+  one strip's price against MRP, not the line total, so it's correct as a per-unit warning.
+  **The GST fix alone did NOT fix the user's screen — the real cause of ₹130.20 was upstream, in
+  `deriveStripPricing()`.** For a rate quoted per strip it computed `tabletPaise =
+  round(saleRatePaise / packSize)` and then `stripPaise = tabletPaise × packSize`, so ₹12.38/strip
+  silently became `round(1238/10)=124 → 1240` = ₹12.40 before any GST was applied (1240 × 1.05 × 10 =
+  130.20). It now returns the quoted strip rate unchanged as `sellingPricePaise` (the per-tablet figure
+  is derived for display only); a rate quoted per tablet still yields `tablet × packSize`, which is
+  exact by construction. This also stops `setSaleRateUnit()` from nudging the number you typed when
+  you flip the toggle (1238 → 1240). Regression test: "matches the real invoice" in
+  `purchase-line.test.ts`. Lesson: a mismatch that equals *both* the old and new formula's output is
+  not a stale build — check the inputs feeding the formula.
   **Strip is the default wherever the coherent set is present.** `cart.ts` `addProduct()` starts
   a product with `unitsPerPack` set in `unitMode: 'STRIP'` at `quantity: unitsPerPack` (one full
   strip), not `TABLET`/`1` — `unitStep(line)` (exported from `cart.ts`) is the single place that
@@ -452,16 +558,54 @@ Package-local extras (run inside `apps/local-server`): `npm run db:seed`, `npm r
   **per-row toggle** (`saleRateUnits` state, `SaleRateUnit = 'STRIP' | 'TABLET'`, defaults to
   `'STRIP'` — matches every real invoice seen so far) next to the Sale Rate cell in
   `PurchaseImportReviewPage.tsx`. `deriveStripPricing(item, rateUnit)` is the single function that
-  turns `saleRatePaise` + the chosen unit into `{ unitSellingPricePaise, sellingPricePaise }`
-  (whole-strip price clamped to MRP, same rule as before) — used by `withImportDefaults()` (initial
-  render), `editReviewField()` (whenever `saleRatePaise`/`packSize`/`purchaseUnit`/`baseUnit`
-  changes, unless the reviewer directly typed a Tablet Price — that always wins), and
-  `setSaleRateUnit()` (flipping the toggle itself). `item.unitSellingPricePaise` is always the
-  per-**tablet** price regardless of which unit Sale Rate was quoted in — `lineSalesPaise()` and
-  everything downstream (Confirm's payload, `products`/`product_batches.unit_selling_price_paise`)
-  are unaffected by this change; only how that value gets derived from `saleRatePaise` changed.
-  Rows already confirmed under the old always-per-tablet assumption keep whatever was written —
-  same re-import/manual-correction caveat as the pack-size bug above.
+  turns `saleRatePaise` + the chosen unit into `{ unitSellingPricePaise, sellingPricePaise }` —
+  **note this does not clamp at MRP**; `sellingPricePaise`/`unitSellingPricePaise` are ex-GST and
+  stored uncapped, the only MRP-related check in this flow is the non-blocking "Above MRP after
+  GST" warning in `rowFieldIssues()` (`purchase-line.ts`), since the real GST+MRP cap applies only
+  at sale time (`addGstCapped`) — used by `withImportDefaults()` (initial render), `editReviewField()`
+  (whenever `saleRatePaise`/`packSize`/`purchaseUnit`/`baseUnit` changes), and `setSaleRateUnit()`
+  (flipping the toggle itself). `item.unitSellingPricePaise` is always the per-**tablet** price
+  regardless of which unit Sale Rate was quoted in — `lineSalesPaise()` and everything downstream
+  (Confirm's payload, `products`/`product_batches.unit_selling_price_paise`) are unaffected by this
+  change; only how that value gets derived from `saleRatePaise` changed. Rows already confirmed
+  under the old always-per-tablet assumption keep whatever was written — same re-import/
+  manual-correction caveat as the pack-size bug above.
+  **The sync is bidirectional**: editing Tablet Price directly (`editReviewField()`'s
+  `'unitSellingPricePaise' in patch` branch) also writes `saleRatePaise` back, in whichever unit
+  the row's toggle currently reads (`next.saleRatePaise = rateUnit === 'STRIP' ? next.sellingPricePaise
+  : next.unitSellingPricePaise`) — previously only Sale Rate → Tablet Price was kept in sync, so
+  typing a Tablet Price left the Sale Rate box and its "per strip"/"per tablet" label stale.
+  **Flipping the toggle itself also rescales the Sale Rate box now.** `setSaleRateUnit()` used to
+  call `deriveStripPricing(item, newUnit)` — reinterpreting the *same* `saleRatePaise` number under
+  the new unit without ever reassigning `saleRatePaise`, so the input kept showing the pre-toggle
+  figure (e.g. "4" under both "per tablet" and "per strip") while silently changing what that figure
+  meant internally. Fixed to derive the row's real tablet/strip prices from `saleRatePaise`
+  interpreted under the **old** unit first, then set `saleRatePaise` to whichever of those two
+  figures the **new** unit quotes — so the displayed number always matches the active toggle state.
+  **The muted helper line under Sale Rate always shows the unit NOT currently selected, not always
+  tablet.** It used to always render `{unitSellingPricePaise} / tablet`, which is fine when the
+  toggle reads "per strip" (main box = strip price, helper = tablet-equivalent, two different
+  numbers) but shows the exact same figure twice when the toggle reads "per tablet" (main box is
+  already the tablet price). Fixed in the Sale Rate `<td>` of `PurchaseImportReviewPage.tsx` to
+  branch on `saleRateUnit`: `'STRIP'` → show `unitSellingPricePaise`/tablet (unchanged); `'TABLET'`
+  → show `sellingPricePaise`/strip instead — so the helper line always surfaces whichever price
+  isn't already visible in the editable box.
+  **Display order is tied to the toggle, not fixed strip-then-tablet — tried the fixed-order
+  layout and reverted it the same session, at the user's request, after seeing it live.** A
+  "strip always on top" variant was briefly implemented (two fixed-order lines, each independently
+  live or muted depending on `saleRateUnit`), but the user compared it against the original
+  toggle-tied layout and preferred the original: the editable box always shows whichever unit the
+  toggle has selected, with that unit's label directly below it, and the other unit's muted
+  equivalent last. Reverted to that order — do not reintroduce the fixed strip-first layout without
+  the user asking again.
+  **Closing a row's edit mode resets its toggle back to STRIP.** A reviewer may type the price in
+  Tablet mode (easier when the vendor invoice quotes per-tablet), but wants the row to *rest* in
+  Strip mode once done, not stay stuck showing the tablet figure as primary. `toggleRowEdit()`'s
+  closing branch (clicking the row's edit button again) calls `setSaleRateUnit(id, 'STRIP')` when
+  the row is strip/tablet and its toggle isn't already STRIP — this rescales `saleRatePaise` to the
+  strip price (not just flips a label), so after closing, a row edited as "2.00 per tablet" shows
+  "20.00 per strip / 2.00 / tablet", matching the resting display of every never-touched row. The
+  reviewer can still flip back to Tablet the next time they reopen the row.
 - **A purchase PDF is not stored until Confirm import.** `POST /v1/purchases/import/upload` only parses and returns a `PurchaseInvoiceView`. The review screen holds that view and the original `File` in React state. Sidebar navigation, Back, or switching screens drops it and writes nothing. `POST /v1/purchases/import/confirm` (multipart `file` + JSON `payload`) is the write: one transaction inserts `purchase_invoices`, `purchase_invoice_items`, products, batches, stock, and the audit row, and saves the PDF. A failed confirm rolls the rows back and deletes the file. `POST /v1/purchases/import/:id/confirm` remains for invoices already sitting in `REVIEW` (older drafts). Save draft is hidden on the parse-only path.
 - **Re-importing a product with an ambiguous catalog name now requires the reviewer to pick which one, instead of always minting a duplicate.** `upload()`/`getInvoice()` (`purchases.service.ts`) already matched by normalized name (`purchases-matching.ts`) and returned `matchCandidates` for an ambiguous (2+ existing products, same name) row, but `PurchaseImportReviewPage.tsx`'s `withImportDefaults()` used to force every row to `matchStatus: 'NEW'` on every load regardless — so an import for a name the catalog already had duplicates of always created yet another duplicate product at whatever quantity was on that invoice, instead of adding to an existing product's stock. `withImportDefaults()` now only defaults a name with **zero** matches to `NEW`; a `MATCHED` (unique) row is trusted as-is, and an ambiguous row renders a required picker in the new **Match** column — Confirm is blocked until every such row is resolved. The API independently rejects a raw `UNMATCHED` submission, and `updateItems()`/`confirm()`/`confirmUpload()` all verify a submitted `MATCHED` row's `productId` actually belongs to the requesting shop before writing it (it wasn't checked before — `confirmWithin()`'s `UPDATE products ... WHERE id = ?` doesn't filter by `shop_id`). See `docs/BUSINESS_RULES.md` § Purchase Invoice Import — product matching and `docs/screens/purchase-import-review.md`. Products already duplicated by this bug are not fixed automatically — run `npm run fix:duplicate-products -- --shop <id>` (see its header comment in `scripts/merge-duplicate-products.ts` for exactly what it consolidates and what it deliberately leaves alone).
 - **Idempotency: a failed sale/return/void leaves no row.** The `PROCESSING` row in `idempotency_records` is `INSERT`ed inside the same transaction as the sale, so any error rolls it back too. `status = 'FAILED'` is therefore never written and retrying the same `clientTransactionId` after a failure is allowed by design (insufficient stock → restock → retry). The `CONFLICT` "unexpected state" branch in `sales.repository.ts` is defensive, for legacy rows only. Do **not** add a FAILED-marking catch or write it on a separate connection — that makes the branch reachable and permanently blocks legitimate retries. See `docs/DATABASE.md` §14.

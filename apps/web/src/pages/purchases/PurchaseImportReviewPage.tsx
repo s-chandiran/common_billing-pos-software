@@ -129,8 +129,10 @@ const OPTIONAL_COLUMNS: Array<{ key: OptionalColumn; label: string }> = [
 // visible must not be read back. v3: Purchase total / Sales total / Profit / Margin flipped back
 // to default-visible (the rest stay default-hidden). v4: Profit and Margin flipped back to
 // default-hidden again — the user found their rounding-sensitive values confusing until the
-// underlying Sales Total rounding issue was fixed (see lineSalesPaise() in purchase-line.ts);
-// Purchase total and Sales total stay default-visible. v5: HSN Code / Batch No. / Exp. Date moved
+// underlying Sales Total rounding issue was fixed (see lineSalesPaise() in purchase-line.ts;
+// a second, separate per-strip-GST-rounding-then-multiply bug in the same function was found
+// and fixed later, computing GST once on the line's total instead — see the gotcha in
+// .claude/CLAUDE.md). Purchase total and Sales total stay default-visible. v5: HSN Code / Batch No. / Exp. Date moved
 // from always-visible columns to optional ones (default hidden), and Tax Type / IGST % / IGST Amt
 // were added (also default hidden) — a v4 value has no entries for any of these six keys, so they
 // fall back to loadVisibleColumns()'s defaults either way, but the key is still bumped per this
@@ -583,14 +585,21 @@ export function PurchaseImportReviewPage({
         }
         // On a strip row, Sale Rate is quoted per-strip or per-tablet depending on the reviewer's
         // "Sale Rate is per" toggle (saleRateUnits, defaults to STRIP — see setSaleRateUnit()).
-        // A direct Tablet Price edit takes precedence over that derivation and is never
-        // overwritten by it. Any other change that could affect the derived price (the rate
-        // itself, the pack size, or the row just becoming a strip/tablet row) re-derives both
-        // Tablet Price and the clamped whole-strip price together, so they can never disagree.
+        // A direct Tablet Price edit takes precedence over the Sale-Rate-driven derivation below
+        // for Tablet Price/whole-strip price, but it also writes Sale Rate back (in whatever unit
+        // the toggle currently reads) so the two fields never go stale relative to each other.
+        // Any other change that could affect the derived price (the rate itself, the pack size, or
+        // the row just becoming a strip/tablet row) re-derives both Tablet Price and the whole-strip
+        // price together from Sale Rate, so they can never disagree.
         if (isStripTabletRow(next) && 'unitSellingPricePaise' in patch) {
           // sellingPricePaise/unitSellingPricePaise are ex-GST (docs/domain/gst-on-top-pricing.md)
           // — no MRP clamp here any more, GST is added and capped at MRP at sale time.
           next.sellingPricePaise = next.packSize ? next.unitSellingPricePaise! * next.packSize : next.unitSellingPricePaise!;
+          // Keep Sale Rate in step with the just-typed Tablet Price, in whichever unit the
+          // "Sale Rate is per" toggle currently reads — otherwise Sale Rate goes stale the
+          // moment the reviewer edits Tablet Price directly instead of Sale Rate.
+          const rateUnit = saleRateUnits[id] ?? DEFAULT_SALE_RATE_UNIT;
+          next.saleRatePaise = rateUnit === 'STRIP' ? next.sellingPricePaise : next.unitSellingPricePaise!;
         } else if (
           isStripTabletRow(next) &&
           (becameStrip || 'saleRatePaise' in patch || 'packSize' in patch || 'purchaseUnit' in patch || 'baseUnit' in patch)
@@ -622,18 +631,29 @@ export function PurchaseImportReviewPage({
     setStatus(null);
   }
 
-  /** Flips a strip/tablet row's "Sale Rate is per" choice and immediately re-derives Tablet
-   *  Price / the whole-strip price from it, via the same deriveStripPricing() editReviewField()
-   *  uses, so the numbers update the instant the reviewer picks Strip vs. Tablet. */
+  /** Flips a strip/tablet row's "Sale Rate is per" choice. The Sale Rate box holds one raw
+   *  number that means something different depending on the active unit, so flipping the unit
+   *  must also rescale that displayed number — not just re-derive the hidden Tablet Price /
+   *  whole-strip price from it under the new unit, which would silently reinterpret the same
+   *  figure (e.g. "4" read as per-tablet, then as per-strip) without ever changing what's shown.
+   *  Interpret the current saleRatePaise under the OLD unit via deriveStripPricing() to recover
+   *  the row's real tablet/strip prices, then set saleRatePaise to whichever of those two the
+   *  NEW unit quotes — the number the reviewer sees always matches the active unit. */
   function setSaleRateUnit(id: string, unit: SaleRateUnit) {
-    setSaleRateUnits((current) => ({ ...current, [id]: unit }));
     setItems((current) =>
       current.map((item) => {
         if (item.id !== id || !isStripTabletRow(item)) return item;
-        const derived = deriveStripPricing(item, unit);
-        return { ...item, unitSellingPricePaise: derived.unitSellingPricePaise, sellingPricePaise: derived.sellingPricePaise };
+        const previousUnit = saleRateUnits[id] ?? DEFAULT_SALE_RATE_UNIT;
+        const derived = deriveStripPricing(item, previousUnit);
+        return {
+          ...item,
+          saleRatePaise: unit === 'STRIP' ? derived.sellingPricePaise : derived.unitSellingPricePaise,
+          unitSellingPricePaise: derived.unitSellingPricePaise,
+          sellingPricePaise: derived.sellingPricePaise,
+        };
       }),
     );
+    setSaleRateUnits((current) => ({ ...current, [id]: unit }));
     setStatus(null);
   }
 
@@ -673,9 +693,20 @@ export function PurchaseImportReviewPage({
     setRateBasisById((current) => ({ ...current, [id]: basis }));
   }
 
-  /** Opening a row closes whichever row was open; clicking the open row again closes it. */
+  /** Opening a row closes whichever row was open; clicking the open row again closes it.
+   *  Closing a strip/tablet row also resets its "Sale Rate is per" toggle back to STRIP (via
+   *  setSaleRateUnit, which rescales saleRatePaise to match) — so the resting display is always
+   *  "<strip price> per strip / <tablet price> / tablet", even when the reviewer typed the price
+   *  in Tablet mode. The reviewer can still switch back to Tablet the next time they open the row. */
   function toggleRowEdit(id: string) {
-    setEditingId((current) => (current === id ? null : id));
+    setEditingId((current) => {
+      if (current !== id) return id;
+      const item = items.find((it) => it.id === id);
+      if (item && isStripTabletRow(item) && (saleRateUnits[id] ?? DEFAULT_SALE_RATE_UNIT) !== 'STRIP') {
+        setSaleRateUnit(id, 'STRIP');
+      }
+      return null;
+    });
   }
 
   const blockers = useMemo(() => {
@@ -936,7 +967,7 @@ export function PurchaseImportReviewPage({
           ) : null}
           {!confirmed ? (
             <button type="button" onClick={() => void handleConfirm()} disabled={!canConfirm || saving}>
-              {saving ? 'Working…' : `Add ${items.length} item${items.length === 1 ? '' : 's'} to stock`}
+              {saving ? 'Working…' : 'Confirm import'}
             </button>
           ) : null}
           {confirmed && printLabelItems.length > 0 ? (
@@ -1764,8 +1795,13 @@ function ReviewRow({
           <div className="muted">per {saleRateUnit.toLowerCase()}</div>
         ) : null}
         {fieldHint('saleRate')}
-        {stripRow && item.unitSellingPricePaise != null ? (
+        {/* Always show the OTHER unit's price last — whichever unit the toggle has selected is
+         *  already the value shown above, so echoing that same number again would duplicate it.
+         *  Per strip → show the tablet-equivalent; per tablet → show the whole-strip price. */}
+        {stripRow && saleRateUnit === 'STRIP' && item.unitSellingPricePaise != null ? (
           <div className="muted">{rupees(item.unitSellingPricePaise)} / tablet</div>
+        ) : stripRow && saleRateUnit === 'TABLET' && item.sellingPricePaise != null ? (
+          <div className="muted">{rupees(item.sellingPricePaise)} / strip</div>
         ) : null}
       </td>
       {visibleColumns.salesTotal ? (

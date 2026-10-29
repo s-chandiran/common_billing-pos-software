@@ -344,6 +344,18 @@ when it has the **complete coherent set** (`units_per_pack` + `selling_price_pai
 size, or vice versa; otherwise callers fall back to the product-level set as a whole. See
 `docs/BUSINESS_RULES.md` § Strip/tablet pricing for the full resolution and server-validation rule.
 
+**Exact inventory valuation (migration `054`)**: `product_batches` also has
+`original_amount_paise BIGINT NULL` and `original_base_quantity INT NULL` — the exact purchase-line
+amount and base-unit quantity this batch was created from, written only on the brand-new-batch
+INSERT path in `purchases.repository.ts confirm()` (left `NULL` when an existing batch is topped
+up, since it then no longer corresponds to one purchase line). `getInventoryReport()`
+(`reports.repository.ts`) uses `original_amount_paise` directly, with no rounding at all, whenever
+`quantity === original_base_quantity` (nothing sold from the batch yet); otherwise it falls back to
+`quantity × purchase_price_paise`, which can drift a few paise from the invoice total since
+`purchase_price_paise` is itself a rounded per-base-unit figure. See the "Dashboard
+`inventoryValuePaise`" gotcha in `.claude/CLAUDE.md` for the full rounding-amplification bug this
+fixes.
+
 ## 9. Schema — Inventory
 
 ### `inventory_balances` (projection)

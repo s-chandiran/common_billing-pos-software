@@ -517,12 +517,20 @@ async function confirmWithin(
             batchesUpdated += 1;
           } else {
             batchId = crypto.randomUUID();
+            // original_amount_paise/original_base_quantity capture this purchase line's exact,
+            // pre-rounding figures — the batch is brand new here, so quantity (set via
+            // recordStockMovement right below) exactly equals baseQuantity until anything sells,
+            // letting getInventoryReport() value this batch exactly rather than reconstructing a
+            // total from the rounded costPerBase. Deliberately left NULL on the UPDATE
+            // (existingBatch) branch above — a topped-up batch no longer corresponds to one
+            // purchase line, so claiming exactness there would be wrong.
             await tx.run(
               `INSERT INTO product_batches (
                 id, shop_id, product_id, batch_number, expiry_date,
                 purchase_price_paise, selling_price_paise, mrp_paise, quantity,
-                units_per_pack, unit_selling_price_paise, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+                units_per_pack, unit_selling_price_paise,
+                original_amount_paise, original_base_quantity, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
               batchId,
               shopId,
               productId,
@@ -533,6 +541,8 @@ async function confirmWithin(
               mrpPerBase,
               item.packSize,
               unitSellingPrice,
+              item.amountPaise,
+              baseQuantity,
               confirmedAt,
               confirmedAt,
             );

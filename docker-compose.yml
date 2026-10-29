@@ -143,7 +143,7 @@ services:
 
   # Database UI for this machine only. It starts with the rest of the stack
   # (`docker compose up`) and is bound to loopback, so other machines on the LAN
-  # cannot open it. Host port is 8088: 8081 is often already taken or reserved
+  # cannot open it. Host port is 8089: 8081 is often already taken or reserved
   # by Windows (Hyper-V / excluded port ranges), which leaves the container stopped.
   adminer:
     image: adminer:latest
@@ -155,7 +155,7 @@ services:
     environment:
       ADMINER_DEFAULT_SERVER: mysql
     ports:
-      - "127.0.0.1:8088:8080"
+      - "127.0.0.1:8089:8080"
 
 volumes:
   retail_pos_mysql_data:

@@ -35,9 +35,14 @@ Every save or confirm sends **all** rows, not a delta.
 ## UI structure
 
 - Header: supplier · bill no · bill date · grand total, with **Back**, **Save draft** (stored
-  drafts only), **Confirm** — labelled dynamically **"Add N items to stock"** (N = `items.length`;
-  both hidden once status is `CONFIRMED`), and a **Print QR labels** toggle button (shown once
-  confirmed, only if any row created a barcoded product).
+  drafts only), **Confirm import** (labelled `Working…` while a save/confirm request is in
+  flight; hidden once status is `CONFIRMED`), and a **Print QR labels** toggle button (shown once
+  confirmed, only if any row created a barcoded product). The header (and so the Confirm import
+  button) is `position: sticky; top: 0` within the scrolling page area (`.purchase-review
+  .dashboard-header` in `styles.css`), so it stays visible while the review table scrolls
+  underneath, no matter how far down a long invoice the reviewer is. Previously labelled
+  dynamically as `Add N items to stock` (N = `items.length`) — renamed for clarity; click
+  behavior (`handleConfirm`/`canConfirm`) is unchanged.
 - Amber banner of `invoice.validationWarnings`, when any.
 - Explanatory paragraph + a "why Confirm is disabled" line.
 - **QR labels** panel — hidden by default; toggled on by the **Print QR labels** button once the
@@ -143,8 +148,8 @@ product.", "Nothing is saved until you click Confirm below…" (saved drafts: "E
 Save draft or Confirm below."). "{n} rows need a check." and "Choose the product in the Match
 column for {n} rows." appear only when that count is above zero. When Confirm is off the notice reads
 "Confirm is off. Every row needs a batch number and expiry date, and every product match must be
-chosen (N left)." The Confirm button itself is never labelled "Confirm import" — its label is
-dynamic (see "Confirm is gated" above).
+chosen (N left)." The Confirm button is labelled **"Confirm import"** (or `Working…` mid-request)
+regardless of row count — see "UI structure" above.
 
 **Field hints** (`rowFieldIssues()` in `apps/web/src/lib/purchase-line.ts`, display only —
 `rowReady()` in the page is still the single Confirm gate). Red = blocks Confirm and always shows:
@@ -214,7 +219,20 @@ Rate — defaults to **per strip** (matches every real invoice seen so far). Wit
 chosen, a Sale Rate of ₹5.90 for a 10-tablet strip derives Tablet Price = ₹0.59; with **per
 tablet** chosen (the screen's previous, unconditional behavior), Sale Rate ₹5.90 stays the tablet
 price directly and the whole-strip price becomes ₹5.90 × 10. Tablet Price is always directly
-editable regardless of the toggle, and a manual edit there always wins over the derivation. See
+editable regardless of the toggle; editing it there writes Sale Rate back too (in whichever unit
+the toggle currently reads), so the two fields stay in sync in both directions — edit either one
+and the other recalculates immediately. **Clicking per strip / per tablet itself also rescales the
+Sale Rate box** — it reinterprets the row's real price under the newly chosen unit and shows the
+matching number (so ₹5.90/tablet becomes ₹59.00/strip for a 10-tablet pack when you switch to per
+strip, and back to ₹5.90 when you switch back), rather than leaving the same figure on screen under
+both units. A muted helper line under the Sale Rate box always shows the **other** unit's price —
+the strip price when "per tablet" is active, the tablet price when "per strip" is active — so both
+numbers stay visible no matter which one the box itself is currently showing, with that other-unit
+line always last (editable value, then unit label, then the other unit's muted value). **Closing
+the row's edit mode always resets the toggle back to "per strip"** — you can type the price in
+"per tablet" mode, but once you close the row (click its edit button again), it rescales back to
+show the strip price as the primary value, with the tablet price as the muted line below, same as
+an unedited row. Reopen the row to switch back to Tablet mode if you need to. See
 `docs/BUSINESS_RULES.md` § Strip/tablet pricing.
 
 **Tablet Price** on every other (non-strip) row still displays `Sale Rate ÷ Pack Size` as a
@@ -239,9 +257,11 @@ ex-GST** (the standard wholesale invoicing convention — GST is charged separat
 which is exactly why Purchase total adds it on top). This asymmetry matters for every total below.
 
 **Sales total (incl. GST)** is what that line would sell for at the Sale Rate on the row, as a
-whole-strip-equivalent preview: on a strip row, `sellingPricePaise` (the already MRP-capped
-whole-strip price, kept in sync with Sale Rate / Tablet Price / Tablets-per-strip / the "Sale Rate
-is per" toggle by `editReviewField()`) × Quantity; otherwise Sale Rate × Quantity — both
+whole-strip-equivalent preview: on a strip row, `sellingPricePaise` (the whole-strip price, stored
+uncapped — kept in sync with Sale Rate / Tablet Price / Tablets-per-strip / the "Sale Rate is per"
+toggle by `editReviewField()`; the only MRP-related check on this screen is the non-blocking
+"Above MRP after GST" warning, since the real cap applies only at sale time) × Quantity; otherwise
+Sale Rate × Quantity — both
 **GST-inclusive**, matching what the customer would actually pay. A strip row with no
 tablets-per-strip yet shows `—`. Tablets / strip changes do **not** change Purchase total (cost is
 per strip); they re-derive the whole-strip Sale price and Sales total together.
@@ -256,6 +276,15 @@ tradeoff**: if the pharmacy actually sells loose tablets at the (separately show
 per-tablet price, realized revenue can differ from this preview by a paisa or two per strip. This
 is a preview only, never sent to the API, and unrelated to the real sale-time pricing resolved
 independently in `build-sale-commit.ts`.
+
+**Fixed bug (second, separate issue): GST used to be computed on one strip and multiplied, not on
+the line total.** `round(sellingPricePaise × 1.05)/strip × quantity` can overcharge by up to
+roughly half a paisa per strip, which adds up — ₹12.38/strip × 10 strips at 5% GST used to show
+₹130.00, when the exact figure (and the real vendor invoice's own printed Total) is ₹129.99
+(`round(123.80 × 1.05)`, GST applied once to the exact line total). Fixed in `lineSalesPaise()`/
+`lineSalesExGstPaise()` (`purchase-line.ts`) to run `addGstCapped()` on `sellingPricePaise ×
+quantity` directly, scaling the MRP cap the same way. The ex-GST figure (`lineSalesExGstPaise()`,
+used by Profit/Margin below) is unaffected when uncapped — only the GST-inclusive total changes.
 
 **Profit and Margin are both computed ex-GST on both sides**, since GST collected from the
 customer is a liability owed to the government (not profit) and GST paid on purchases is generally

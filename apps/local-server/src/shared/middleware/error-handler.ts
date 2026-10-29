@@ -61,7 +61,11 @@ function errorHandler(
     };
     reply.status(statusMap[error.code] ?? 500).send({
       success: false,
-      error: { code: error.code, message: error.message },
+      error: {
+        code: error.code,
+        message: error.message,
+        ...(error.details ? { details: error.details } : {}),
+      },
       requestId,
     });
     return;

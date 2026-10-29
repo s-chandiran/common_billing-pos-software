@@ -3308,6 +3308,9 @@ select {
   justify-content: space-between;
   gap: 16px;
   align-items: flex-start;
+  position: sticky;
+  top: 0;
+  z-index: 10;
 }
 
 .pagination {

@@ -87,6 +87,68 @@ function resolveUnitPrice(line: SaleLineRequest, product: SaleProductContext, ba
   return line.unitPricePaise;
 }
 
+/** Charged price for one whole strip, mirroring chargedUnitPrice()'s retail-vs-pharmacy rule
+ *  but capped at the whole-strip MRP (`batch.mrpPaise * unitsPerPack`, since batch.mrpPaise
+ *  itself is stored per base unit/tablet — see docs/DATABASE.md). */
+function chargedStripPrice(
+  stripPricePaise: number,
+  unitsPerPack: number,
+  product: SaleProductContext,
+  batch: FefoBatch | undefined,
+): number {
+  if (batch == null) return stripPricePaise;
+  return addGstCapped(stripPricePaise, product.gstRatePercent, batch.mrpPaise * unitsPerPack).chargedPaise;
+}
+
+/**
+ * Exact gross charge for `quantity` base units (tablets) of a line/chunk — fixes the
+ * rounding-amplification bug where a rounded per-tablet price (`round(stripPrice /
+ * unitsPerPack)`, the only option when no explicit tablet price is stored) got multiplied by
+ * a potentially large tablet quantity, so the rounding error scaled with quantity sold.
+ *
+ * When a product/batch has strip pricing but no stored per-tablet price, split `quantity`
+ * into whole strips (charged EXACTLY off the real, un-rounded strip price — no rounding at
+ * any `stripCount`) plus a loose-tablet remainder bounded to `unitsPerPack - 1` tablets
+ * (still charged at the rounded per-tablet rate — the only rounding left, now bounded
+ * instead of scaling). Every other case (no strip pricing, or an explicit stored tablet
+ * price already exact) charges `resolvedUnitPricePaise * quantity` directly, unchanged.
+ *
+ * `unitPricePaise` in the returned value is a weighted-average display figure only —
+ * `grossPaise` is the authoritative charge. See docs/BUSINESS_RULES.md § strip/tablet pricing.
+ */
+function resolveLineGross(
+  line: SaleLineRequest,
+  product: SaleProductContext,
+  batch: FefoBatch | undefined,
+  quantity: number,
+): { grossPaise: number; unitPricePaise: number } {
+  const resolvedUnitPricePaise = resolveUnitPrice(line, product, batch);
+
+  const coherentBatch = batch != null && batch.unitsPerPack != null;
+  const unitsPerPack = coherentBatch ? batch!.unitsPerPack : product.unitsPerPack;
+  const stripPricePaise = coherentBatch ? batch!.sellingPricePaise : product.sellingPricePaise;
+
+  // The rate in effect is the rounded per-tablet figure (round(strip / unitsPerPack)) whenever the
+  // resolved price equals it — true for an imported batch, whose confirm stores exactly that figure
+  // as unit_selling_price_paise. Only a genuinely different per-tablet price (a reviewer-typed one,
+  // submitted by the client) is charged tablet × quantity as-is.
+  const derivedUnitPricePaise =
+    unitsPerPack != null && unitsPerPack > 0
+      ? chargedUnitPrice(Math.round(stripPricePaise / unitsPerPack), product, batch)
+      : null;
+  const usingDerivedRate = derivedUnitPricePaise != null && resolvedUnitPricePaise === derivedUnitPricePaise;
+  if (!usingDerivedRate) {
+    return { grossPaise: resolvedUnitPricePaise * quantity, unitPricePaise: resolvedUnitPricePaise };
+  }
+
+  const stripCount = Math.floor(quantity / unitsPerPack!);
+  const looseQty = quantity - stripCount * unitsPerPack!;
+  const chargedStripPaise = chargedStripPrice(stripPricePaise, unitsPerPack!, product, batch);
+  const grossPaise = stripCount * chargedStripPaise + looseQty * resolvedUnitPricePaise;
+  const unitPricePaise = quantity > 0 ? Math.round(grossPaise / quantity) : resolvedUnitPricePaise;
+  return { grossPaise, unitPricePaise };
+}
+
 function cloneBatches(source: Map<string, FefoBatch[]>): Map<string, FefoBatch[]> {
   const copy = new Map<string, FefoBatch[]>();
   for (const [productId, batches] of source) {
@@ -186,8 +248,7 @@ export function buildSaleCommit(
         );
       }
 
-      const unitPricePaise = resolveUnitPrice(line, product, undefined);
-      const gross = unitPricePaise * line.quantity;
+      const { grossPaise: gross, unitPricePaise } = resolveLineGross(line, product, undefined, line.quantity);
       if (discountPaise > gross) {
         throw new DomainError('VALIDATION_ERROR', 'Discount exceeds line total');
       }
@@ -283,8 +344,7 @@ function buildPinnedLines(
     );
   }
 
-  const unitPricePaise = resolveUnitPrice(line, product, batch);
-  const gross = unitPricePaise * line.quantity;
+  const { grossPaise: gross, unitPricePaise } = resolveLineGross(line, product, batch, line.quantity);
   consumeBatch(batches, batch.id, line.quantity);
   return [
     {
@@ -352,8 +412,9 @@ function buildPharmacyLines(
     // pricing. A single validated unitPricePaise is applied to every chunk of this line
     // (from whichever batch produced the price used in permitted-price validation) — see
     // docs/BUSINESS_RULES.md § strip/tablet pricing for why this is accepted, not solved, here.
-    const unitPricePaise = resolveUnitPrice(line, product, batch);
-    const gross = unitPricePaise * alloc.quantity;
+    // Each chunk's own gross IS now exact for its own batch's strip/tablet pricing, via
+    // resolveLineGross() — this narrows but does not eliminate the limitation above.
+    const { grossPaise: gross, unitPricePaise } = resolveLineGross(line, product, batch, alloc.quantity);
 
     return {
       id: nextItemId(),
@@ -382,7 +443,11 @@ function buildPharmacyLines(
 function applyLineDiscount(items: SaleCommitItem[], discountPaise: number): void {
   if (discountPaise <= 0) return;
 
-  const gross = items.reduce((sum, item) => sum + item.unitPricePaise * item.quantity, 0);
+  // item.lineTotalPaise is the exact pre-discount gross at this point (set by the caller
+  // before applyLineDiscount runs) — use it directly rather than recomputing
+  // unitPricePaise * quantity, which is only a weighted-average display figure once a line
+  // mixes exact-strip + rounded-loose-tablet pricing (see resolveLineGross()).
+  const gross = items.reduce((sum, item) => sum + item.lineTotalPaise, 0);
   if (discountPaise > gross) {
     throw new DomainError('VALIDATION_ERROR', 'Discount exceeds line total');
   }
@@ -390,7 +455,7 @@ function applyLineDiscount(items: SaleCommitItem[], discountPaise: number): void
   let remainingDiscount = discountPaise;
   for (let i = 0; i < items.length; i++) {
     const item = items[i]!;
-    const itemGross = item.unitPricePaise * item.quantity;
+    const itemGross = item.lineTotalPaise;
     const share =
       i === items.length - 1
         ? remainingDiscount

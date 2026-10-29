@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { confirmForgotPassword, login, loginWithEmail, lookupForgotContact, sendForgotCode } from '../api/pos-api.js';
 import { ApiError } from '../api/client.js';
 import { saveSession } from '../lib/session.js';
@@ -19,6 +19,13 @@ export function LoginPage({ onLoggedIn, onSignUp, sessionExpired = false }: Logi
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  // Set only for an ALREADY_LOGGED_IN failure that carried a retryAfterSeconds — the deadline
+  // (not the raw seconds) so the displayed countdown stays correct across re-renders without
+  // its own interval drift. `retryTick` just forces a re-render once a second while counting
+  // down; its value is otherwise unused.
+  const [retryDeadlineMs, setRetryDeadlineMs] = useState<number | null>(null);
+  const [legacyRetryDeadlineMs, setLegacyRetryDeadlineMs] = useState<number | null>(null);
+  const [, setRetryTick] = useState(0);
 
   // Legacy sign-in (Pharmacy Code + Username + Password) — collapsed by default. Existing
   // accounts created before email-based login (seeded admin/vendor-admin, any pharmacy that
@@ -41,6 +48,31 @@ export function LoginPage({ onLoggedIn, onSignUp, sessionExpired = false }: Logi
   const [forgotError, setForgotError] = useState<string | null>(null);
   const [forgotLoading, setForgotLoading] = useState(false);
 
+  useEffect(() => {
+    if (retryDeadlineMs == null && legacyRetryDeadlineMs == null) return;
+    const id = setInterval(() => setRetryTick((n) => n + 1), 1000);
+    return () => clearInterval(id);
+  }, [retryDeadlineMs, legacyRetryDeadlineMs]);
+
+  function remainingRetrySeconds(deadlineMs: number | null): number {
+    return deadlineMs == null ? 0 : Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000));
+  }
+
+  function formatRetryCountdown(seconds: number): string {
+    const minutes = Math.floor(seconds / 60);
+    const secs = seconds % 60;
+    return minutes > 0 ? `${minutes}m ${secs}s` : `${secs}s`;
+  }
+
+  /** Pulls a retry-after countdown out of an ALREADY_LOGGED_IN error, if the server computed
+   *  one (see auth.service.ts's alreadyLoggedIn()) — absent on older/unpatched deployments or
+   *  the rare path that couldn't compute it, in which case no countdown is shown. */
+  function retryDeadlineFromError(err: unknown): number | null {
+    if (!(err instanceof ApiError) || err.code !== 'ALREADY_LOGGED_IN') return null;
+    const retryAfterSeconds = err.details?.retryAfterSeconds;
+    return typeof retryAfterSeconds === 'number' ? Date.now() + retryAfterSeconds * 1000 : null;
+  }
+
   function applyLoginResult(result: Awaited<ReturnType<typeof loginWithEmail>>) {
     saveSession(
       result.accessToken,
@@ -61,11 +93,13 @@ export function LoginPage({ onLoggedIn, onSignUp, sessionExpired = false }: Logi
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
     setError(null);
+    setRetryDeadlineMs(null);
     setLoading(true);
     try {
       applyLoginResult(await loginWithEmail(email, password));
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Login failed');
+      setRetryDeadlineMs(retryDeadlineFromError(err));
     } finally {
       setLoading(false);
     }
@@ -74,11 +108,13 @@ export function LoginPage({ onLoggedIn, onSignUp, sessionExpired = false }: Logi
   async function handleLegacySubmit(event: FormEvent) {
     event.preventDefault();
     setLegacyError(null);
+    setLegacyRetryDeadlineMs(null);
     setLegacyLoading(true);
     try {
       applyLoginResult(await login(tenantCode, username, legacyPassword));
     } catch (err) {
       setLegacyError(err instanceof ApiError ? err.message : 'Login failed');
+      setLegacyRetryDeadlineMs(retryDeadlineFromError(err));
     } finally {
       setLegacyLoading(false);
     }
@@ -178,7 +214,14 @@ export function LoginPage({ onLoggedIn, onSignUp, sessionExpired = false }: Logi
             />
           </label>
 
-          {error ? <p className="error">{error}</p> : null}
+          {error ? (
+            <p className="error">
+              {error}
+              {retryDeadlineMs != null && remainingRetrySeconds(retryDeadlineMs) > 0
+                ? ` You can try again in ${formatRetryCountdown(remainingRetrySeconds(retryDeadlineMs))}.`
+                : null}
+            </p>
+          ) : null}
 
           <button type="submit" disabled={loading}>
             {loading ? 'Signing in…' : 'Sign in'}
@@ -224,7 +267,14 @@ export function LoginPage({ onLoggedIn, onSignUp, sessionExpired = false }: Logi
                 />
               </label>
 
-              {legacyError ? <p className="error">{legacyError}</p> : null}
+              {legacyError ? (
+                <p className="error">
+                  {legacyError}
+                  {legacyRetryDeadlineMs != null && remainingRetrySeconds(legacyRetryDeadlineMs) > 0
+                    ? ` You can try again in ${formatRetryCountdown(remainingRetrySeconds(legacyRetryDeadlineMs))}.`
+                    : null}
+                </p>
+              ) : null}
 
               <button type="submit" disabled={legacyLoading}>
                 {legacyLoading ? 'Signing in…' : 'Sign in'}

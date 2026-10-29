@@ -170,10 +170,12 @@ describe('rowFieldIssues', () => {
 });
 
 describe('strip / tablet sales total', () => {
-  it('whole-strip ex-GST price plus GST, times quantity', () => {
-    // 590 + 5% = 620 per strip (CGST 15 + SGST 15). 30 strips = 18600; 40 strips = 24800.
-    expect(lineSalesPaise(stripRow)).toBe(18600);
-    expect(lineSalesPaise({ ...stripRow, quantity: 40 })).toBe(24800);
+  it('GST is computed once on the exact line total, not rounded per strip then multiplied', () => {
+    // 590 x 30 = 17700 ex-GST, + 5% = 18585 exactly (17700 x 0.05 = 885 exactly — no rounding
+    // needed at all here). The old per-strip formula (round(590 x 1.05) = 620/strip x 30 =
+    // 18600) overcharged by 15 paise for exactly this reason.
+    expect(lineSalesPaise(stripRow)).toBe(18585);
+    expect(lineSalesPaise({ ...stripRow, quantity: 40 })).toBe(24780);
     expect(lineSalesExGstPaise(stripRow)).toBe(17700);
   });
 
@@ -181,13 +183,30 @@ describe('strip / tablet sales total', () => {
     const derived = deriveStripPricing({ saleRatePaise: 590, packSize: 12 }, 'STRIP');
     expect(derived.unitSellingPricePaise).toBe(49);
     const row = { ...stripRow, packSize: 12, sellingPricePaise: derived.sellingPricePaise };
-    // 49 x 12 = 588 ex-GST per strip. GST is added on that figure, not rounded per tablet again.
-    expect(lineSalesExGstPaise(row)).toBe(49 * 30 * 12);
-    expect(lineSalesPaise(row)).toBe(617 * 30);
+    // A per-strip rate IS the strip price: it stays exactly 590 (the derived per-tablet 49 is
+    // display-only), never 49 x 12 = 588. 30 strips = 17700 ex-GST, + 5% once = 18585.
+    expect(derived.sellingPricePaise).toBe(590);
+    expect(lineSalesExGstPaise(row)).toBe(590 * 30);
+    expect(lineSalesPaise(row)).toBe(18585);
   });
 
-  it('non-strip rows add GST to the sale rate, then multiply by quantity', () => {
-    expect(lineSalesPaise({ ...stripRow, purchaseUnit: 'BOTTLE', baseUnit: 'ML' })).toBe(620 * 30);
+  it('matches the real invoice: ₹12.38/strip x 10 strips at 5% GST is exactly ₹129.99', () => {
+    // Regression: the strip price used to round-trip through a per-tablet figure
+    // (round(1238/10)=124, x10 = 1240), so the screen showed 130.20 instead of the invoice's 129.99.
+    const derived = deriveStripPricing({ saleRatePaise: 1238, packSize: 10 }, 'STRIP');
+    expect(derived.sellingPricePaise).toBe(1238);
+    const row = {
+      ...stripRow,
+      quantity: 10,
+      saleRatePaise: 1238,
+      sellingPricePaise: derived.sellingPricePaise,
+      mrpPaise: 6280,
+    };
+    expect(lineSalesPaise(row)).toBe(12999);
+  });
+
+  it('non-strip rows add GST once to the sale rate x quantity total', () => {
+    expect(lineSalesPaise({ ...stripRow, purchaseUnit: 'BOTTLE', baseUnit: 'ML' })).toBe(18585);
     expect(lineSalesExGstPaise({ ...stripRow, purchaseUnit: 'BOTTLE', baseUnit: 'ML' })).toBe(590 * 30);
   });
 

@@ -90,13 +90,21 @@ checkout will fail with `409 NO_ACTIVE_TERMINAL`; nothing on this screen surface
 - **One active login per account.** If the same user is already signed in elsewhere (a session used
   within the last 15 minutes), login fails with `409 ALREADY_LOGGED_IN` and the form shows
   "Already logged in on another device. Please log out there first, or ask your administrator to
-  force a logout." Logging out on the other device frees the account at once; a device that just
-  closed or crashed frees it after 15 idle minutes, or immediately when a user with `users.manage`
-  presses **Force logout** for that user in Shop Settings → Users (`POST /v1/users/:id/force-logout`,
-  audited). The check is atomic: login locks the user row (`SELECT … FOR UPDATE`) and checks,
-  revokes stale sessions and inserts the new one in one transaction
-  (`SqliteSessionRepository.createExclusive()`), so two simultaneous logins cannot both succeed.
-  An old session is never bypassed automatically. The vendor admin portal is exempt.
+  force a logout." **followed by a live countdown** ("You can try again in Xm Ys"), ticking down
+  once a second, when the server could compute how long until the blocking session ages out — both
+  the email form and the legacy Pharmacy Code form show their own countdown independently.
+  Logging out on the other device frees the account at once; a device that just closed or crashed
+  frees it after 15 idle minutes (which is what the countdown is timing), or immediately when a
+  user with `users.manage` presses **Force logout** for that user in Shop Settings → Users
+  (`POST /v1/users/:id/force-logout`, audited) — note a user can never force-logout their own
+  account this way (self-target is refused unconditionally), so the countdown is also the answer
+  for "how long until I can log back in on this device myself." The check is atomic: login locks
+  the user row (`SELECT … FOR UPDATE`) and checks, revokes stale sessions and inserts the new one
+  in one transaction (`SqliteSessionRepository.createExclusive()`), so two simultaneous logins
+  cannot both succeed. The remaining-time figure is the window minus the elapsed time of the
+  **most recently active** blocking session (not the soonest-to-expire one) — the block only
+  clears once *every* active session has aged out, so the freshest one is always the limiting
+  factor. An old session is never bypassed automatically. The vendor admin portal is exempt.
   The Log out button now calls `POST /v1/auth/logout` (`revokeServerSession()` in
   `lib/auth-refresh.ts`, fire-and-forget with `keepalive`) before clearing storage; before this it
   only cleared the browser, so the server session stayed live and an immediate re-login hit

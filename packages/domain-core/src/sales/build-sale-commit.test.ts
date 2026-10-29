@@ -234,6 +234,151 @@ describe('buildSaleCommit', () => {
     expect(commit.totalPaise).toBe(6000);
   });
 
+  it('charges whole strips exactly instead of a rounded per-tablet price times quantity', () => {
+    // Strip ₹151.05, 10 tablets/strip, no stored tablet price — round(15105/10) = 1511/tablet,
+    // so the old bug charged 1511 x quantity instead of the exact 15105 x stripCount.
+    const context = baseContext({
+      products: new Map([
+        [
+          'ph1',
+          {
+            id: 'ph1',
+            name: 'Strip Med',
+            sellingPricePaise: 15105,
+            isPharmacy: true,
+            isActive: true,
+            gstRatePercent: 0,
+            hsnCode: null,
+            packSize: '10 TABLET',
+            unitsPerPack: 10,
+            unitSellingPricePaise: null,
+          },
+        ],
+      ]),
+      batchesByProduct: new Map([
+        [
+          'ph1',
+          [
+            {
+              id: 'b1',
+              productId: 'ph1',
+              batchNumber: 'A',
+              expiryDate: '2027-01-01',
+              quantity: 1000,
+              sellingPricePaise: 15105,
+              mrpPaise: 100000,
+              unitsPerPack: 10,
+              unitSellingPricePaise: null,
+            },
+          ],
+        ],
+      ]),
+    });
+
+    const twoStrips = buildSaleCommit(
+      baseRequest({
+        items: [{ productId: 'ph1', quantity: 20 }],
+        payments: [{ method: 'CASH', amountPaise: 30210 }],
+      }),
+      context,
+      allocateFefo,
+      { saleId: 's1', createdAt: '2026-08-30T10:00:00.000Z', nextItemId: () => 'i1' },
+    );
+    // Exact: 2 x 15105 = 30210 (not 2 x 10 x 1511 = 30220, the old overcharge).
+    expect(twoStrips.items[0]?.lineTotalPaise).toBe(30210);
+    expect(twoStrips.totalPaise).toBe(30210);
+
+    const hundredStrips = buildSaleCommit(
+      baseRequest({
+        items: [{ productId: 'ph1', quantity: 1000 }],
+        payments: [{ method: 'CASH', amountPaise: 1510500 }],
+      }),
+      context,
+      allocateFefo,
+      { saleId: 's1', createdAt: '2026-08-30T10:00:00.000Z', nextItemId: () => 'i1' },
+    );
+    // Exact: 100 x 15105 = 1510500 (not 1000 x 1511 = 1511000, a Rs.5 overcharge at this scale).
+    expect(hundredStrips.items[0]?.lineTotalPaise).toBe(1510500);
+
+    const withLooseTablet = buildSaleCommit(
+      baseRequest({
+        items: [{ productId: 'ph1', quantity: 21 }],
+        payments: [{ method: 'CASH', amountPaise: 31721 }],
+      }),
+      context,
+      allocateFefo,
+      { saleId: 's1', createdAt: '2026-08-30T10:00:00.000Z', nextItemId: () => 'i1' },
+    );
+    // 2 whole strips (exact, 30210) + 1 loose tablet at the rounded rate (1511) = 31721.
+    expect(withLooseTablet.items[0]?.lineTotalPaise).toBe(31721);
+  });
+
+  it('charges an imported batch (per-tablet price stored as the rounded derivation) by whole strips', () => {
+    // Confirm stores unit_selling_price_paise = round(strip / unitsPerPack) = 150 for ₹15.01/strip.
+    // The till submits that same 150-based price. Charging tablets × 158 (1.50 × 1.05, rounded) would
+    // over-bill 10 strips by 40 paise; the exact charge is 10 × 1576 = 15760.
+    const context = baseContext({
+      products: new Map([
+        [
+          'ph1',
+          {
+            id: 'ph1',
+            name: 'Imported Strip Med',
+            sellingPricePaise: 1501,
+            isPharmacy: true,
+            isActive: true,
+            gstRatePercent: 5,
+            hsnCode: null,
+            packSize: '10 TABLET',
+            unitsPerPack: 10,
+            unitSellingPricePaise: 150,
+          },
+        ],
+      ]),
+      batchesByProduct: new Map([
+        [
+          'ph1',
+          [
+            {
+              id: 'b1',
+              productId: 'ph1',
+              batchNumber: 'A',
+              expiryDate: '2027-01-01',
+              quantity: 1000,
+              sellingPricePaise: 1501,
+              mrpPaise: 100000,
+              unitsPerPack: 10,
+              unitSellingPricePaise: 150,
+            },
+          ],
+        ],
+      ]),
+    });
+    const commit = buildSaleCommit(
+      baseRequest({
+        items: [{ productId: 'ph1', quantity: 100, unitPricePaise: 158 }],
+        payments: [{ method: 'CASH', amountPaise: 15760 }],
+      }),
+      context,
+      allocateFefo,
+      { saleId: 's1', createdAt: '2026-08-30T10:00:00.000Z', nextItemId: () => 'i1' },
+    );
+    expect(commit.items[0]?.lineTotalPaise).toBe(15760);
+    expect(commit.totalPaise).toBe(15760);
+
+    // 21 tablets = 2 whole strips (2 × 1576) + 1 loose tablet at the per-tablet rate (158).
+    const withLoose = buildSaleCommit(
+      baseRequest({
+        items: [{ productId: 'ph1', quantity: 21, unitPricePaise: 158 }],
+        payments: [{ method: 'CASH', amountPaise: 3310 }],
+      }),
+      context,
+      allocateFefo,
+      { saleId: 's1', createdAt: '2026-08-30T10:00:00.000Z', nextItemId: () => 'i1' },
+    );
+    expect(withLoose.items[0]?.lineTotalPaise).toBe(3310);
+  });
+
   function pharmacyContext() {
     return baseContext({
       products: new Map([

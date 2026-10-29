@@ -6,6 +6,7 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly code?: string,
+    readonly details?: Record<string, unknown>,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -16,7 +17,7 @@ interface ApiEnvelope<T> {
   success: boolean;
   data?: T;
   meta?: unknown;
-  error?: { code: string; message: string };
+  error?: { code: string; message: string; details?: Record<string, unknown> };
 }
 
 export interface PageMeta {
@@ -85,7 +86,7 @@ export async function apiRequestPaged<T>(
 
   const json = (await res.json()) as ApiEnvelope<T> & { meta?: PageMeta };
   if (!json.success) {
-    throw new ApiError(json.error?.message ?? 'Request failed', json.error?.code);
+    throw new ApiError(json.error?.message ?? 'Request failed', json.error?.code, json.error?.details);
   }
   return { data: json.data as T, meta: json.meta ?? { page: 1, pageSize: 0, total: 0 } };
 }
@@ -102,7 +103,7 @@ export async function apiRequestWithMeta<T, M>(
 
   const json = (await res.json()) as ApiEnvelope<T> & { meta?: M };
   if (!json.success) {
-    throw new ApiError(json.error?.message ?? 'Request failed', json.error?.code);
+    throw new ApiError(json.error?.message ?? 'Request failed', json.error?.code, json.error?.details);
   }
   return { data: json.data as T, ...(json.meta === undefined ? {} : { meta: json.meta }) };
 }
@@ -116,7 +117,7 @@ export async function apiRequest<T>(
 
   const json = (await res.json()) as ApiEnvelope<T>;
   if (!json.success) {
-    throw new ApiError(json.error?.message ?? 'Request failed', json.error?.code);
+    throw new ApiError(json.error?.message ?? 'Request failed', json.error?.code, json.error?.details);
   }
   return json.data as T;
 }
@@ -143,7 +144,7 @@ export async function apiUpload<T>(
 
   const json = (await res.json()) as ApiEnvelope<T>;
   if (!json.success) {
-    throw new ApiError(json.error?.message ?? 'Request failed', json.error?.code);
+    throw new ApiError(json.error?.message ?? 'Request failed', json.error?.code, json.error?.details);
   }
   return json.data as T;
 }

@@ -240,10 +240,15 @@ export class AuthService {
     return { ...tenant, ...(licenseSummary ? { license: licenseSummary } : {}) };
   }
 
-  private alreadyLoggedIn(): DomainError {
+  /** `retryAfterSeconds`, when known, is attached as `details` so the client can show a live
+   *  countdown instead of a static message — see error-handler.ts's DomainError branch and
+   *  LoginPage.tsx. Omitted (not 0) when the caller couldn't compute it, so the client falls
+   *  back to the plain message rather than showing a misleading "0s left". */
+  private alreadyLoggedIn(retryAfterSeconds?: number): DomainError {
     return new DomainError(
       'ALREADY_LOGGED_IN',
       'Already logged in on another device. Please log out there first, or ask your administrator to force a logout.',
+      retryAfterSeconds != null ? { retryAfterSeconds } : undefined,
     );
   }
 
@@ -271,20 +276,24 @@ export class AuthService {
       await this.deps.sessionRepo.create(record);
     } else if (this.deps.sessionRepo.createExclusive) {
       // Atomic: the repository locks the user row, so two simultaneous logins serialize.
-      const created = await this.deps.sessionRepo.createExclusive(record, {
+      const { created, retryAfterSeconds } = await this.deps.sessionRepo.createExclusive(record, {
         windowMs: ACTIVE_SESSION_WINDOW_MS,
         now: now.toISOString(),
       });
-      if (!created) throw this.alreadyLoggedIn();
+      if (!created) throw this.alreadyLoggedIn(retryAfterSeconds);
     } else {
       // Non-transactional fallback (in-memory repositories). A session is "in use" while
       // active within ACTIVE_SESSION_WINDOW_MS; older ones (crashed PC, closed tab) are
       // revoked so they stop holding the account.
       const active = await this.deps.sessionRepo.findActiveByUserId(user.id, now.toISOString());
-      const inUse = active.some(
-        (s) => now.getTime() - new Date(s.lastUsedAt ?? s.createdAt).getTime() < ACTIVE_SESSION_WINDOW_MS,
-      );
-      if (inUse) throw this.alreadyLoggedIn();
+      const elapsedMs = active.map((s) => now.getTime() - new Date(s.lastUsedAt ?? s.createdAt).getTime());
+      const inUseElapsedMs = elapsedMs.filter((elapsed) => elapsed < ACTIVE_SESSION_WINDOW_MS);
+      if (inUseElapsedMs.length > 0) {
+        // Same "limiting factor is the freshest session" logic as the DB-backed path above.
+        const minElapsedMs = Math.min(...inUseElapsedMs);
+        const retryAfterSeconds = Math.max(1, Math.ceil((ACTIVE_SESSION_WINDOW_MS - minElapsedMs) / 1000));
+        throw this.alreadyLoggedIn(retryAfterSeconds);
+      }
       for (const stale of active) {
         await this.deps.sessionRepo.revoke(stale.id, now.toISOString());
       }

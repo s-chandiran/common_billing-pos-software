@@ -267,8 +267,37 @@ export function clearCart(): CartState {
   return createCart();
 }
 
+/**
+ * Exact gross for this line — mirrors resolveLineGross() in
+ * packages/domain-core/src/sales/build-sale-commit.ts, so the cart preview always equals what
+ * the server will actually charge. Fixes the rounding-amplification bug where
+ * `unitPricePaise * quantity` multiplied a rounded per-tablet price by a potentially large
+ * tablet quantity, so the error scaled with quantity sold. Deliberately **ignores any stored
+ * tablet price** here, same as `exGstUnitPricePaise()`/`setUnitMode()` always do — a cached
+ * `tabletPricePaise` can be stale after a pack-size change (see "prices Tablet mode from the
+ * current pack, not a stale per-tablet price" in cart.test.ts), so this line's own charged rate
+ * is always the freshly-derived one, and that's what gets split into exact strips below. When
+ * the product has no strip pricing, `unitPricePaise * quantity` is already exact and unchanged.
+ * Otherwise, split quantity into whole strips (charged exactly off stripPricePaise) plus a
+ * loose-tablet remainder bounded to `unitsPerPack - 1` tablets (still at the rounded per-tablet
+ * rate — the only rounding left). Guarded on `mrpPaise != null` as the pharmacy/GST-on-top
+ * signal, matching how this line's own `unitPricePaise` was originally computed (see
+ * `chargedUnitPricePaise()`) — a retail line has no MRP concept and keeps the simple multiply.
+ */
 export function lineGrossPaise(line: CartLine): number {
-  return line.unitPricePaise * line.quantity;
+  const unitsPerPack = line.unitsPerPack;
+  const usingDerivedRate =
+    unitsPerPack != null && unitsPerPack > 0 && line.stripPricePaise != null && line.mrpPaise != null;
+  if (!usingDerivedRate) return line.unitPricePaise * line.quantity;
+
+  const stripCount = Math.floor(line.quantity / unitsPerPack!);
+  const looseQty = line.quantity - stripCount * unitsPerPack!;
+  const chargedStripPaise = addGstCapped(
+    line.stripPricePaise!,
+    line.gstRatePercent,
+    line.mrpPaise! * unitsPerPack!,
+  ).chargedPaise;
+  return stripCount * chargedStripPaise + looseQty * line.unitPricePaise;
 }
 
 /** This line's own %-based discount, in paise — never the bill-level discount, which isn't

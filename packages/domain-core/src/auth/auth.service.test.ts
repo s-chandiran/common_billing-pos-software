@@ -63,7 +63,11 @@ function buildService(existing: SessionRecord[], isSystemTenant = false) {
 describe('AuthService.login single active session', () => {
   it('rejects a second login while another session was used within 15 minutes', async () => {
     const { login, created } = buildService([session({ lastUsedAt: '2026-10-02T09:50:00.000Z' })]);
-    await expect(login()).rejects.toMatchObject({ code: 'ALREADY_LOGGED_IN' });
+    // 10 min elapsed of a 15 min window -> 5 min (300s) left before the blocking session ages out.
+    await expect(login()).rejects.toMatchObject({
+      code: 'ALREADY_LOGGED_IN',
+      details: { retryAfterSeconds: 300 },
+    });
     expect(created).toEqual([]);
   });
 
@@ -82,7 +86,11 @@ describe('AuthService.login single active session', () => {
 
   it('falls back to created_at when the session was never used', async () => {
     const { login } = buildService([session({ createdAt: '2026-10-02T09:55:00.000Z' })]);
-    await expect(login()).rejects.toMatchObject({ code: 'ALREADY_LOGGED_IN' });
+    // 5 min elapsed of a 15 min window -> 10 min (600s) left.
+    await expect(login()).rejects.toMatchObject({
+      code: 'ALREADY_LOGGED_IN',
+      details: { retryAfterSeconds: 600 },
+    });
   });
 
   it('does not restrict the SYSTEM (vendor) tenant', async () => {

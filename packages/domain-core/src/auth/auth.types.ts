@@ -95,7 +95,7 @@ export interface SessionRepository {
   createExclusive?(
     session: CreateSessionInput,
     policy: { windowMs: number; now: string },
-  ): Promise<boolean>;
+  ): Promise<{ created: boolean; retryAfterSeconds?: number }>;
 }
 
 export interface PasswordResetTokenRecord {

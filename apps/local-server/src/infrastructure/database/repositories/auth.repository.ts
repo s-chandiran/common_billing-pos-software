@@ -149,12 +149,13 @@ export class SqliteSessionRepository implements SessionRepository {
       createdAt: string;
     },
     policy: { windowMs: number; now: string },
-  ): Promise<boolean> {
+  ): Promise<{ created: boolean; retryAfterSeconds?: number }> {
     if (!this.pool) {
       throw new Error('createExclusive requires a connection pool');
     }
     const nowMs = Date.parse(policy.now);
     const staleIds: string[] = [];
+    let retryAfterSeconds: number | undefined;
     const created = await runInTransaction(this.pool, async (tx) => {
       // Every exclusive login for this user queues here, so the read below cannot be stale.
       await tx.get('SELECT id FROM users WHERE id = ? FOR UPDATE', session.userId);
@@ -164,10 +165,16 @@ export class SqliteSessionRepository implements SessionRepository {
         session.userId,
         policy.now,
       );
-      const inUse = active.some(
-        (s) => nowMs - Date.parse(s.last_used_at ?? s.created_at) < policy.windowMs,
-      );
-      if (inUse) return false;
+      const elapsedMs = active.map((s) => nowMs - Date.parse(s.last_used_at ?? s.created_at));
+      const inUseElapsedMs = elapsedMs.filter((elapsed) => elapsed < policy.windowMs);
+      if (inUseElapsedMs.length > 0) {
+        // The block clears only once EVERY active session has aged past the window, so the
+        // limiting factor is the most-recently-active one (smallest elapsed time) — not
+        // whichever session happens to expire soonest.
+        const minElapsedMs = Math.min(...inUseElapsedMs);
+        retryAfterSeconds = Math.max(1, Math.ceil((policy.windowMs - minElapsedMs) / 1000));
+        return false;
+      }
       for (const stale of active) {
         await tx.run('UPDATE sessions SET revoked_at = ? WHERE id = ?', policy.now, stale.id);
         staleIds.push(stale.id);
@@ -185,7 +192,7 @@ export class SqliteSessionRepository implements SessionRepository {
       return true;
     });
     for (const id of staleIds) forgetSessionTouch(id);
-    return created;
+    return retryAfterSeconds != null ? { created, retryAfterSeconds } : { created };
   }
 
   async create(session: {
