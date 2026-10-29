@@ -125,11 +125,14 @@ describe('seedWithDb — RBAC', () => {
 
     await seedWithDb(db);
 
+    // sales.return/sales.void were added to CASHIER by migration 051 and seed.ts together.
     expect(grantedCodes(db, 'role-cashier')).toEqual([
       'customers.create',
       'customers.view',
       'sales.create',
+      'sales.return',
       'sales.view',
+      'sales.void',
     ]);
     expect(grantedCodes(db, 'role-inventory-manager')).toEqual([
       'inventory.adjust',

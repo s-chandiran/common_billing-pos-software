@@ -6,7 +6,9 @@ import { hashPassword } from './infrastructure/auth/password.js';
 
 /** DB-backed drawer reconciliation. Needs DB_* against a scratch database (pos_test).
  *  buildApp() applies pending migrations, including 052 — do not point this at pos_hospital. */
-describe('shift and cash drawer', () => {
+const dbConfigured = Boolean(process.env.DB_USER && process.env.DB_PASSWORD && process.env.DB_NAME);
+
+describe.skipIf(!dbConfigured)('shift and cash drawer', () => {
   let app: Awaited<ReturnType<typeof buildApp>>['app'];
   let db: Awaited<ReturnType<typeof buildApp>>['db'];
   let accessToken: string;

@@ -6,7 +6,9 @@ import { buildApp } from './app.js';
 import { provisionTenant } from './application/tenant-provisioning.service.js';
 import { hashPassword } from './infrastructure/auth/password.js';
 
-describe('sales vertical slice', () => {
+const dbConfigured = Boolean(process.env.DB_USER && process.env.DB_PASSWORD && process.env.DB_NAME);
+
+describe.skipIf(!dbConfigured)('sales vertical slice', () => {
   let app: Awaited<ReturnType<typeof buildApp>>['app'];
   let db: Awaited<ReturnType<typeof buildApp>>['db'];
   let tempDir: string;

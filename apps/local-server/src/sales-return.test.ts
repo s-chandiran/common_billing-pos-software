@@ -7,7 +7,9 @@ import { buildApp } from './app.js';
 /** DB-backed: sale return/void correctness — accumulation across duplicate lines in one
  *  request, exact-remainder refund proration across several partial returns, the
  *  void-after-return guard, and idempotent retry. Mirrors the conventions in sales.test.ts. */
-describe('sale return and void', () => {
+const dbConfigured = Boolean(process.env.DB_USER && process.env.DB_PASSWORD && process.env.DB_NAME);
+
+describe.skipIf(!dbConfigured)('sale return and void', () => {
   let app: Awaited<ReturnType<typeof buildApp>>['app'];
   let tempDir: string;
   let accessToken: string;

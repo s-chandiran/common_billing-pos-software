@@ -4,7 +4,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { buildApp } from './app.js';
 
-describe('inventory vertical slice', () => {
+const dbConfigured = Boolean(process.env.DB_USER && process.env.DB_PASSWORD && process.env.DB_NAME);
+
+describe.skipIf(!dbConfigured)('inventory vertical slice', () => {
   let app: Awaited<ReturnType<typeof buildApp>>['app'];
   let tempDir: string;
   let accessToken: string;

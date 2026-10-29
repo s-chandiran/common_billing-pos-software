@@ -43,7 +43,7 @@ EXPOSE 3000
 # fix permissions on a volume that already exists.
 RUN mkdir -p /app/apps/local-server/data/backups /app/apps/local-server/data/purchase-invoices \
     /app/apps/local-server/data/shop-logos \
-  && chown -R node:node /app
+  && chown -R node:node /app/apps/local-server/data
 USER node
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=40s --retries=10 \

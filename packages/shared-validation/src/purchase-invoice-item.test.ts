@@ -14,13 +14,14 @@ describe('updatePurchaseInvoiceItemSchema', () => {
     quantity: 1,
   };
 
-  it('rejects a strip price above MRP', () => {
+  // Ex-GST sale price above MRP is accepted; GST is capped at MRP at sale time, not here.
+  it('accepts a strip price above MRP (capped at MRP at sale time, not rejected)', () => {
     const result = updatePurchaseInvoiceItemSchema.safeParse({
       ...base,
       mrpPaise: 1000,
       sellingPricePaise: 1001,
     });
-    expect(result.success).toBe(false);
+    expect(result.success).toBe(true);
   });
 
   it('accepts a strip price at or below MRP', () => {

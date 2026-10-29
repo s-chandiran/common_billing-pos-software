@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -48,7 +48,10 @@ function buildCredencePdfText(lines: InvoiceFixtureLine[]): string {
   ].join('\n');
 }
 
-describe('parseProductPdf', () => {
+// Fixture lives in gitignored data/ folders, so CI does not have it; skip rather than fail.
+const fixtureAvailable = existsSync(INVOICE_JSON);
+
+describe.skipIf(!fixtureAvailable)('parseProductPdf', () => {
   it('parses Credence invoice text into import lines', () => {
     const fixture = JSON.parse(readFileSync(INVOICE_JSON, 'utf8')) as InvoiceFixtureLine[];
     const text = buildCredencePdfText(fixture);

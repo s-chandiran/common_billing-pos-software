@@ -70,7 +70,9 @@ function makeStubProvider(behaviour: () => Promise<SendResult>): {
   } as { provider: NotificationProvider; calls: StubCall[]; uploads: number };
 }
 
-describe('whatsapp invoice notifications', () => {
+const dbConfigured = Boolean(process.env.DB_USER && process.env.DB_PASSWORD && process.env.DB_NAME);
+
+describe.skipIf(!dbConfigured)('whatsapp invoice notifications', () => {
   let app: Awaited<ReturnType<typeof buildApp>>['app'];
   let db: Awaited<ReturnType<typeof buildApp>>['db'];
   let tempDir: string;

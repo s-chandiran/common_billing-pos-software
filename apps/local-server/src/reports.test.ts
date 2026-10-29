@@ -4,7 +4,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { buildApp } from './app.js';
 
-describe('reports vertical slice', () => {
+const dbConfigured = Boolean(process.env.DB_USER && process.env.DB_PASSWORD && process.env.DB_NAME);
+
+describe.skipIf(!dbConfigured)('reports vertical slice', () => {
   let app: Awaited<ReturnType<typeof buildApp>>['app'];
   let db: Awaited<ReturnType<typeof buildApp>>['db'];
   let tempDir: string;
