@@ -7,8 +7,10 @@ import { buildApp } from './app.js';
 
 // createBackup() shells out to mysqldump, which a bare dev host may not have (the API image does).
 const hasMysqldump = spawnSync('mysqldump', ['--version']).status === 0;
+// buildApp() needs a real database; CI has mysqldump but no DB_* settings, so skip there too.
+const hasDatabase = Boolean(process.env.DB_USER && process.env.DB_PASSWORD && process.env.DB_NAME);
 
-describe.skipIf(!hasMysqldump)('backup vertical slice', () => {
+describe.skipIf(!hasMysqldump || !hasDatabase)('backup vertical slice', () => {
   let app: Awaited<ReturnType<typeof buildApp>>['app'];
   let tempDir: string;
   let accessToken: string;
