@@ -119,7 +119,11 @@ function buildCredencePdfText(lines: InvoiceFixtureLine[]): string {
 const fixturesAvailable = existsSync(INVOICE_JSON) && existsSync(REAL_INVOICE_PDF);
 
 describe.skipIf(!fixturesAvailable)('PurchaseInvoicePdfParser', () => {
-  const lines = JSON.parse(readFileSync(INVOICE_JSON, 'utf8')) as InvoiceFixtureLine[];
+  // describe.skipIf still runs this callback to collect the tests, so the read must not
+  // throw when the gitignored fixture is absent (CI).
+  const lines = fixturesAvailable
+    ? (JSON.parse(readFileSync(INVOICE_JSON, 'utf8')) as InvoiceFixtureLine[])
+    : [];
   const text = buildCredencePdfText(lines);
   const parsed = PurchaseInvoicePdfParser.parse(text);
 
