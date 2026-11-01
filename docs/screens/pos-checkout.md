@@ -506,3 +506,15 @@ pressed one reads "Preparing…") while either request is in flight.
   dialog. Deliberately out of scope for now — deferred rather than attempted.
 - No auto-print-after-sale option; printing is always an explicit click.
 - The HTML receipt's footer text ("Thank You! Visit Again.") is hard-coded, not a shop setting.
+
+## Loyalty points at checkout
+
+When the shop has loyalty enabled (`GET /v1/settings` → `loyalty`) and a customer is attached, a **Loyalty points** block shows the balance and point value, a **Redeem points** input with **Use all**, and a preview ("N points = ₹X off", "This bill earns N points"). Order of caps: store credit first, then points against what remains (`loyaltyRedemption()` in `lib/checkout.ts`). The amount due, cash-received check and `payments[0].amountPaise` all use the post-redemption figure. Only `loyaltyPointsRedeemed` is sent; the server recomputes the discount. Gaps: printed bill does not show points yet; settings load failure silently hides the block.
+
+## Earned points on the payment-confirmation panel
+
+The "Payment received" modal shows "Earned N loyalty points" when the just-completed sale earned any, sourced directly from the `POST /v1/sales` response's `loyaltyPointsEarned` — no extra request. `handleCheckout()` also re-fetches `GET /v1/settings` right before computing the redemption, so a stale `loyalty` state (loaded before the shop enabled loyalty, or before rates changed) can't leave the redeem UI showing figures from an old rate; on a failed re-fetch it silently falls back to whatever was already loaded, since the server re-validates everything at commit time regardless.
+
+## Phone-match auto-fill
+
+Typing a phone number in the walk-in **Phone** field that exactly matches an existing customer (normalized the same way as `ensureCustomerRecord()` / the server's `normalizePhone()` — digits and `+` only, so spacing/formatting doesn't block the match) auto-fills Name/Age/Address and attaches that customer, same as picking a row from the name-search dropdown — this is `selectCustomerMatch()` reused, triggered by a 250ms-debounced effect keyed on `customerPhone`. Store credit and loyalty points become available the moment the match attaches. A phone with no match, or a phone shorter than 7 digits, does nothing. As with the name-based match, editing the phone away from the attached customer's stored value detaches them (existing effect); this new effect only *attaches*, it never clears the typed fields itself.

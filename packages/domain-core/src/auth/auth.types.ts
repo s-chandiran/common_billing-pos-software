@@ -151,6 +151,19 @@ export interface TransactionRunner {
 export interface TokenSigner {
   signAccessToken(payload: AccessTokenPayload): string;
   verifyAccessToken(token: string): AccessTokenPayload | null;
+  /** Renewal-only tokens (expired licence) are signed with a key derived from, but different
+   *  to, the access-token key, so verifyAccessToken() can never accept one. Optional so test
+   *  fakes that never expire a licence need not implement them. */
+  signRenewalToken?(payload: RenewalTokenPayload): string;
+  verifyRenewalToken?(token: string): RenewalTokenPayload | null;
+}
+
+/** What a renewal-only session can do is decided by the one route group that accepts it
+ *  (/v1/subscription*); this payload deliberately carries no role or permission list. */
+export interface RenewalTokenPayload {
+  sub: string;
+  tenantId: string;
+  shopId: string;
 }
 
 export interface AccessTokenPayload {
@@ -179,6 +192,19 @@ export interface LicenseSummary {
   planCode: string | null;
   planName: string | null;
   expiresAt: string;
+}
+
+/** Returned instead of a LoginResult when credentials are correct but the pharmacy's licence has
+ *  expired and the user may renew it. No refresh token, no session row. */
+export interface RenewalOnlyLoginResult {
+  renewalOnly: true;
+  renewalToken: string;
+  expiresInSeconds: number;
+  user: { id: string; username: string; displayName: string; roleName: string };
+  tenant: { id: string; code: string; displayName: string };
+  shop: { id: string };
+  license?: LicenseSummary;
+  message: string;
 }
 
 export interface LoginResult {

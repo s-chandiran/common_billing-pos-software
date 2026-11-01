@@ -162,7 +162,7 @@ export function isUsableExpiry(expDate: string): boolean {
   return /^\d{4}-\d{2}-\d{2}$/.test(expDate) && expDate !== '1970-01-01' && expDate !== '0000-00-00';
 }
 
-export type IssueField = 'batchNo' | 'expDate' | 'packSize' | 'purchaseCost' | 'saleRate';
+export type IssueField = 'hsnCode' | 'batchNo' | 'expDate' | 'packSize' | 'purchaseCost' | 'saleRate';
 
 /** `error` blocks Confirm (it mirrors rowReady()); `warn` is advice only and changes nothing. */
 export interface FieldIssue {
@@ -186,11 +186,15 @@ export function rowFieldIssues(
     | 'mrpPaise'
     | 'cgstPercent'
     | 'sgstPercent'
-  > & { igstPercent?: number },
+  > & { igstPercent?: number; hsnCode?: string | null },
   saleRateUnit: SaleRateUnit,
   today: Date = new Date(),
 ): Partial<Record<IssueField, FieldIssue>> {
   const issues: Partial<Record<IssueField, FieldIssue>> = {};
+  // Checked only when the caller passes the field at all (the Review page always does).
+  if ('hsnCode' in item && !(item.hsnCode ?? '').trim()) {
+    issues.hsnCode = { level: 'error', message: 'Enter HSN code' };
+  }
   if (!isUsableBatch(item.batchNo)) {
     issues.batchNo = { level: 'error', message: 'Enter batch number' };
   }

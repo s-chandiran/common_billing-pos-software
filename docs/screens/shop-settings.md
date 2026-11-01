@@ -190,3 +190,7 @@ ended, and that user can sign in at once. Server-side, revocation and the `USER_
 audit row (who, whom, how many, when) commit together. The button is hidden for your own row and
 the server refuses it anyway (`409`) — use Log out. Known gap: a pharmacy with only one account
 (the SUPER_ADMIN) has nobody to press it, so that user still waits out the 15-minute window.
+
+## Loyalty tab
+
+Visible to users with `settings.update`. `LoyaltySettingsSection` edits **Enable loyalty points**, **Points earned per ₹100** and **Value of one point (₹)** through `PUT /v1/settings { loyalty }` (only those keys). The server refuses enabling with either rate at 0. Shows a worked example for ₹1,000.

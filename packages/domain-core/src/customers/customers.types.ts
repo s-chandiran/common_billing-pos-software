@@ -14,6 +14,12 @@ export interface Customer {
   /** Running store-credit balance owed to the customer (docs/domain/customer-store-credit.md).
    *  Never negative; earned by a STORE_CREDIT return, spent at a later checkout. */
   creditBalancePaise: number;
+  /** Running loyalty-point balance (docs/domain/customer-loyalty.md). Never negative; earned and
+   *  redeemed only inside sale / return / void transactions. */
+  loyaltyPoints: number;
+  /** Points earned, net of returns/voids (docs/domain/customer-loyalty.md). Floored at 0. Not
+   *  reduced by redemption — spending points lowers `loyaltyPoints` only. */
+  loyaltyEarnedNet: number;
   createdAt: string;
   updatedAt: string;
 }

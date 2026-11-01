@@ -194,6 +194,9 @@ export function CustomersPage() {
   const showEmail = customers.some((customer) => customer.email);
   const showAge = customers.some((customer) => customer.age != null);
   const showAddress = customers.some((customer) => customer.address);
+  // Same convention as the other optional columns above — hidden for a shop that has never
+  // earned a point, rather than showing two all-zero columns on every directory by default.
+  const showLoyalty = customers.some((customer) => customer.loyaltyEarnedNet > 0 || customer.loyaltyPoints > 0);
 
   return (
     <div className="dashboard-page customers-page">
@@ -247,6 +250,8 @@ export function CustomersPage() {
                   {showEmail ? <th className="customer-email">Email</th> : null}
                   {showAge ? <th className="customer-age">Age</th> : null}
                   {showAddress ? <th className="customer-address">Address</th> : null}
+                  {showLoyalty ? <th className="customer-loyalty-earned">Earned points</th> : null}
+                  {showLoyalty ? <th className="customer-loyalty-balance">Balance points</th> : null}
                   {showActions ? <th className="customer-actions">Actions</th> : null}
                 </tr>
               </thead>
@@ -292,6 +297,16 @@ export function CustomersPage() {
                         data-label="Address"
                       >
                         {customer.address ?? '—'}
+                      </td>
+                    ) : null}
+                    {showLoyalty ? (
+                      <td className="customer-loyalty-earned" data-label="Earned points">
+                        {customer.loyaltyEarnedNet}
+                      </td>
+                    ) : null}
+                    {showLoyalty ? (
+                      <td className="customer-loyalty-balance" data-label="Balance points">
+                        {customer.loyaltyPoints}
                       </td>
                     ) : null}
                     {showActions ? (

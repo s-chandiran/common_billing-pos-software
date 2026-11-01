@@ -2,11 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { formatPaise } from '@retail-pos/shared-utils';
 import {
   listPurchaseInvoices,
+  fetchPurchaseSampleBlob,
   uploadPurchaseInvoice,
   type PurchaseInvoiceSummary,
   type PurchaseInvoiceView,
+  type PurchaseSampleFormat,
 } from '../../api/pos-api.js';
 import { ApiError } from '../../api/client.js';
+import { downloadBlob } from '../../lib/print.js';
 import { getAccessToken } from '../../lib/session.js';
 import { IconEye } from '../../components/ActionIcons.js';
 import { TooltipButton } from '../../components/TooltipButton.js';
@@ -95,11 +98,21 @@ export function PurchaseImportPage({ onReviewPending, onOpenSaved }: PurchaseImp
 
   function onFile(file: File | undefined) {
     if (!file) return;
-    if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
-      setError('Choose a PDF invoice');
+    if (!/\.(pdf|csv|xlsx)$/i.test(file.name)) {
+      setError('Choose a PDF, CSV or Excel (.xlsx) invoice');
       return;
     }
     void upload(file);
+  }
+
+  async function downloadSample(format: PurchaseSampleFormat) {
+    if (!token) return;
+    setError(null);
+    try {
+      downloadBlob(await fetchPurchaseSampleBlob(token, format), `sample-purchase-invoice.${format}`);
+    } catch (err) {
+      setError(err instanceof ApiError || err instanceof Error ? err.message : 'Could not download the sample');
+    }
   }
 
   const hasFilters = Boolean(search.trim() || from || to || statusFilter);
@@ -136,13 +149,44 @@ export function PurchaseImportPage({ onReviewPending, onOpenSaved }: PurchaseImp
       <div className="dashboard-header">
         <div>
           <h2>Purchase</h2>
-          <p className="muted">Import a supplier invoice PDF, review it, then confirm. Nothing is saved until you confirm.</p>
+          <p className="muted">
+            Import a supplier invoice (PDF, CSV or Excel), review it, then confirm. Nothing is saved until you confirm.
+          </p>
+          <div className="sample-files">
+            <span className="sample-files-label">Sample files:</span>
+            {(['pdf', 'csv', 'xlsx'] as const).map((format) => (
+              <button
+                key={format}
+                type="button"
+                className="sample-file-btn"
+                title={`Download a sample ${format === 'xlsx' ? 'Excel' : format.toUpperCase()} invoice`}
+                onClick={() => void downloadSample(format)}
+              >
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M12 4v12" />
+                  <path d="m7 11 5 5 5-5" />
+                  <path d="M5 20h14" />
+                </svg>
+                {format === 'xlsx' ? 'Excel' : format.toUpperCase()}
+              </button>
+            ))}
+          </div>
         </div>
         <div className="header-actions">
           <input
             ref={fileInputRef}
             type="file"
-            accept="application/pdf,.pdf"
+            accept=".pdf,.csv,.xlsx,application/pdf,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             hidden
             disabled={uploading}
             onChange={(event) => {
@@ -153,7 +197,7 @@ export function PurchaseImportPage({ onReviewPending, onOpenSaved }: PurchaseImp
           <button
             type="button"
             disabled={uploading}
-            title="PDF only, up to 10 MB. Scanned photos can't be read."
+            title="PDF, CSV or Excel (.xlsx), up to 10 MB. Scanned photos can't be read."
             onClick={() => fileInputRef.current?.click()}
           >
             <svg
@@ -172,7 +216,7 @@ export function PurchaseImportPage({ onReviewPending, onOpenSaved }: PurchaseImp
               <path d="m7 9 5-5 5 5" />
               <path d="M5 20h14" />
             </svg>
-            {uploading ? 'Reading invoice…' : 'Scan purchase invoice (PDF)'}
+            {uploading ? 'Reading invoice…' : 'Import purchase invoice (PDF / CSV / Excel)'}
           </button>
         </div>
       </div>

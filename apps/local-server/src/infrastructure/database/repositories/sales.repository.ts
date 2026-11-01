@@ -5,6 +5,9 @@ import {
   formatInvoiceNumber,
   formatReturnNumber,
   formatVoidNumber,
+  earnedPointsToReverse,
+  loyaltyDiscountFor,
+  loyaltyPointsEarned,
   type CreateSaleRequest,
   type FefoAllocator,
   type FefoBatch,
@@ -22,6 +25,7 @@ import {
 import { isDuplicateKeyError, runInTransaction, type DbClient } from '../connection.js';
 import { recordStockMovement } from '../stock-movement.js';
 import { writeAuditLog } from '../audit-log.js';
+import { recordLoyaltyEntry } from '../loyalty-ledger.js';
 import { enqueue as enqueueNotification } from './outbox.repository.js';
 import { normalizePhone } from '../../notifications/phone.js';
 import type mysql from 'mysql2/promise';
@@ -141,9 +145,29 @@ export class SqliteSalesRepository implements SalesRepository {
       // soft-deleted id must fail the sale, never link it to another pharmacy's record.
       // Row-locked here (not just read) because spending store credit below reads and
       // decrements this same row later in the same transaction.
+      // The loyalty discount is derived here, under the same row lock, from the shop's own
+      // point value — a body value is never trusted (docs/domain/customer-loyalty.md).
+      const loyaltyShop = await tx.get<{
+        loyalty_enabled: number;
+        loyalty_points_per_100: number;
+        loyalty_point_value_paise: number;
+      }>(
+        'SELECT loyalty_enabled, loyalty_points_per_100, loyalty_point_value_paise FROM shops WHERE id = ?',
+        request.shopId,
+      );
+      const loyaltyEnabled = Number(loyaltyShop?.loyalty_enabled ?? 0) === 1;
+      const pointsPer100 = Number(loyaltyShop?.loyalty_points_per_100 ?? 0);
+      const pointValuePaise = Number(loyaltyShop?.loyalty_point_value_paise ?? 0);
+      const pointsToRedeem = request.loyaltyPointsRedeemed ?? 0;
+      let loyaltyDiscountPaise = 0;
+
       if (request.customerId) {
-        const customer = await tx.get<{ id: string; credit_balance_paise: number | string }>(
-          'SELECT id, credit_balance_paise FROM customers WHERE shop_id = ? AND id = ? AND is_active = 1 FOR UPDATE',
+        const customer = await tx.get<{
+          id: string;
+          credit_balance_paise: number | string;
+          loyalty_points: number | string;
+        }>(
+          'SELECT id, credit_balance_paise, loyalty_points FROM customers WHERE shop_id = ? AND id = ? AND is_active = 1 FOR UPDATE',
           request.shopId,
           request.customerId,
         );
@@ -153,12 +177,24 @@ export class SqliteSalesRepository implements SalesRepository {
         if (storeCreditAppliedPaise > 0 && Number(customer.credit_balance_paise) < storeCreditAppliedPaise) {
           throw new DomainError('VALIDATION_ERROR', 'Store credit applied exceeds the customer\'s balance');
         }
+
+        if (pointsToRedeem > 0) {
+          if (!loyaltyEnabled || pointValuePaise <= 0) {
+            throw new DomainError('VALIDATION_ERROR', 'The loyalty programme is not enabled for this shop');
+          }
+          if (pointsToRedeem > Number(customer.loyalty_points)) {
+            throw new DomainError('VALIDATION_ERROR', 'Loyalty points redeemed exceed the customer\'s balance');
+          }
+          loyaltyDiscountPaise = loyaltyDiscountFor(pointsToRedeem, pointValuePaise);
+        }
+      } else if (pointsToRedeem > 0) {
+        throw new DomainError('VALIDATION_ERROR', 'Redeeming loyalty points requires a customer');
       }
 
       {
         const context = await this.loadBuildContext(tx, request, createdAt);
         const commit = buildSaleCommit(
-          request,
+          { ...request, loyaltyPointsRedeemed: pointsToRedeem, loyaltyDiscountPaise },
           context,
           allocateFefo,
           {
@@ -178,14 +214,21 @@ export class SqliteSalesRepository implements SalesRepository {
           sequenceNumber,
         );
 
+        // Earned on what the customer actually settled after redeeming points, as in NodeDR POS.
+        // Walk-ins (no customer) and shops with the programme off earn nothing.
+        const loyaltyPointsEarnedNow =
+          loyaltyEnabled && commit.customerId
+            ? loyaltyPointsEarned(commit.totalPaise - commit.loyaltyDiscountPaise, pointsPer100)
+            : 0;
+
         await tx.run(
           `INSERT INTO sales (
             id, shop_id, terminal_id, client_transaction_id, invoice_number, status,
             subtotal_paise, tax_paise, discount_paise, total_paise, mrp_total_paise,
-            store_credit_applied_paise,
+            store_credit_applied_paise, loyalty_points_redeemed, loyalty_discount_paise, loyalty_points_earned,
             customer_id, notes, doctor_name, patient_name, patient_age, patient_address, patient_phone,
             user_id, created_at
-          ) VALUES (?, ?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           commit.saleId,
           commit.shopId,
           commit.terminalId,
@@ -197,6 +240,9 @@ export class SqliteSalesRepository implements SalesRepository {
           commit.totalPaise,
           commit.mrpTotalPaise ?? 0,
           commit.storeCreditAppliedPaise ?? 0,
+          commit.loyaltyPointsRedeemed,
+          commit.loyaltyDiscountPaise,
+          loyaltyPointsEarnedNow,
           commit.customerId ?? null,
           commit.notes ?? null,
           commit.doctorName ?? null,
@@ -247,6 +293,32 @@ export class SqliteSalesRepository implements SalesRepository {
             entityType: 'customer',
             entityId: commit.customerId,
             metadata: { saleId: commit.saleId, amountPaise: commit.storeCreditAppliedPaise },
+          });
+        }
+
+        // Loyalty: redeem first, then earn, both through the single balance writer so the
+        // ledger rows carry a correct running balance. The redemption was range-checked
+        // against the locked balance above, so it is never clamped.
+        if (commit.customerId && commit.loyaltyPointsRedeemed > 0) {
+          await recordLoyaltyEntry(tx, {
+            shopId: commit.shopId,
+            customerId: commit.customerId,
+            entryType: 'REDEEM',
+            pointsChange: -commit.loyaltyPointsRedeemed,
+            saleId: commit.saleId,
+            createdBy: commit.createdBy ?? null,
+            createdAt: commit.createdAt,
+          });
+        }
+        if (commit.customerId && loyaltyPointsEarnedNow > 0) {
+          await recordLoyaltyEntry(tx, {
+            shopId: commit.shopId,
+            customerId: commit.customerId,
+            entryType: 'EARN',
+            pointsChange: loyaltyPointsEarnedNow,
+            saleId: commit.saleId,
+            createdBy: commit.createdBy ?? null,
+            createdAt: commit.createdAt,
           });
         }
 
@@ -338,6 +410,9 @@ export class SqliteSalesRepository implements SalesRepository {
           totalPaise: commit.totalPaise,
           mrpTotalPaise: commit.mrpTotalPaise,
           storeCreditAppliedPaise: commit.storeCreditAppliedPaise,
+          loyaltyPointsRedeemed: commit.loyaltyPointsRedeemed,
+          loyaltyDiscountPaise: commit.loyaltyDiscountPaise,
+          loyaltyPointsEarned: loyaltyPointsEarnedNow,
           items: commit.items.map((item) => ({
             id: item.id,
             productId: item.productId,
@@ -393,8 +468,16 @@ export class SqliteSalesRepository implements SalesRepository {
       {
         // Row-lock the sale so a concurrent return/void on the same sale serializes
         // instead of racing on the returnable-quantity check below.
-        const sale = await tx.get<{ id: string; status: string; customer_id: string | null }>(
-          'SELECT id, status, customer_id FROM sales WHERE shop_id = ? AND id = ? FOR UPDATE',
+        const sale = await tx.get<{
+          id: string;
+          status: string;
+          customer_id: string | null;
+          total_paise: number | string;
+          loyalty_points_earned: number;
+          loyalty_points_redeemed: number;
+        }>(
+          `SELECT id, status, customer_id, total_paise, loyalty_points_earned, loyalty_points_redeemed
+           FROM sales WHERE shop_id = ? AND id = ? FOR UPDATE`,
           request.shopId,
           request.saleId,
         );
@@ -494,10 +577,43 @@ export class SqliteSalesRepository implements SalesRepository {
         const returnNumber = formatReturnNumber(shop.invoice_prefix, sequenceDate, sequenceNumber);
         const returnId = crypto.randomUUID();
 
+        // Computed before the INSERT so the row carries its own invalidation figure from the
+        // start — see the loyalty block below for why this must be the *intended* amount, not
+        // what the (clamped) ledger could actually apply.
+        let loyaltyPointsInvalidated = 0;
+        if (sale.customer_id && Number(sale.loyalty_points_earned) > 0) {
+          const reversedRow = await tx.get<{ reversed: number | string }>(
+            `SELECT COALESCE(SUM(-points_change), 0) AS reversed FROM customer_loyalty_ledger
+             WHERE shop_id = ? AND sale_id = ? AND entry_type = 'EARN_REVERSAL'`,
+            request.shopId,
+            request.saleId,
+          );
+          loyaltyPointsInvalidated = earnedPointsToReverse({
+            pointsEarned: Number(sale.loyalty_points_earned),
+            // alreadyReversed also wants the true invalidated total, not the clamped ledger sum,
+            // so a prior partial return under the same clamp doesn't let this one over-invalidate.
+            // SUM(sale_returns.loyalty_points_invalidated) for this sale reflects that; the
+            // ledger sum above is kept only as what actually landed on the balance.
+            alreadyReversed: await (async () => {
+              const row = await tx.get<{ invalidated: number | string }>(
+                `SELECT COALESCE(SUM(loyalty_points_invalidated), 0) AS invalidated FROM sale_returns
+                 WHERE shop_id = ? AND sale_id = ?`,
+                request.shopId,
+                request.saleId,
+              );
+              return Number(row?.invalidated ?? 0);
+            })(),
+            saleTotalPaise: Number(sale.total_paise),
+            refundPaise: commit.totalRefundPaise,
+            isFinalReturn: commit.isFullReturn,
+          });
+        }
+
         await tx.run(
           `INSERT INTO sale_returns (
-            id, shop_id, sale_id, return_number, reason, total_refund_paise, refund_method, created_by, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, shop_id, sale_id, return_number, reason, total_refund_paise, refund_method,
+            loyalty_points_invalidated, created_by, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           returnId,
           request.shopId,
           request.saleId,
@@ -505,6 +621,7 @@ export class SqliteSalesRepository implements SalesRepository {
           request.reason,
           commit.totalRefundPaise,
           request.refundMethod,
+          loyaltyPointsInvalidated,
           request.createdBy,
           createdAt,
         );
@@ -582,6 +699,39 @@ export class SqliteSalesRepository implements SalesRepository {
           });
         }
 
+        // Loyalty follows the sale: take back the points this refund no longer justifies (already
+        // computed above as loyaltyPointsInvalidated, and stored on the row regardless of what the
+        // balance can absorb), and on a full return also give back any points the customer
+        // redeemed on the bill. A partial return reverses only a proportional share and restores
+        // nothing — the redeemed value stays spent against the units the customer kept.
+        // recordLoyaltyEntry() clamps the actual balance change at 0; it may apply less than
+        // loyaltyPointsInvalidated when the customer already spent those points elsewhere — that
+        // is expected and is exactly why the full amount lives on sale_returns, not just here.
+        if (loyaltyPointsInvalidated > 0) {
+          await recordLoyaltyEntry(tx, {
+            shopId: request.shopId,
+            customerId: sale.customer_id!,
+            entryType: 'EARN_REVERSAL',
+            pointsChange: -loyaltyPointsInvalidated,
+            saleId: request.saleId,
+            saleReturnId: returnId,
+            createdBy: request.createdBy,
+            createdAt,
+          });
+        }
+        if (sale.customer_id && commit.isFullReturn && Number(sale.loyalty_points_redeemed) > 0) {
+          await recordLoyaltyEntry(tx, {
+            shopId: request.shopId,
+            customerId: sale.customer_id,
+            entryType: 'REDEEM_RESTORE',
+            pointsChange: Number(sale.loyalty_points_redeemed),
+            saleId: request.saleId,
+            saleReturnId: returnId,
+            createdBy: request.createdBy,
+            createdAt,
+          });
+        }
+
         const result: ReturnSaleResult = {
           id: returnId,
           returnNumber,
@@ -608,8 +758,15 @@ export class SqliteSalesRepository implements SalesRepository {
       if (idempotent) return idempotent;
 
       {
-        const sale = await tx.get<{ id: string; status: string }>(
-          'SELECT id, status FROM sales WHERE shop_id = ? AND id = ? FOR UPDATE',
+        const sale = await tx.get<{
+          id: string;
+          status: string;
+          customer_id: string | null;
+          loyalty_points_earned: number;
+          loyalty_points_redeemed: number;
+        }>(
+          `SELECT id, status, customer_id, loyalty_points_earned, loyalty_points_redeemed
+           FROM sales WHERE shop_id = ? AND id = ? FOR UPDATE`,
           request.shopId,
           request.saleId,
         );
@@ -653,15 +810,20 @@ export class SqliteSalesRepository implements SalesRepository {
         const voidNumber = formatVoidNumber(shop.invoice_prefix, sequenceDate, sequenceNumber);
         const voidId = crypto.randomUUID();
 
+        // A void is refused once any return exists (checked above), so this is always the sale's
+        // full earned amount — no partial-reversal arithmetic needed, unlike a return.
+        const loyaltyPointsInvalidated = Number(sale.loyalty_points_earned);
+
         await tx.run(
           `INSERT INTO sale_voids (
-            id, shop_id, sale_id, void_number, reason, created_by, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            id, shop_id, sale_id, void_number, reason, loyalty_points_invalidated, created_by, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
           voidId,
           request.shopId,
           request.saleId,
           voidNumber,
           request.reason,
+          loyaltyPointsInvalidated,
           request.createdBy,
           createdAt,
         );
@@ -689,6 +851,35 @@ export class SqliteSalesRepository implements SalesRepository {
           request.saleId,
           request.shopId,
         );
+
+        // A void undoes the whole bill (a void is refused once any return exists, so nothing was
+        // reversed before): take back everything it earned, give back everything it redeemed.
+        // recordLoyaltyEntry() clamps the actual balance change at 0 if those points were already
+        // spent — loyaltyPointsInvalidated (stored on the row above) stays the full amount either way.
+        if (sale.customer_id && loyaltyPointsInvalidated > 0) {
+          await recordLoyaltyEntry(tx, {
+            shopId: request.shopId,
+            customerId: sale.customer_id,
+            entryType: 'EARN_REVERSAL',
+            pointsChange: -loyaltyPointsInvalidated,
+            saleId: request.saleId,
+            saleVoidId: voidId,
+            createdBy: request.createdBy,
+            createdAt,
+          });
+        }
+        if (sale.customer_id && Number(sale.loyalty_points_redeemed) > 0) {
+          await recordLoyaltyEntry(tx, {
+            shopId: request.shopId,
+            customerId: sale.customer_id,
+            entryType: 'REDEEM_RESTORE',
+            pointsChange: Number(sale.loyalty_points_redeemed),
+            saleId: request.saleId,
+            saleVoidId: voidId,
+            createdBy: request.createdBy,
+            createdAt,
+          });
+        }
 
         const result: VoidSaleResult = {
           id: voidId,

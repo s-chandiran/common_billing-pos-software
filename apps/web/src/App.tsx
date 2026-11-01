@@ -1,6 +1,9 @@
 import { useEffect, useState } from 'react';
 import { getSettings } from './api/pos-api.js';
-import { getAccessToken, userHasPermission } from './lib/session.js';
+import { clearSession, getAccessToken, getRenewalToken, userHasPermission } from './lib/session.js';
+import { RenewalOnlyScreen } from './pages/RenewalOnlyScreen.js';
+import { ExpiryBanner } from './components/ExpiryBanner.js';
+import type { SettingsTab } from './pages/ShopSettingsPage.js';
 import { SESSION_EXPIRED_EVENT } from './lib/auth-refresh.js';
 import { LoginPage } from './pages/LoginPage.js';
 import { SignupPage } from './pages/SignupPage.js';
@@ -38,6 +41,7 @@ function matchPhoneScanRoute(): { sessionId: string; scanToken: string } | null 
 export function App() {
   const phoneScanRoute = matchPhoneScanRoute();
   const [authed, setAuthed] = useState(() => Boolean(getAccessToken()));
+  const [renewalOnly, setRenewalOnly] = useState(() => !getAccessToken() && Boolean(getRenewalToken()));
   const [showSignup, setShowSignup] = useState(false);
   const [view, setView] = useState<AppView>(() => defaultView());
   const [pendingImport, setPendingImport] = useState<{ file: File; view: PurchaseInvoiceView } | null>(null);
@@ -45,6 +49,7 @@ export function App() {
   const [shopName, setShopName] = useState<string | null>(null);
   const [licenseWarning, setLicenseWarning] = useState<{ daysRemaining: number; message: string } | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('info');
 
   // A session that can no longer be refreshed must land on Login, not leave the
   // operator on a signed-in-looking shell where every screen shows a bare
@@ -78,6 +83,17 @@ export function App() {
     return <PhoneScanPage sessionId={phoneScanRoute.sessionId} scanToken={phoneScanRoute.scanToken} />;
   }
 
+  if (renewalOnly) {
+    return (
+      <RenewalOnlyScreen
+        onSignOut={() => {
+          clearSession();
+          setRenewalOnly(false);
+        }}
+      />
+    );
+  }
+
   if (!authed) {
     if (showSignup) {
       return (
@@ -96,6 +112,7 @@ export function App() {
     return (
       <LoginPage
         sessionExpired={sessionExpired}
+        onRenewalOnly={() => setRenewalOnly(true)}
         onLoggedIn={(warning) => {
           setSessionExpired(false);
           setAuthed(true);
@@ -127,6 +144,12 @@ export function App() {
       }}
       shopName={shopName}
     >
+      <ExpiryBanner
+        onRenew={() => {
+          setSettingsTab('subscription');
+          openScreen('settings');
+        }}
+      />
       {licenseWarning ? (
         <div
           style={{
@@ -176,7 +199,12 @@ export function App() {
       {view === 'gst-summary' ? <GstSummaryPage /> : null}
       {view === 'reports' ? <ReportsPage /> : null}
       {view === 'settings' ? (
-        <ShopSettingsPage onBack={() => openScreen('dashboard')} onSaved={setShopName} />
+        <ShopSettingsPage
+          key={settingsTab}
+          initialTab={settingsTab}
+          onBack={() => openScreen('dashboard')}
+          onSaved={setShopName}
+        />
       ) : null}
     </AppShell>
   );

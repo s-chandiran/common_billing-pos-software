@@ -1,16 +1,18 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { AdminLoginPage } from './pages/AdminLoginPage.js';
 import { TenantListPage } from './pages/TenantListPage.js';
 import { CreateTenantPage } from './pages/CreateTenantPage.js';
 import { TenantDetailPage } from './pages/TenantDetailPage.js';
 import { RenewLicensePage } from './pages/RenewLicensePage.js';
 import { NotificationsPage } from './pages/NotificationsPage.js';
+import { RenewalRequestsPage } from './pages/RenewalRequestsPage.js';
+import { listRenewalRequests } from './api/admin-api.js';
 import { clearAdminSession, getAdminToken, getAdminUser, hasTenantManagePermission } from './lib/admin-session.js';
 
-type AdminView = 'tenants' | 'create-tenant' | 'notifications' | { tenantDetail: string } | { renewLicense: string };
+type AdminView = 'tenants' | 'create-tenant' | 'notifications' | 'renewals' | { tenantDetail: string } | { renewLicense: string };
 
 function isTenantsView(view: AdminView): boolean {
-  return view !== 'notifications';
+  return view !== 'notifications' && view !== 'renewals';
 }
 
 function navButtonStyle(active: boolean) {
@@ -28,6 +30,16 @@ function navButtonStyle(active: boolean) {
 export function AdminApp() {
   const [authed, setAuthed] = useState(() => Boolean(getAdminToken()));
   const [view, setView] = useState<AdminView>('tenants');
+  const [pendingRenewals, setPendingRenewals] = useState(0);
+  const handlePendingChanged = useCallback((n: number) => setPendingRenewals(n), []);
+
+  useEffect(() => {
+    const token = getAdminToken();
+    if (!authed || !token) return;
+    listRenewalRequests(token, 'PENDING')
+      .then((r) => setPendingRenewals(r.pendingCount))
+      .catch(() => undefined);
+  }, [authed]);
 
   if (!authed) {
     return <AdminLoginPage onLoggedIn={() => setAuthed(true)} />;
@@ -61,6 +73,9 @@ export function AdminApp() {
             <button type="button" onClick={() => setView('tenants')} style={navButtonStyle(isTenantsView(view))}>
               Tenants
             </button>
+            <button type="button" onClick={() => setView('renewals')} style={navButtonStyle(view === 'renewals')}>
+              Renewals{pendingRenewals > 0 ? ` (${pendingRenewals})` : ''}
+            </button>
             <button type="button" onClick={() => setView('notifications')} style={navButtonStyle(view === 'notifications')}>
               Notifications
             </button>
@@ -88,6 +103,13 @@ export function AdminApp() {
       ) : null}
 
       {view === 'notifications' ? <NotificationsPage /> : null}
+
+      {view === 'renewals' ? (
+        <RenewalRequestsPage
+          onChanged={handlePendingChanged}
+          onOpenTenant={(tenantId) => setView({ tenantDetail: tenantId })}
+        />
+      ) : null}
 
       {view === 'create-tenant' ? (
         <CreateTenantPage

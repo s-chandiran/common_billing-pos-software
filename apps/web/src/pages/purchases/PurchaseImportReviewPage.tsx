@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { formatPaise } from '@retail-pos/shared-utils';
+import { formatPaise, missingRequiredFields } from '@retail-pos/shared-utils';
 import {
   confirmPurchaseInvoice,
   confirmUploadedPurchase,
@@ -80,6 +80,8 @@ type OptionalColumn =
   | 'purchaseTotal'
   | 'salesTotal'
   | 'profit'
+  | 'gstPercent'
+  | 'gstAmount'
   | 'cgstPercent'
   | 'sgstPercent'
   | 'cgstAmount'
@@ -104,6 +106,8 @@ const OPTIONAL_COLUMNS: Array<{ key: OptionalColumn; label: string }> = [
   { key: 'baseUnit', label: 'Base Unit' },
   { key: 'amount', label: 'Amount' },
   { key: 'taxableAmount', label: 'Taxable Amount' },
+  { key: 'gstPercent', label: 'GST %' },
+  { key: 'gstAmount', label: 'GST Amt' },
   { key: 'cgstPercent', label: 'CGST %' },
   { key: 'sgstPercent', label: 'SGST %' },
   { key: 'cgstAmount', label: 'CGST Amt' },
@@ -141,16 +145,20 @@ const OPTIONAL_COLUMNS: Array<{ key: OptionalColumn; label: string }> = [
 // reference vendor-invoice layout the user circled; Sale Rate and Sales total also moved earlier
 // in column order, from the very end to right after Quantity (see OPTIONAL_COLUMNS comment and
 // the <thead>/ReviewRow/<tfoot> column order below). Bumped each time so a value saved under the
-// old default doesn't mask the new one for existing users.
-const COLUMNS_STORAGE_KEY = 'pos.purchaseReview.columns.v6';
+// old default doesn't mask the new one for existing users. v7: one combined GST % / GST Amt pair
+// (CGST + SGST + IGST, whichever the row carries) replaces the default-visible IGST % / IGST Amt;
+// the separate CGST/SGST/IGST columns stay available but default hidden. Tax Type is default-visible
+// so a single-rate invoice can be flipped from in-state to IGST.
+const COLUMNS_STORAGE_KEY = 'pos.purchaseReview.columns.v7';
 const DEFAULT_VISIBLE_COLUMNS: OptionalColumn[] = [
   'hsnCode',
   'batchNo',
   'expDate',
   'amount',
   'taxableAmount',
-  'igstPercent',
-  'igstAmount',
+  'gstPercent',
+  'gstAmount',
+  'taxType',
   'purchaseTotal',
   'salesTotal',
 ];
@@ -309,7 +317,9 @@ function blankManualItem(nextSno: number): PurchaseInvoiceItemView {
     totalPaise: 0,
     productId: null,
     matchStatus: 'NEW',
-    parseStatus: 'OK',
+    // A typed row starts in review so its GST rate has to be entered or consciously accepted
+    // (a blank rate and an explicit 0% are both 0 once stored); Accept needs HSN, batch and expiry.
+    parseStatus: 'REVIEW_REQUIRED',
     freeQty: null,
     scheme: null,
     schemePercent: null,
@@ -332,9 +342,14 @@ function blankManualItem(nextSno: number): PurchaseInvoiceItemView {
   };
 }
 
+function hasHsn(item: PurchaseInvoiceItemView): boolean {
+  return !missingRequiredFields(item).includes('hsnCode');
+}
+
 function rowReady(item: PurchaseInvoiceItemView): boolean {
   return (
     item.parseStatus === 'OK' &&
+    hasHsn(item) &&
     Boolean(item.purchaseUnit) &&
     Boolean(item.baseUnit) &&
     (item.packSize ?? 0) > 0 &&
@@ -988,7 +1003,7 @@ export function PurchaseImportReviewPage({
 
       <div className="muted review-help">
         <p>
-          Review the details extracted from your PDF. Click the pencil icon to edit a row.
+          Review the details read from your invoice. Click the pencil icon to edit a row.
         </p>
         {pending ? (
           <>
@@ -1112,6 +1127,8 @@ export function PurchaseImportReviewPage({
                 {visibleColumns.baseUnit ? <th>Base Unit</th> : null}
                 {visibleColumns.amount ? <th>Amount</th> : null}
                 {visibleColumns.taxableAmount ? <th>Taxable Amount</th> : null}
+                {visibleColumns.gstPercent ? <th>GST %</th> : null}
+                {visibleColumns.gstAmount ? <th>GST Amt</th> : null}
                 {visibleColumns.cgstPercent ? <th>CGST %</th> : null}
                 {visibleColumns.sgstPercent ? <th>SGST %</th> : null}
                 {visibleColumns.cgstAmount ? <th>CGST Amt</th> : null}
@@ -1188,6 +1205,10 @@ export function PurchaseImportReviewPage({
                 {visibleColumns.baseUnit ? <td /> : null}
                 {visibleColumns.amount ? <td>{rupees(totals.amountPaise)}</td> : null}
                 {visibleColumns.taxableAmount ? <td>{rupees(totals.taxablePaise)}</td> : null}
+                {visibleColumns.gstPercent ? <td /> : null}
+                {visibleColumns.gstAmount ? (
+                  <td>{rupees(totals.cgstPaise + totals.sgstPaise + totals.igstPaise)}</td>
+                ) : null}
                 {visibleColumns.cgstPercent ? <td /> : null}
                 {visibleColumns.sgstPercent ? <td /> : null}
                 {visibleColumns.cgstAmount ? <td>{rupees(totals.cgstPaise)}</td> : null}
@@ -1585,11 +1606,13 @@ function ReviewRow({
               value={item.hsnCode ?? ''}
               disabled={disabled}
               aria-label="HSN code"
+              aria-invalid={invalid('hsnCode')}
               onChange={(e) => onEditField({ hsnCode: e.target.value })}
             />
           ) : (
-            (item.hsnCode ?? '—')
+            (item.hsnCode || '—')
           )}
+          {fieldHint('hsnCode')}
         </td>
       ) : null}
       <td
@@ -1968,6 +1991,33 @@ function ReviewRow({
       ) : null}
       {visibleColumns.amount ? <td data-label="Amount">{rupees(item.amountPaise)}</td> : null}
       {visibleColumns.taxableAmount ? <td data-label="Taxable Amount">{rupees(item.taxablePaise)}</td> : null}
+      {visibleColumns.gstPercent ? (
+        <td data-label="GST %">
+          {editing ? (
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              value={item.cgstPercent + item.sgstPercent + item.igstPercent}
+              disabled={disabled}
+              aria-label="GST %"
+              onChange={(e) => {
+                const total = Number(e.target.value) || 0;
+                onEditField(
+                  taxType === 'IGST'
+                    ? { igstPercent: total }
+                    : { cgstPercent: total / 2, sgstPercent: total / 2 },
+                );
+              }}
+            />
+          ) : (
+            item.cgstPercent + item.sgstPercent + item.igstPercent
+          )}
+        </td>
+      ) : null}
+      {visibleColumns.gstAmount ? (
+        <td data-label="GST Amt">{rupees(item.cgstPaise + item.sgstPaise + item.igstPaise)}</td>
+      ) : null}
       {visibleColumns.cgstPercent ? (
         <td data-label="CGST %">
           {taxType === 'IGST' ? (
@@ -2098,7 +2148,7 @@ function ReviewRow({
             <label className="accept-parse">
               <input
                 type="checkbox"
-                disabled={disabled || !isUsableBatch(item.batchNo) || !isUsableExpiry(item.expDate)}
+                disabled={disabled || !hasHsn(item) || !isUsableBatch(item.batchNo) || !isUsableExpiry(item.expDate)}
                 checked={false}
                 onChange={onAcceptParse}
               />

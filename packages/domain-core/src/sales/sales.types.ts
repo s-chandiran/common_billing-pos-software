@@ -51,6 +51,14 @@ export interface CreateSaleRequest {
   /** Pure payment-method substitute, validated against `payments` + this = total. Requires
    *  `customerId`. See docs/domain/customer-store-credit.md. */
   storeCreditAppliedPaise?: Paise;
+  /** Points the customer chose to redeem. The repository turns this into `loyaltyDiscountPaise`
+   *  from the shop's point value under the customer row lock; requires `customerId`.
+   *  See docs/domain/customer-loyalty.md. */
+  loyaltyPointsRedeemed?: number;
+  /** Server-derived (never read from the request body): `loyaltyPointsRedeemed` × the shop's
+   *  point value. A payment-method substitute like store credit — validated as
+   *  `payments + storeCredit + this = total`. */
+  loyaltyDiscountPaise?: Paise;
   customerId?: string | null;
   notes?: string | null;
   doctorName?: string | null;
@@ -130,6 +138,8 @@ export interface SaleCommitPayload {
   totalPaise: Paise;
   mrpTotalPaise: Paise;
   storeCreditAppliedPaise: Paise;
+  loyaltyPointsRedeemed: number;
+  loyaltyDiscountPaise: Paise;
   items: SaleCommitItem[];
   payments: SalePaymentRequest[];
   movements: SaleCommitMovement[];
@@ -144,6 +154,9 @@ export interface SaleResult {
   totalPaise: Paise;
   mrpTotalPaise: Paise;
   storeCreditAppliedPaise: Paise;
+  loyaltyPointsRedeemed: number;
+  loyaltyDiscountPaise: Paise;
+  loyaltyPointsEarned: number;
   items: Array<{
     id: string;
     productId: string;

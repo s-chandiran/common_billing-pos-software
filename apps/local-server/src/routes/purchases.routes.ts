@@ -6,6 +6,12 @@ import { isSessionRevoked } from '../infrastructure/database/repositories/auth.r
 import { PurchasesRepository } from '../infrastructure/database/repositories/purchases.repository.js';
 import { SqlTenantRepository } from '../infrastructure/database/repositories/tenant.repository.js';
 import { PurchasesService } from '../application/purchases.service.js';
+import {
+  buildSample,
+  SAMPLE_CONTENT_TYPES,
+  SAMPLE_FORMATS,
+  type SampleFormat,
+} from '../infrastructure/invoice-file/invoice-samples.js';
 import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
 import { AppError } from '../shared/errors/app-error.js';
 import {
@@ -61,14 +67,14 @@ export async function registerPurchasesRoutes(
     async (request, reply) => {
       const file = await request.file();
       if (!file) {
-        throw AppError.validation('PDF file is required (multipart field "file")');
+        throw AppError.validation('Invoice file is required (multipart field "file")');
       }
 
       let buffer: Buffer;
       try {
         buffer = await file.toBuffer();
       } catch {
-        throw AppError.validation('PDF must be 10MB or smaller');
+        throw AppError.validation('The file must be 10MB or smaller');
       }
 
       try {
@@ -82,6 +88,24 @@ export async function registerPurchasesRoutes(
       } catch (err) {
         mapDomainError(err);
       }
+    },
+  );
+
+  app.get(
+    '/v1/purchases/import/samples/:format',
+    { preHandler: [...protectedPreHandlers, authorize('purchases.create')] },
+    async (request, reply) => {
+      const { format } = request.params as { format: string };
+      if (!(SAMPLE_FORMATS as string[]).includes(format)) {
+        throw AppError.notFound('Sample not found');
+      }
+      const sampleFormat = format as SampleFormat;
+      const file = await buildSample(sampleFormat);
+      reply
+        .header('Content-Type', SAMPLE_CONTENT_TYPES[sampleFormat])
+        .header('Content-Disposition', `attachment; filename="sample-purchase-invoice.${sampleFormat}"`)
+        .header('Cache-Control', 'no-store')
+        .send(file);
     },
   );
 
@@ -183,7 +207,7 @@ async function readConfirmUpload(request: FastifyRequest): Promise<{
       try {
         buffer = await part.toBuffer();
       } catch {
-        throw AppError.validation('PDF must be 10MB or smaller');
+        throw AppError.validation('The file must be 10MB or smaller');
       }
       fileName = part.filename;
       mimeType = part.mimetype;
@@ -193,7 +217,7 @@ async function readConfirmUpload(request: FastifyRequest): Promise<{
   }
 
   if (!buffer) {
-    throw AppError.validation('PDF file is required (multipart field "file")');
+    throw AppError.validation('Invoice file is required (multipart field "file")');
   }
   if (!payloadRaw) {
     throw AppError.validation('Reviewed invoice is required (multipart field "payload")');

@@ -1048,3 +1048,26 @@ Foreign key violation rejected · negative stock rejected (`CHECK`) · duplicate
 - Secrets are encrypted by `infrastructure/security/secret-box.ts` (AES-256-GCM) with the master key `SETTINGS_ENCRYPTION_KEY` from the **server environment - never in the database**. The AAD is `platform:notification-credentials:<provider>.<key>`, so a ciphertext copied into another row fails to decrypt. A copy of this table alone does not reveal a credential.
 - No `shop_id`/`tenant_id` (platform-wide). Nothing is seeded; with no rows the platform uses the `SMTP_*` / `WA_PLATFORM_*` environment. Legal `(provider, key)` pairs are enforced in `application/platform-notification-credentials.service.ts`, not by the schema.
 - Saved details win only when **every required field** is present; otherwise the environment is used.
+
+## Customer loyalty points (migrations 055–058)
+
+- `055` `shops`: `loyalty_enabled TINYINT(1)`, `loyalty_points_per_100 INT`, `loyalty_point_value_paise INT` (all default 0 / off).
+- `056` `customers.loyalty_points INT NOT NULL DEFAULT 0 CHECK (>= 0)`.
+- `057` `sales`: `loyalty_points_redeemed INT`, `loyalty_discount_paise BIGINT`, `loyalty_points_earned INT` (default 0).
+- `058` `customer_loyalty_ledger` (`id, shop_id, customer_id, entry_type EARN|REDEEM|EARN_REVERSAL|REDEEM_RESTORE, points_change` signed, `balance_after, sale_id, sale_return_id, sale_void_id, created_by, created_at`), indexed by `(customer_id, created_at)`, `shop_id`, `sale_id`. Append-only; written only by `recordLoyaltyEntry()`.
+- One DDL statement per file on purpose (MySQL auto-commits DDL; see the CLAUDE.md migration gotcha).
+
+## Loyalty points net-earned invalidation (migrations 059, 060)
+
+- `059` `sale_returns.loyalty_points_invalidated INT NOT NULL DEFAULT 0` and `060` the same column on `sale_voids`. Each records the **full intended** loyalty-point invalidation for that return/void — `earnedPointsToReverse()`'s result for a return, or the sale's full `loyalty_points_earned` for a void — independent of how much `recordLoyaltyEntry()` could actually apply to the (balance-floor-clamped) customer. This exists because the ledger alone undercounts: if a customer already redeemed the points a later void/return tries to take back, the ledger's `EARN_REVERSAL` row is clamped to whatever the balance had left (sometimes 0), while this column keeps the true figure.
+- `customers.repository.ts`'s `LOYALTY_EARNED_NET_SQL` computes "points earned, net of returns/voids" as `SUM(sales.loyalty_points_earned) − SUM(sale_returns.loyalty_points_invalidated) − SUM(sale_voids.loyalty_points_invalidated)`, joined through `sales.customer_id`, shop-scoped — from these transactional rows, never from summing the ledger. Floored at 0 for display in `mapCustomer()`.
+
+## Licence renewal requests (migration 061)
+
+`license_renewal_requests` — a pharmacy's UPI-paid renewal request, approved by the vendor (docs/domain/subscription-renewal.md). Columns: `tenant_id`, `shop_id`, `plan_code`, `amount_paise` (plan price snapshot), `payment_reference` (normalised upper-case), `proof_path` (slice 2), `status` (`PENDING`/`APPROVED`/`REJECTED`/`CANCELLED`), `requested_by`, `decided_by`, `decided_at`, `reject_reason`, `license_id` (set on approve). Two STORED generated columns carry the business rules as unique keys: `open_key` (= `tenant_id` while `PENDING`) gives **one pending request per tenant**; `ref_key` (= reference while `PENDING`/`APPROVED`) gives **one live request per payment reference across all tenants**. Rejected/cancelled rows release both. No foreign keys, matching the repo's other tables.
+
+## Subscription permission (migration 062)
+`062_subscription_manage_permission.sql` adds the `subscription.manage` permission and grants it to SUPER_ADMIN (idempotent `NOT EXISTS`, same shape as 038). Also added to `ALL_PERMISSIONS` in `seed.ts`.
+
+## Licence reminders (migration 063)
+`license_reminders (license_id, kind)` is unique: one row per licence and kind (`D7`, `D3`, `D1`, `EXPIRED`) actually emailed, with `sent_to`. The reminder pass inserts the row BEFORE sending (the claim) and deletes it if delivery fails, so overlapping passes cannot double-send and a failure retries. A renewal creates a new licence row, which starts a fresh set.

@@ -1,4 +1,4 @@
-import { apiRequest, apiRequestPaged, type PageMeta } from '../../api/client.js';
+import { apiRequest, apiRequestBlob, apiRequestPaged, type PageMeta } from '../../api/client.js';
 import type { LoginResult, TerminalOverview, UserSeatOverview } from '../../api/pos-api.js';
 
 export interface TenantSummary {
@@ -94,6 +94,50 @@ export function renewLicense(token: string, tenantId: string, planCode: string, 
     method: 'POST',
     token,
     body: JSON.stringify({ planCode, paymentNote }),
+  });
+}
+
+export type RenewalRequestStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'CANCELLED';
+
+export interface RenewalRequest {
+  id: string;
+  tenantId: string;
+  tenantCode: string;
+  tenantName: string;
+  planCode: string;
+  amountPaise: number;
+  paymentReference: string;
+  hasProof: boolean;
+  status: RenewalRequestStatus;
+  rejectReason: string | null;
+  licenseId: string | null;
+  createdAt: string;
+  decidedAt: string | null;
+}
+
+export function listRenewalRequests(token: string, status?: RenewalRequestStatus) {
+  const query = status ? `?status=${status}` : '';
+  return apiRequest<{ items: RenewalRequest[]; pendingCount: number }>(`/v1/admin/renewal-requests${query}`, { token });
+}
+
+/** The payment screenshot, fetched with the portal's Bearer token (an <img>/<a> can't send it). */
+export function fetchRenewalProof(token: string, requestId: string) {
+  return apiRequestBlob(`/v1/admin/renewal-requests/${requestId}/proof`, token);
+}
+
+export function approveRenewalRequest(token: string, requestId: string) {
+  return apiRequest<{ tenantId: string; licenseId: string }>(`/v1/admin/renewal-requests/${requestId}/approve`, {
+    method: 'POST',
+    token,
+    body: JSON.stringify({}),
+  });
+}
+
+export function rejectRenewalRequest(token: string, requestId: string, reason: string) {
+  return apiRequest<{ id: string }>(`/v1/admin/renewal-requests/${requestId}/reject`, {
+    method: 'POST',
+    token,
+    body: JSON.stringify({ reason }),
   });
 }
 

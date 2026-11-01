@@ -1,17 +1,19 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { confirmForgotPassword, login, loginWithEmail, lookupForgotContact, sendForgotCode } from '../api/pos-api.js';
 import { ApiError } from '../api/client.js';
-import { saveSession } from '../lib/session.js';
+import { saveRenewalSession, saveSession } from '../lib/session.js';
 
 interface LoginPageProps {
   onLoggedIn: (licenseWarning?: { daysRemaining: number; message: string }) => void;
+  /** Correct credentials, expired licence: go to the renewal-only Subscription screen. */
+  onRenewalOnly: () => void;
   onSignUp: () => void;
   /** Set when the previous session ended on its own (refresh failed) rather
    *  than by the operator logging out, so the form can say why they are here. */
   sessionExpired?: boolean;
 }
 
-export function LoginPage({ onLoggedIn, onSignUp, sessionExpired = false }: LoginPageProps) {
+export function LoginPage({ onLoggedIn, onRenewalOnly, onSignUp, sessionExpired = false }: LoginPageProps) {
   // Never prefill credentials outside a dev build: these strings ship inside the
   // production bundle. The seeded `admin` account has no email, so the convenience
   // prefill lives on the legacy (Pharmacy Code + Username) form below, not here.
@@ -74,6 +76,11 @@ export function LoginPage({ onLoggedIn, onSignUp, sessionExpired = false }: Logi
   }
 
   function applyLoginResult(result: Awaited<ReturnType<typeof loginWithEmail>>) {
+    if ('renewalOnly' in result) {
+      saveRenewalSession(result.renewalToken, result.user, result.tenant);
+      onRenewalOnly();
+      return;
+    }
     saveSession(
       result.accessToken,
       result.refreshToken,

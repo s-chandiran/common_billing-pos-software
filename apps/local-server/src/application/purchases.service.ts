@@ -1,10 +1,14 @@
 import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { DomainError } from '@retail-pos/domain-core';
+import { missingRequiredFields } from '@retail-pos/shared-utils';
 import type { ConfirmPurchaseUploadInput, UpdatePurchaseInvoiceItemsInput } from '@retail-pos/shared-validation';
-import { PurchaseInvoicePdfParser } from '../infrastructure/pdf/pdf-to-text-parser.js';
+import { PurchaseInvoicePdfParser, type ParsedInvoice } from '../infrastructure/pdf/pdf-to-text-parser.js';
 import { extractPdfText } from '../infrastructure/pdf/extract-pdf-text.js';
 import { fillHeaderFromOcr } from '../infrastructure/pdf/ocr-header.js';
+import { detectInvoiceFormat } from '../infrastructure/invoice-file/detect-invoice-format.js';
+import { parseCsvInvoice } from '../infrastructure/invoice-file/csv-invoice-parser.js';
+import { parseXlsxInvoice } from '../infrastructure/invoice-file/xlsx-invoice-parser.js';
 import { PurchasesRepository } from '../infrastructure/database/repositories/purchases.repository.js';
 import { groupProductsByNormalizedName, normalizeProductName } from './purchases-matching.js';
 import type {
@@ -20,7 +24,6 @@ import type {
 
 const PLACEHOLDER_BATCH = /^unknown$/i;
 const PLACEHOLDER_EXPIRY = new Set(['1970-01-01', '0000-00-00']);
-const MAX_PDF_BYTES = 10 * 1024 * 1024;
 
 function unlinkQuietly(filePath: string): void {
   try {
@@ -74,12 +77,8 @@ export interface PurchaseInvoiceListResult {
 }
 
 function safeFileName(original: string): string {
-  const base = basename(original.replace(/\\/g, '/')) || 'invoice.pdf';
+  const base = basename(original.replace(/\\/g, '/')) || 'invoice';
   return base.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 180);
-}
-
-function isPdf(fileName: string, mimeType: string): boolean {
-  return mimeType === 'application/pdf' || fileName.toLowerCase().endsWith('.pdf');
 }
 
 /** A header value the PDF actually contained must match the review screen.
@@ -118,7 +117,7 @@ export class PurchasesService {
     mimeType: string;
     buffer: Buffer;
   }): Promise<PurchaseInvoiceView> {
-    const parsed = await this.readPdf(input);
+    const parsed = await this.readInvoiceFile(input);
     const supplierName = parsed.supplierName.trim();
     const billNo = parsed.billNo.trim();
     if (parsed.items.length === 0) {
@@ -240,21 +239,21 @@ export class PurchasesService {
     buffer: Buffer;
     body: ConfirmPurchaseUploadInput;
   }): Promise<ConfirmSummary & { importId: string }> {
-    const parsed = await this.readPdf(input);
+    const parsed = await this.readInvoiceFile(input);
     const parsedSupplier = parsed.supplierName.trim();
     const submitted = input.body.invoice;
     const supplierName = parsedSupplier || submitted.supplierName.trim();
     if (!headerAgrees(parsed.billNo, submitted.billNo)) {
-      throw new DomainError('VALIDATION_ERROR', 'This PDF is not the invoice you reviewed.');
+      throw new DomainError('VALIDATION_ERROR', 'This file is not the invoice you reviewed.');
     }
     if (!headerAgrees(parsed.billDate, submitted.billDate)) {
-      throw new DomainError('VALIDATION_ERROR', 'This PDF is not the invoice you reviewed.');
+      throw new DomainError('VALIDATION_ERROR', 'This file is not the invoice you reviewed.');
     }
     if (parsedSupplier && parsedSupplier !== submitted.supplierName.trim()) {
-      throw new DomainError('VALIDATION_ERROR', 'This PDF is not the invoice you reviewed.');
+      throw new DomainError('VALIDATION_ERROR', 'This file is not the invoice you reviewed.');
     }
     if (parsed.grandTotalPaise > 0 && parsed.grandTotalPaise !== submitted.grandTotalPaise) {
-      throw new DomainError('VALIDATION_ERROR', 'This PDF is not the invoice you reviewed.');
+      throw new DomainError('VALIDATION_ERROR', 'This file is not the invoice you reviewed.');
     }
     // Every parsed line must still be present (no silently dropped row), but extra sNo values
     // are allowed — those are manually-added lines with no PDF counterpart (migration 039).
@@ -474,16 +473,16 @@ export class PurchasesService {
     }
   }
 
-  private async readPdf(input: { fileName: string; mimeType: string; buffer: Buffer }) {
-    if (!isPdf(input.fileName, input.mimeType)) {
-      throw new DomainError('VALIDATION_ERROR', 'Only PDF invoices can be imported');
-    }
-    if (input.buffer.length === 0) {
-      throw new DomainError('VALIDATION_ERROR', 'PDF file is empty');
-    }
-    if (input.buffer.length > MAX_PDF_BYTES) {
-      throw new DomainError('VALIDATION_ERROR', 'PDF must be 10MB or smaller');
-    }
+  /** One entry point for every supported format. The bytes decide the parser, never the filename. */
+  private async readInvoiceFile(input: {
+    fileName: string;
+    mimeType: string;
+    buffer: Buffer;
+  }): Promise<ParsedInvoice> {
+    const format = detectInvoiceFormat(input.buffer);
+    if (format === 'csv') return parseCsvInvoice(input.buffer);
+    if (format === 'xlsx') return parseXlsxInvoice(input.buffer);
+
     let text: string;
     try {
       text = await extractPdfText(input.buffer);
@@ -813,6 +812,10 @@ function buildConfirmItems(items: ConfirmSource[]): ConfirmItemInput[] {
         'VALIDATION_ERROR',
         `Item ${item.sNo} still needs review. Mark it accepted after checking the values.`,
       );
+    }
+
+    if (missingRequiredFields(item).includes('hsnCode')) {
+      throw new DomainError('VALIDATION_ERROR', `Item ${item.sNo}: enter the HSN code`);
     }
 
     const stripToTablet = item.purchaseUnit === 'STRIP' && item.baseUnit === 'TABLET';

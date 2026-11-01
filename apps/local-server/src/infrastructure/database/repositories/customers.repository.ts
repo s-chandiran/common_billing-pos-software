@@ -19,9 +19,30 @@ type CustomerRow = {
   gender: GenderCode | null;
   is_active: number;
   credit_balance_paise: number | string;
+  loyalty_points: number | string;
+  loyalty_earned_net_raw: number | string;
   created_at: string;
   updated_at: string;
 };
+
+/**
+ * Points earned net of returns/voids (docs/domain/customer-loyalty.md), appended to every
+ * customer SELECT alongside the plain `c.*` columns. Computed from the transactional rows
+ * themselves — `sales.loyalty_points_earned` minus `sale_returns`/`sale_voids
+ * .loyalty_points_invalidated` — not from summing `customer_loyalty_ledger`, because the ledger
+ * only records what `recordLoyaltyEntry()` could apply after clamping the balance at 0: a void
+ * that invalidates points the customer already redeemed elsewhere would be undercounted by a
+ * ledger sum (see migrations 059/060). Floored at 0 for display in `mapCustomer()`, same as the
+ * balance itself, but the three-table subtraction here is what makes the *unfloored* figure
+ * correct in the first place.
+ */
+const LOYALTY_EARNED_NET_SQL = `(
+    (SELECT COALESCE(SUM(s.loyalty_points_earned), 0) FROM sales s WHERE s.customer_id = c.id AND s.shop_id = c.shop_id)
+    - (SELECT COALESCE(SUM(sr.loyalty_points_invalidated), 0) FROM sale_returns sr
+         JOIN sales s2 ON s2.id = sr.sale_id WHERE s2.customer_id = c.id AND s2.shop_id = c.shop_id)
+    - (SELECT COALESCE(SUM(sv.loyalty_points_invalidated), 0) FROM sale_voids sv
+         JOIN sales s3 ON s3.id = sv.sale_id WHERE s3.customer_id = c.id AND s3.shop_id = c.shop_id)
+  ) AS loyalty_earned_net_raw`;
 
 const DEFAULT_LIMIT = 200;
 const MAX_LIMIT = 500;
@@ -40,6 +61,9 @@ function mapCustomer(row: CustomerRow): Customer {
     // MySQL returns BIGINT as a string (see the "Testing on Windows / MySQL" gotcha) — Number()
     // it here, once, so every caller sees a real number.
     creditBalancePaise: Number(row.credit_balance_paise),
+    loyaltyPoints: Number(row.loyalty_points),
+    // Floored at 0 for display, same reasoning as the balance clamp — see LOYALTY_EARNED_NET_SQL.
+    loyaltyEarnedNet: Math.max(0, Number(row.loyalty_earned_net_raw)),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -63,8 +87,68 @@ type CreditLedgerRow = {
   created_at: string;
 };
 
+export interface LoyaltyLedgerEntry {
+  id: string;
+  entryType: 'EARN' | 'REDEEM' | 'EARN_REVERSAL' | 'REDEEM_RESTORE';
+  pointsChange: number;
+  balanceAfter: number;
+  saleId: string | null;
+  invoiceNumber: string | null;
+  createdAt: string;
+}
+
+type LoyaltyLedgerRow = {
+  id: string;
+  entry_type: LoyaltyLedgerEntry['entryType'];
+  points_change: number | string;
+  balance_after: number | string;
+  sale_id: string | null;
+  invoice_number: string | null;
+  created_at: string;
+};
+
 export class MysqlCustomersRepository implements CustomersRepository {
   constructor(private readonly db: DbClient) {}
+
+  /** Append-only loyalty-point history for one customer, newest first, with the bill number each
+   *  entry belongs to. Same calling convention as listCreditLedger. */
+  async listLoyaltyLedger(
+    shopId: string,
+    customerId: string,
+    options: { page: number; pageSize: number },
+  ): Promise<{ items: LoyaltyLedgerEntry[]; total: number }> {
+    const limit = Math.min(Math.max(options.pageSize, 1), 100);
+    const offset = (Math.max(options.page, 1) - 1) * limit;
+
+    const totalRow = await this.db.get<{ total: number | string }>(
+      'SELECT COUNT(*) AS total FROM customer_loyalty_ledger WHERE shop_id = ? AND customer_id = ?',
+      shopId,
+      customerId,
+    );
+    const rows = await this.db.all<LoyaltyLedgerRow>(
+      `SELECT l.id, l.entry_type, l.points_change, l.balance_after, l.sale_id, s.invoice_number, l.created_at
+       FROM customer_loyalty_ledger l
+       LEFT JOIN sales s ON s.id = l.sale_id AND s.shop_id = l.shop_id
+       WHERE l.shop_id = ? AND l.customer_id = ?
+       ORDER BY l.created_at DESC, l.id DESC LIMIT ? OFFSET ?`,
+      shopId,
+      customerId,
+      limit,
+      offset,
+    );
+    return {
+      items: rows.map((row) => ({
+        id: row.id,
+        entryType: row.entry_type,
+        pointsChange: Number(row.points_change),
+        balanceAfter: Number(row.balance_after),
+        saleId: row.sale_id,
+        invoiceNumber: row.invoice_number,
+        createdAt: row.created_at,
+      })),
+      total: Number(totalRow?.total ?? 0),
+    };
+  }
 
   /** Append-only store-credit history for one customer, newest first — not part of
    *  CustomersRepository's interface, called directly from the route like
@@ -127,15 +211,15 @@ export class MysqlCustomersRepository implements CustomersRepository {
 
   async listCustomers(shopId: string, options?: ListCustomersOptions): Promise<Customer[]> {
     const params: unknown[] = [shopId];
-    let sql = 'SELECT * FROM customers WHERE shop_id = ?';
+    let sql = `SELECT c.*, ${LOYALTY_EARNED_NET_SQL} FROM customers c WHERE c.shop_id = ?`;
 
     if (!options?.includeInactive) {
-      sql += ' AND is_active = 1';
+      sql += ' AND c.is_active = 1';
     }
 
     const q = options?.q?.trim();
     if (q) {
-      sql += ' AND (name LIKE ? OR phone LIKE ? OR email LIKE ?)';
+      sql += ' AND (c.name LIKE ? OR c.phone LIKE ? OR c.email LIKE ?)';
       const like = `%${q}%`;
       params.push(like, like, like);
     }
@@ -143,7 +227,7 @@ export class MysqlCustomersRepository implements CustomersRepository {
     // Bounded server-side so a large directory can never blow up the response;
     // the UI paginates within whatever comes back.
     const limit = Math.min(Math.max(options?.limit ?? DEFAULT_LIMIT, 1), MAX_LIMIT);
-    sql += ` ORDER BY name LIMIT ${limit}`;
+    sql += ` ORDER BY c.name LIMIT ${limit}`;
 
     const rows = await this.db.all<CustomerRow>(sql, ...params);
     return rows.map(mapCustomer);
@@ -151,7 +235,7 @@ export class MysqlCustomersRepository implements CustomersRepository {
 
   async findCustomer(shopId: string, id: string): Promise<Customer | null> {
     const row = await this.db.get<CustomerRow>(
-      'SELECT * FROM customers WHERE shop_id = ? AND id = ?',
+      `SELECT c.*, ${LOYALTY_EARNED_NET_SQL} FROM customers c WHERE c.shop_id = ? AND c.id = ?`,
       shopId,
       id,
     );
@@ -160,7 +244,7 @@ export class MysqlCustomersRepository implements CustomersRepository {
 
   async findCustomerByPhone(shopId: string, phone: string): Promise<Customer | null> {
     const row = await this.db.get<CustomerRow>(
-      'SELECT * FROM customers WHERE shop_id = ? AND phone = ? AND is_active = 1',
+      `SELECT c.*, ${LOYALTY_EARNED_NET_SQL} FROM customers c WHERE c.shop_id = ? AND c.phone = ? AND c.is_active = 1`,
       shopId,
       phone,
     );

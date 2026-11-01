@@ -21,6 +21,9 @@ import { registerHealthRoutes } from './routes/health.routes.js';
 import { registerPurchasesRoutes } from './routes/purchases.routes.js';
 import { registerIntegrationSettingsRoutes } from './routes/integration-settings.routes.js';
 import { registerUsersRoutes } from './routes/users.routes.js';
+import { registerSubscriptionRoutes } from './routes/subscription.routes.js';
+import { startLicenseReminderSchedule } from './application/license-reminders.service.js';
+import { createRenewalMailer } from './infrastructure/notifications/renewal-mailer.js';
 import { SqliteSalesRepository } from './infrastructure/database/repositories/sales.repository.js';
 import { loadInvoiceView } from './application/invoice-view.service.js';
 import { startBackgroundDrain } from './application/notification-dispatcher.js';
@@ -128,10 +131,14 @@ export async function buildApp() {
     platformWhatsapp: config.platformWhatsapp,
     signupVerifyPhone: config.signupVerifyPhone,
   });
-  await registerAdminRoutes(app, db, config.jwtSecret, {
-    platformMail: config.platformMail,
-    platformWhatsapp: config.platformWhatsapp,
-  });
+  await registerAdminRoutes(
+    app,
+    db,
+    config.jwtSecret,
+    { platformMail: config.platformMail, platformWhatsapp: config.platformWhatsapp },
+    config.renewalProofDir,
+  );
+  await registerSubscriptionRoutes(app, db, config.jwtSecret, config);
   await registerCatalogRoutes(app, db, config.jwtSecret, config.licenseEnforcementDisabled);
   await registerCustomersRoutes(app, db, config.jwtSecret, config.licenseEnforcementDisabled);
   await registerPurchasesRoutes(
@@ -192,6 +199,9 @@ export async function startServer() {
     loadInvoiceView: (shopId, saleId) =>
       loadInvoiceView(db.db, salesRepo, config.shopLogoDir, shopId, saleId),
   });
+  // Expiry reminders for pharmacies. Gated by the same platform email switch as signup mail, so
+  // while that is closed the pass only logs and records nothing.
+  startLicenseReminderSchedule(db.db, createRenewalMailer(db.db, config, app.log), app.log);
   // TEMP(disabled for local build): daily MD email scheduler commented out along with the
   // signup-delivery check above. Re-enable (and restore the import) before relying on it.
   // startDailyReportSchedule(db.db, app.log);

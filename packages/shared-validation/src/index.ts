@@ -168,6 +168,29 @@ export const renewLicenseSchema = z.object({
 
 export type RenewLicenseInput = z.infer<typeof renewLicenseSchema>;
 
+/** A UPI transaction reference. Normalised (trim + upper-case) by the service before it is
+ *  stored or compared, so "abc123" and "ABC123 " are the same payment. */
+export const paymentReferenceSchema = z
+  .string()
+  .trim()
+  .min(6)
+  .max(64)
+  .regex(/^[A-Za-z0-9._\/-]+$/, 'Use letters, digits and . _ / - only');
+
+/** Pharmacy asks to renew. Tenant, shop, amount and requester are never in the body. */
+export const createRenewalRequestSchema = z.object({
+  planCode: licensePlanCodeSchema,
+  paymentReference: paymentReferenceSchema,
+});
+
+export const rejectRenewalRequestSchema = z.object({
+  reason: z.string().trim().min(3).max(255),
+});
+
+export const renewalRequestListQuerySchema = z.object({
+  status: z.enum(['PENDING', 'APPROVED', 'REJECTED', 'CANCELLED']).optional(),
+});
+
 /** Adds an additional login to one of a tenant's shops, from the vendor-admin portal.
  *  roleId is required (no silent default) and further checked server-side against an
  *  explicit allow-list — see ASSIGNABLE_SHOP_ROLE_IDS in assignable-roles.ts —
@@ -224,6 +247,9 @@ export const createSaleSchema = z.object({
   /** Pure payment-method substitute — covers part of the total alongside `payments`, never
    *  reduces the taxable amount. Requires `customerId`. See docs/domain/customer-store-credit.md. */
   storeCreditAppliedPaise: paiseSchema.optional(),
+  /** Loyalty points to redeem. Only the point count travels: the rupee value is derived on the
+   *  server from the shop's point value. Requires `customerId`. docs/domain/customer-loyalty.md. */
+  loyaltyPointsRedeemed: z.number().int().nonnegative().max(1_000_000).optional(),
   notes: z.string().max(500).optional(),
   doctorName: z.string().max(200).optional().nullable(),
   patientName: z.string().max(200).optional().nullable(),
@@ -433,6 +459,16 @@ export const updateShopSettingsSchema = z.object({
   drugLicenseNumber: z.string().max(100).optional().nullable(),
   invoicePrefix: z.string().min(1).max(20).optional(),
   receiptHeader: receiptHeaderConfigSchema.optional(),
+  /** Loyalty programme (docs/domain/customer-loyalty.md). Partial: only the keys sent change. */
+  loyalty: z
+    .object({
+      enabled: z.boolean().optional(),
+      /** Points earned per Rs 100 of the sale total. */
+      pointsPer100: z.number().int().min(0).max(1000).optional(),
+      /** Value of one redeemed point, in paise (100 = Rs 1). */
+      pointValuePaise: z.number().int().min(0).max(100_000).optional(),
+    })
+    .optional(),
 });
 
 export type UpdateShopSettingsInput = z.infer<typeof updateShopSettingsSchema>;

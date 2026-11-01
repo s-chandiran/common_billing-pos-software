@@ -2,9 +2,12 @@ import { useEffect, useState } from 'react';
 import { formatPaise } from '@retail-pos/shared-utils';
 import {
   listCustomerCreditLedger,
+  listCustomerLoyaltyLedger,
   listSales,
   type Customer,
   type CreditLedgerResult,
+  type LoyaltyEntryType,
+  type LoyaltyLedgerResult,
   type SaleListResult,
   type SaleStatus,
 } from '../api/pos-api.js';
@@ -127,6 +130,122 @@ function StoreCreditSection({ customer }: { customer: Customer }) {
   );
 }
 
+const LOYALTY_ENTRY_LABELS: Record<LoyaltyEntryType, string> = {
+  EARN: 'Earned (bill)',
+  REDEEM: 'Redeemed (bill)',
+  EARN_REVERSAL: 'Taken back (return / void)',
+  REDEEM_RESTORE: 'Given back (return / void)',
+};
+
+/** Points balance + ledger for one customer (docs/domain/customer-loyalty.md). Lazy like the
+ *  store-credit section above, so the sales-history load is not slowed by it. */
+function LoyaltySection({ customer }: { customer: Customer }) {
+  const token = getAccessToken();
+  const [ledger, setLedger] = useState<LoyaltyLedgerResult | null>(null);
+  const [ledgerPage, setLedgerPage] = useState(1);
+  const [ledgerError, setLedgerError] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    if (!token || !expanded) return;
+    let cancelled = false;
+    setLedgerError(null);
+    listCustomerLoyaltyLedger(token, customer.id, { page: ledgerPage, pageSize: PAGE_SIZE })
+      .then((data) => {
+        if (!cancelled) setLedger(data);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setLedgerError(
+            err instanceof ApiError || err instanceof Error ? err.message : 'Could not load loyalty history',
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [token, customer.id, ledgerPage, expanded]);
+
+  const totalPages = ledger ? Math.max(1, Math.ceil(ledger.total / PAGE_SIZE)) : 1;
+
+  return (
+    <div className="loyalty-section" style={{ marginTop: 16 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <p style={{ margin: 0 }}>
+          Loyalty points: <strong>{customer.loyaltyPoints}</strong>
+        </p>
+        <button type="button" className="link-button" onClick={() => setExpanded((v) => !v)}>
+          {expanded ? 'Hide history' : 'Show history'}
+        </button>
+      </div>
+
+      {expanded ? (
+        <>
+          {ledgerError ? <p className="error">{ledgerError}</p> : null}
+          {!ledger && !ledgerError ? <p className="muted">Loading…</p> : null}
+          {ledger && ledger.items.length === 0 ? (
+            <p className="muted list-empty">No loyalty activity yet.</p>
+          ) : null}
+          {ledger && ledger.items.length > 0 ? (
+            <>
+              <div className="table-wrap">
+                <table className="dashboard-table table-card-mobile">
+                  <thead>
+                    <tr>
+                      <th>Date</th>
+                      <th>Type</th>
+                      <th>Bill No.</th>
+                      <th>Points</th>
+                      <th>Balance</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {ledger.items.map((entry) => (
+                      <tr key={entry.id}>
+                        <td data-label="Date">{new Date(entry.createdAt).toLocaleString()}</td>
+                        <td data-label="Type">{LOYALTY_ENTRY_LABELS[entry.entryType]}</td>
+                        <td data-label="Bill No.">{entry.invoiceNumber ?? '—'}</td>
+                        <td data-label="Points">
+                          {entry.pointsChange > 0 ? '+' : ''}
+                          {entry.pointsChange}
+                        </td>
+                        <td data-label="Balance">{entry.balanceAfter}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {totalPages > 1 ? (
+                <div className="row-actions">
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={ledgerPage <= 1}
+                    onClick={() => setLedgerPage((p) => p - 1)}
+                  >
+                    Previous
+                  </button>
+                  <span className="muted">
+                    Page {ledgerPage} of {totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={ledgerPage >= totalPages}
+                    onClick={() => setLedgerPage((p) => p + 1)}
+                  >
+                    Next
+                  </button>
+                </div>
+              ) : null}
+            </>
+          ) : null}
+        </>
+      ) : null}
+    </div>
+  );
+}
+
 const STATUS_LABELS: Record<SaleStatus, string> = {
   COMPLETED: 'Completed',
   CANCELLED: 'Returned',
@@ -173,7 +292,7 @@ export function CustomerHistoryModal({ customer, onClose }: CustomerHistoryModal
     <>
       <div className="modal-overlay" role="presentation" onClick={onClose}>
         <div
-          className="modal modal-wide"
+          className="modal modal-wide customer-history-modal"
           role="dialog"
           aria-modal="true"
           aria-label={`Purchase history for ${customer.name}`}
@@ -185,6 +304,12 @@ export function CustomerHistoryModal({ customer, onClose }: CustomerHistoryModal
               ✕
             </TooltipButton>
           </div>
+
+          {/* Everything below the header scrolls on its own — the bills table, its pagination,
+              and the loyalty/store-credit sections below it can together run taller than the
+              viewport, and without this the modal just clipped at the window edge with no way
+              to reach the loyalty ledger (reported by the user). */}
+          <div className="customer-history-scroll">
           <p className="muted" style={{ margin: 0 }}>
             {customer.phone ?? 'No phone'}
             {result ? ` · ${result.total} bill${result.total === 1 ? '' : 's'}` : ''}
@@ -264,7 +389,9 @@ export function CustomerHistoryModal({ customer, onClose }: CustomerHistoryModal
             </>
           ) : null}
 
+          <LoyaltySection customer={customer} />
           <StoreCreditSection customer={customer} />
+          </div>
         </div>
       </div>
       {openSaleId ? <SaleDetailModal saleId={openSaleId} onClose={() => setOpenSaleId(null)} /> : null}

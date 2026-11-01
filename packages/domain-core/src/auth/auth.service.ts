@@ -7,6 +7,7 @@ import type {
   LicenseSummary,
   LoginResult,
   RefreshResult,
+  RenewalOnlyLoginResult,
   SessionRepository,
   TenantRecord,
   TenantRepository,
@@ -20,6 +21,18 @@ const REFRESH_TOKEN_BYTES = 32;
 const REFRESH_TOKEN_TTL_DAYS = 7;
 const ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
 const ACTIVE_SESSION_WINDOW_MS = 15 * 60 * 1000;
+export const RENEWAL_ONLY_TTL_SECONDS = 30 * 60;
+/** Permission that lets a pharmacy user request a renewal, and so the only one who is let in
+ *  with a renewal-only session when the licence has expired. */
+export const SUBSCRIPTION_PERMISSION = 'subscription.manage';
+
+type ResolvedTenant = TenantRecord & {
+  licenseWarning?: { daysRemaining: number; message: string };
+  license?: LicenseSummary;
+  /** Set only when the caller opted in to seeing an expired licence (see resolveActiveTenant).
+   *  Holds the error that would otherwise have been thrown. */
+  expiredBlock?: DomainError;
+};
 
 export interface AuthServiceDeps {
   userRepo: UserRepository;
@@ -37,6 +50,23 @@ export interface AuthServiceDeps {
   licenseEnforcementDisabled?: boolean;
 }
 
+interface LoginInput {
+  tenantCode: string;
+  username: string;
+  password: string;
+  verifyPassword: (password: string, hash: string) => Promise<boolean>;
+  /** Optional timing equaliser, run on every path that rejects without a real password
+   *  check, so "no such account" is not faster than "wrong password". */
+  burnPasswordCheck?: (password: string) => Promise<void>;
+}
+
+interface EmailLoginInput {
+  email: string;
+  password: string;
+  verifyPassword: (password: string, hash: string) => Promise<boolean>;
+  burnPasswordCheck?: (password: string) => Promise<void>;
+}
+
 export class AuthService {
   private readonly now: () => Date;
   private readonly generateId: () => string;
@@ -49,17 +79,14 @@ export class AuthService {
       deps.generateRefreshToken ?? (() => randomBytes(REFRESH_TOKEN_BYTES).toString('hex'));
   }
 
-  async login(input: {
-    tenantCode: string;
-    username: string;
-    password: string;
-    verifyPassword: (password: string, hash: string) => Promise<boolean>;
-    /** Optional timing equaliser, run on every path that rejects without a real password
-     *  check, so "no such account" is not faster than "wrong password". */
-    burnPasswordCheck?: (password: string) => Promise<void>;
-  }): Promise<LoginResult> {
+  login(input: LoginInput & { allowRenewalOnly: true }): Promise<LoginResult | RenewalOnlyLoginResult>;
+  login(input: LoginInput): Promise<LoginResult>;
+  async login(input: LoginInput & { allowRenewalOnly?: boolean }): Promise<LoginResult | RenewalOnlyLoginResult> {
     const invalidMessage = 'Invalid pharmacy code, username, or password';
-    const tenant = await this.resolveActiveTenant(input.tenantCode).catch(
+    const tenant = await this.resolveActiveTenant(input.tenantCode, {
+      byId: false,
+      allowExpired: input.allowRenewalOnly === true,
+    }).catch(
       async (error: unknown): Promise<never> => {
         if (error instanceof DomainError && error.code === 'UNAUTHORIZED') {
           await input.burnPasswordCheck?.(input.password);
@@ -81,12 +108,11 @@ export class AuthService {
    *  unique (migration 027), so the matched row's own shop/tenant resolves the pharmacy
    *  instead of a separately-typed Pharmacy Code. `input.email` must already be
    *  normalized (trimmed/lowercased) by the caller, matching how it was stored at signup. */
-  async loginWithEmail(input: {
-    email: string;
-    password: string;
-    verifyPassword: (password: string, hash: string) => Promise<boolean>;
-    burnPasswordCheck?: (password: string) => Promise<void>;
-  }): Promise<LoginResult> {
+  loginWithEmail(input: EmailLoginInput & { allowRenewalOnly: true }): Promise<LoginResult | RenewalOnlyLoginResult>;
+  loginWithEmail(input: EmailLoginInput): Promise<LoginResult>;
+  async loginWithEmail(
+    input: EmailLoginInput & { allowRenewalOnly?: boolean },
+  ): Promise<LoginResult | RenewalOnlyLoginResult> {
     const invalidMessage = 'Invalid email or password';
     const user = await this.deps.userRepo.findByEmailGlobal(input.email);
     if (!user || !user.isActive) {
@@ -94,7 +120,10 @@ export class AuthService {
       throw new DomainError('UNAUTHORIZED', invalidMessage);
     }
 
-    const tenant = await this.resolveActiveTenant(user.tenantId, { byId: true }).catch(
+    const tenant = await this.resolveActiveTenant(user.tenantId, {
+      byId: true,
+      allowExpired: input.allowRenewalOnly === true,
+    }).catch(
       async (error: unknown): Promise<never> => {
         if (error instanceof DomainError && error.code === 'UNAUTHORIZED') {
           await input.burnPasswordCheck?.(input.password);
@@ -111,12 +140,12 @@ export class AuthService {
    *  active tenant — this only re-verifies the password and never shortcuts that check. */
   private async finishLogin(
     user: AuthUser,
-    tenant: TenantRecord & { licenseWarning?: { daysRemaining: number; message: string }; license?: LicenseSummary },
+    tenant: ResolvedTenant,
     password: string,
     verifyPassword: (password: string, hash: string) => Promise<boolean>,
     invalidMessage: string,
     burnPasswordCheck?: (password: string) => Promise<void>,
-  ): Promise<LoginResult> {
+  ): Promise<LoginResult | RenewalOnlyLoginResult> {
     const passwordHash = await this.deps.userRepo.getPasswordHash(user.id);
     if (!passwordHash) {
       await burnPasswordCheck?.(password);
@@ -126,6 +155,13 @@ export class AuthService {
     const valid = await verifyPassword(password, passwordHash);
     if (!valid) {
       throw new DomainError('UNAUTHORIZED', invalidMessage);
+    }
+
+    // Only now, with the password proven, is an expired licence acted on. Anyone who may renew
+    // gets a renewal-only token; everyone else gets exactly the error they always got.
+    if (tenant.expiredBlock) {
+      if (!hasPermission(user.permissions, SUBSCRIPTION_PERMISSION)) throw tenant.expiredBlock;
+      return this.issueRenewalOnly(user, tenant);
     }
 
     // Terminal identity is derived from the user's own shop. Taking it from
@@ -191,8 +227,8 @@ export class AuthService {
    *  of the admin portal that would renew it. */
   private async resolveActiveTenant(
     identifier: string,
-    opts: { byId: boolean } = { byId: false },
-  ): Promise<TenantRecord & { licenseWarning?: { daysRemaining: number; message: string }; license?: LicenseSummary }> {
+    opts: { byId: boolean; allowExpired?: boolean } = { byId: false },
+  ): Promise<ResolvedTenant> {
     const tenant = opts.byId
       ? await this.deps.tenantRepo.resolveTenantById(identifier)
       : await this.deps.tenantRepo.resolveTenantByCode(identifier);
@@ -223,7 +259,12 @@ export class AuthService {
         LICENSE_EXPIRED: 'This pharmacy\'s license has expired. Contact support to renew.',
         LICENSE_INVALID: 'This pharmacy\'s license record is invalid. Contact support.',
       };
-      throw new DomainError(state.reason, messages[state.reason]);
+      const blocked = new DomainError(state.reason, messages[state.reason]);
+      // LICENSE_EXPIRED only: a revoked, missing or invalid licence stays fully blocked.
+      if (opts.allowExpired && state.reason === 'LICENSE_EXPIRED') {
+        return { ...tenant, ...(licenseSummary ? { license: licenseSummary } : {}), expiredBlock: blocked };
+      }
+      throw blocked;
     }
 
     if (state.status === 'GRACE') {
@@ -252,9 +293,32 @@ export class AuthService {
     );
   }
 
+  /** No session row, no refresh token: the token is short-lived and unlocks only the
+   *  subscription routes, so there is nothing to revoke and the one-active-login rule does not
+   *  apply. */
+  private issueRenewalOnly(user: AuthUser, tenant: ResolvedTenant): RenewalOnlyLoginResult {
+    const sign = this.deps.tokenSigner.signRenewalToken;
+    if (!sign) throw new DomainError('INTERNAL_ERROR', 'Renewal sessions are not supported by this token signer');
+    const renewalToken = sign.call(this.deps.tokenSigner, {
+      sub: user.id,
+      tenantId: user.tenantId,
+      shopId: user.shopId,
+    });
+    return {
+      renewalOnly: true,
+      renewalToken,
+      expiresInSeconds: RENEWAL_ONLY_TTL_SECONDS,
+      user: { id: user.id, username: user.username, displayName: user.displayName, roleName: user.roleName },
+      tenant: { id: tenant.id, code: tenant.tenantCode, displayName: tenant.displayName },
+      shop: { id: user.shopId },
+      ...(tenant.license ? { license: tenant.license } : {}),
+      message: tenant.expiredBlock?.message ?? "This pharmacy's license has expired.",
+    };
+  }
+
   private async createSessionForUser(
     user: AuthUser,
-    tenant: TenantRecord & { licenseWarning?: { daysRemaining: number; message: string }; license?: LicenseSummary },
+    tenant: ResolvedTenant,
     terminal: TerminalRecord | null,
     exclusive = false,
   ): Promise<LoginResult> {

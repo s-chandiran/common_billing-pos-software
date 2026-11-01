@@ -165,3 +165,11 @@ Backend chain: [customers.routes.ts](../../apps/local-server/src/routes/customer
   GSTIN or loyalty concept.
 - `MysqlCustomersRepository` is named for what it is; the older `SqliteCatalogRepository` alongside
   it is a legacy name for the same MySQL-backed pattern.
+
+## Loyalty points in Customer History
+
+`CustomerHistoryModal` shows **Loyalty points: N** above the store-credit line, with a lazy **Show history** table (date, type, bill no., points ± , running balance) from `GET /v1/customers/:id/loyalty-ledger`. Types: Earned / Redeemed (bill), Taken back / Given back (return or void). Permission: `customers.view`. Gaps: no manual point adjustment, no expiry, and the balance in the header is the value loaded with the customer list (reopen after a sale to refresh).
+
+## Earned / Balance points columns
+
+Two optional columns, `Earned points` (`customer.loyaltyEarnedNet`) and `Balance points` (`customer.loyaltyPoints`), follow the same show-if-any-row-has-data convention as Gender/Email/Age/Address — hidden entirely for a shop that has never earned a point. Earned points is net of returns and voids and is not reduced by redemption. See `docs/domain/customer-loyalty.md` and `docs/DATABASE.md` for why this is computed from `sales`/`sale_returns`/`sale_voids` rather than summed from the ledger.

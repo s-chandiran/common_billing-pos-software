@@ -126,6 +126,9 @@ export async function registerSalesRoutes(
         ...(body.storeCreditAppliedPaise !== undefined
           ? { storeCreditAppliedPaise: body.storeCreditAppliedPaise }
           : {}),
+        ...(body.loyaltyPointsRedeemed !== undefined
+          ? { loyaltyPointsRedeemed: body.loyaltyPointsRedeemed }
+          : {}),
         ...(body.customerId !== undefined ? { customerId: body.customerId } : {}),
         ...(body.notes !== undefined ? { notes: body.notes } : {}),
         ...(body.doctorName !== undefined ? { doctorName: body.doctorName } : {}),

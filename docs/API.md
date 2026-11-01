@@ -511,8 +511,9 @@ Credence Pharma PDF import. Permission: `purchases.create` on every route. A new
 
 | Method | Path | Notes |
 |--------|------|-------|
-| POST | `/v1/purchases/import/upload` | `multipart/form-data` field `file` (PDF ≤ 10MB). Parses the invoice and exact-name matches products. Returns a `PurchaseInvoiceView` (`invoice`, `items`, `matchSummary`). Writes nothing. `201`. Duplicate `(supplier_name, bill_no)` already in the database → `409 CONFLICT`. A PDF that cannot be parsed → `400`, and no `FAILED` row is stored. |
-| POST | `/v1/purchases/import/confirm` | `multipart/form-data` fields `file` (the same PDF) and `payload` (JSON `confirmPurchaseUploadSchema`: reviewed `invoice` header + `items`). Re-reads the PDF and rejects it when the bill number, supplier, or line serials do not match the payload. Then one MySQL transaction inserts the invoice, its lines, NEW products, batches, and `stock_movements` type `PURCHASE`, and sets status `CONFIRMED`. A failed confirm leaves no invoice row and deletes the PDF. `201` data: `{ importId, productsCreated, batchesCreated, batchesUpdated }`. |
+| POST | `/v1/purchases/import/upload` | `multipart/form-data` field `file` (PDF, CSV or Excel `.xlsx`, ≤ 10MB; format detected from the bytes, not the name — see BUSINESS_RULES § Purchase Invoice Import — file formats and required fields). Parses the invoice and exact-name matches products. Returns a `PurchaseInvoiceView` (`invoice`, `items`, `matchSummary`). Writes nothing. `201`. Duplicate `(supplier_name, bill_no)` already in the database → `409 CONFLICT`. A PDF that cannot be parsed → `400`, and no `FAILED` row is stored. |
+| GET | `/v1/purchases/import/samples/:format` | `:format` is `pdf`, `csv` or `xlsx` (else `404`). Returns a generated sample purchase invoice with 3 medicine lines as an attachment (`sample-purchase-invoice.<format>`). `purchases.create`. Nothing is stored. |
+| POST | `/v1/purchases/import/confirm` | `multipart/form-data` fields `file` (the same invoice file — PDF, CSV or xlsx) and `payload` (JSON `confirmPurchaseUploadSchema`: reviewed `invoice` header + `items`). Re-reads the PDF and rejects it when the bill number, supplier, or line serials do not match the payload. Then one MySQL transaction inserts the invoice, its lines, NEW products, batches, and `stock_movements` type `PURCHASE`, and sets status `CONFIRMED`. A failed confirm leaves no invoice row and deletes the PDF. `201` data: `{ importId, productsCreated, batchesCreated, batchesUpdated }`. |
 | GET | `/v1/purchases/import` | Paginated history of invoices already stored for the shop, newest first. Query `page` (default `1`), `pageSize` (default `10`, capped at `100`). Returns `{ items: PurchaseInvoiceSummary[], page, pageSize, total }`, where each summary is `id`, `billNo`, `billDate`, `supplierName`, `fileName`, `status`, `totalItems`, `grandTotalPaise`, `createdAt`, `confirmedAt`, `failedReason` — no line items. A bill that was only parsed and not confirmed is absent. |
 | GET | `/v1/purchases/import/:id` | Invoice + line items + match candidates. Each item also carries a read-only catalog snapshot: `productSku`, `productCategoryId`, `productSellingPricePaise`, `productIsActive`, `productIsPharmacy`, `productGstRatePercent`, `productHsnCode`, `productPackLabel`, `productCatalogName` (all `null` while the row is `UNMATCHED`/`SKIPPED`), plus `barcodeId` / `qrcodeId` — live FK ids into `product_barcodes` / `product_qrcodes`, not value snapshots (`qrcodeId` is always `null` today; nothing writes QR codes yet). |
 | PUT | `/v1/purchases/import/:id/items` | Bulk edit while status is `REVIEW`. Used for invoices already stored (older drafts). Body `{ items: updatePurchaseInvoiceItemSchema[] }`, which now includes `unitSellingPricePaise?: number \| null` — the "Tablet Price" set on the Review Import screen; `null`/omitted means the screen's `saleRatePaise / packSize` default is still in effect, not that a value of `0` was entered. The `product*` snapshot fields are **server-derived and rejected as input** — they are re-derived from `productId` on every write, and cleared when a row stops being matched. |
@@ -536,6 +537,10 @@ Multi-tenancy and licensing). Only accounts on the `SYSTEM` tenant hold this per
 | PATCH | `/v1/admin/tenants/:tenantId` | Body `{ isActive: boolean }`. Enable/disable a tenant. `409` on the SYSTEM tenant. |
 | GET | `/v1/admin/plans` | List the license plan catalogue (`license_plans`, active only). Each entry carries a server-authoritative `renewable` flag — `false` only for `TRIAL`. |
 | POST | `/v1/admin/tenants/:tenantId/renew` | Body `{ planCode: 'MONTH_1' \| 'MONTH_3' \| 'MONTH_6' \| 'YEAR_1', paymentNote?: string }`. Manual UPI/cash renewal — no payment gateway. Extends the license from `max(now, currentExpiry)` by the plan's duration, snapshotting the plan's current price onto the new `licenses` row. `409 TRIAL_NOT_RENEWABLE` if `planCode` is `TRIAL`. `201`. |
+| GET | `/v1/admin/renewal-requests` | Renewal requests pharmacies submitted after paying by UPI. Optional `?status=PENDING\|APPROVED\|REJECTED\|CANCELLED`; newest first, max 200. `data: { items: RenewalRequest[], pendingCount }`. `tenant.manage`. |
+| GET | `/v1/admin/renewal-requests/:requestId/proof` | The pharmacy's payment screenshot/PDF, streamed inline (`nosniff`, `no-store`). `404` when none was attached. `tenant.manage`. |
+| POST | `/v1/admin/renewal-requests/:requestId/approve` | Vendor confirms the payment was received. In ONE transaction: locks the tenant then the request, requires `PENDING`, extends the license (same code as `.../renew`, `payment_note` = `UPI: <reference>`), marks the request `APPROVED`, writes a `LICENSE_RENEWED` audit row. License cache is invalidated after commit. `409 RENEWAL_REQUEST_NOT_PENDING` if already decided. `200 { tenantId, licenseId }`. |
+| POST | `/v1/admin/renewal-requests/:requestId/reject` | Body `{ reason }` (3-255 chars). License untouched; the payment reference is released for resubmission. `409 RENEWAL_REQUEST_NOT_PENDING`. |
 | POST | `/v1/admin/tenants/:tenantId/license` | Body `{ expiresAt: ISO-8601, notes?: string }`. **Manual override** — raw expiry date, no plan, no price recorded. Support use only; predates the plan catalogue. `201`. |
 | POST | `/v1/admin/tenants/:tenantId/licenses/:licenseId/revoke` | Sets the given license row's status to `REVOKED`. |
 | GET | `/v1/admin/tenants/:tenantId/users` | Lists every user across every shop belonging to this tenant (joins `shops.tenant_id`). |
@@ -714,3 +719,30 @@ See `BUSINESS_RULES.md` for the full permission catalog and role mapping.
 ## Error codes
 
 See `BUSINESS_RULES.md` § Error Handling for the full code → HTTP status table (`VALIDATION_ERROR`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `CONFLICT`, `INSUFFICIENT_STOCK`, `PRODUCT_EXPIRED`, `DUPLICATE_TRANSACTION`, `INTERNAL_ERROR`, etc.).
+
+## Customer loyalty points (migrations 055–058)
+
+See `docs/domain/customer-loyalty.md`. Source of truth: `routes/sales.routes.ts`, `routes/customers.routes.ts`, `routes/auth.routes.ts` (`/v1/settings`).
+
+- `GET /v1/settings` / `PUT /v1/settings` (`settings.update`) — now carry `loyalty: { enabled, pointsPer100, pointValuePaise }`. `PUT` is partial (only the keys sent change); enabling requires both rates > 0 (`400` otherwise).
+- `POST /v1/sales` — optional `loyaltyPointsRedeemed` (whole points). The server derives the rupee value from the shop's `pointValuePaise`; the body never carries an amount. Requires `customerId`; `400` if the programme is off, the customer lacks the points, or `payments + storeCreditAppliedPaise + loyalty discount ≠ total`. Response adds `loyaltyPointsRedeemed`, `loyaltyDiscountPaise`, `loyaltyPointsEarned`.
+- `Customer` objects now include `loyaltyPoints`.
+- `GET /v1/customers/:id/loyalty-ledger?page=&pageSize=` (`customers.view`) — `{ items: [{ id, entryType, pointsChange, balanceAfter, saleId, invoiceNumber, createdAt }], total }`, newest first; `404` for a foreign customer.
+- `POST /v1/sales/:id/returns` and `POST /v1/sales/:id/void` — also reverse earned points / restore redeemed points (no API shape change).
+
+## Customer loyalty — earned/balance columns (migrations 059–060)
+
+`Customer` objects (`GET /v1/customers`, `GET /v1/customers/:id`) now also include `loyaltyEarnedNet` — points earned net of returns/voids, floored at 0, computed from `sales`/`sale_returns`/`sale_voids` directly (see `docs/DATABASE.md`). Unaffected by redemption; only `loyaltyPoints` (the balance) drops when points are spent. `POST /v1/sales` response already carried `loyaltyPointsEarned` — now also shown in the POS payment-confirmation panel.
+
+## Subscription (pharmacy self-service renewal)
+
+Routes live in `routes/subscription.routes.ts`. **They are not behind the licence guard** (an expired pharmacy must be able to pay) and accept either a normal access token holding `subscription.manage`, or a **renewal-only token**. Tenant, shop and user always come from the token.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/v1/subscription` | Licence state (`expired`, `daysRemaining`), renewable plans, `upi` payee (null when `SUBSCRIPTION_UPI_*` unset), the open request and history. `403 LICENSE_REVOKED` for a revoked licence. |
+| POST | `/v1/subscription/renewal-requests` | `multipart/form-data`: `planCode`, `paymentReference` (6-64 chars, normalised upper-case), optional `file` (PNG/JPEG/WEBP/PDF by magic bytes, max 5MB). Rate-limited 10/hour per tenant. `201` request view; `409 RENEWAL_REQUEST_PENDING`, `409 PAYMENT_REFERENCE_IN_USE`, `409 TRIAL_NOT_RENEWABLE`; `409 CONFLICT` when the UPI payee is not configured. |
+| POST | `/v1/subscription/renewal-requests/:requestId/cancel` | Cancels the caller's own `PENDING` request; another tenant's id is `404`. |
+
+### Renewal-only login
+`POST /v1/auth/login` (both the email and the Pharmacy Code body): when the password is correct, the licence is **expired** (not revoked/missing/invalid) and the user holds `subscription.manage`, the response is `{ renewalOnly: true, renewalToken, expiresInSeconds: 1800, user, tenant, shop, license?, message }` instead of a session: no `accessToken`, no `refreshToken`, no `sessions` row. The token is signed with a key derived from the JWT secret but different from the access-token key, so every other route answers `401`. Users without the permission get the usual `403 LICENSE_EXPIRED`. An expired licence is only acted on after the password is verified. Audit action `RENEWAL_ONLY_SESSION_ISSUED`.

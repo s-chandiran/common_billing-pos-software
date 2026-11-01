@@ -1,7 +1,9 @@
 # Purchases → Purchase
 
-Upload a supplier PDF invoice. Step 1 of a two-step flow; it parses the file and hands off to
-[Review import](purchase-import-review.md).
+Upload a supplier invoice as **PDF, CSV or Excel (.xlsx)**. Step 1 of a two-step flow; it parses
+the file and hands off to [Review import](purchase-import-review.md). All three formats land on the
+same Review screen and the same Confirm transaction. Column layout, date formats and the required-field
+rule for CSV/Excel are in `docs/BUSINESS_RULES.md` § Purchase Invoice Import — file formats and required fields.
 
 **Source:** [PurchaseImportPage.tsx](../../apps/web/src/pages/purchases/PurchaseImportPage.tsx)
 
@@ -32,6 +34,12 @@ Returns a `PurchaseInvoiceView` (`invoice`, `items`, `matchSummary`). The page k
 and the original `File` in memory and opens Review import. Nothing is written to the database
 or to `PURCHASE_INVOICE_DIR`.
 
+`GET /v1/purchases/import/samples/:format` (`pdf` | `csv` | `xlsx`) → `fetchPurchaseSampleBlob()`
+returns a generated sample invoice (3 medicine lines) for the **Sample files** links under the page
+subtitle; the file is built on request from the same column list the parsers read
+(`invoice-columns.ts`), so a sample cannot drift from the parser. Same `purchases.create` gate; the
+download goes through `downloadBlob()` because the route needs the Bearer token.
+
 `GET /v1/purchases/import?page=&pageSize=` → `listPurchaseInvoices()`
 ([pos-api.ts](../../apps/web/src/api/pos-api.ts)) loads the "Recent imports" history table below
 the dropzone, 10 rows per page. Refetched on mount and again after every upload attempt. A new
@@ -52,15 +60,17 @@ Four sections, in order:
   (`REVIEW`/`CONFIRMED`/`FAILED`), and a Clear filters button when any filter is active. **These
   filters run client-side over the currently loaded page only** — `listPurchaseInvoices()` has no
   filter query params, and adding server-side filtering was out of scope for this pass.
-- **Upload button** — the big dropzone was replaced by a compact button, labelled **"Scan purchase
-  invoice (PDF)"** (with an inline upload-arrow SVG icon, at the top right of the page header; hidden
-  `<input type="file" accept=".pdf">` behind it). Tooltip: "PDF only, up to 10 MB. Scanned photos
-  can't be read." — this app reads text PDFs only, no camera/photo OCR, and the button's own wording
-  deliberately doesn't claim "photo" support (checked against a real competitor app that does
-  support photo scanning, to avoid implying a capability this app doesn't have). Dropping a PDF
-  anywhere on the page also works. While uploading the button reads "Reading invoice…" and is
-  disabled. Errors render as a red line under the header. Subtitle: "Import a supplier invoice PDF,
-  review it, then confirm. Nothing is saved until you confirm."
+- **Upload button** — one compact button for every format, labelled **"Import purchase invoice
+  (PDF / CSV / Excel)"** (inline upload-arrow SVG, top right of the page header; hidden
+  `<input type="file" accept=".pdf,.csv,.xlsx,…">` behind it). Tooltip: "PDF, CSV or Excel (.xlsx), up
+  to 10 MB. Scanned photos can't be read." — this app reads text PDFs only, no camera/photo OCR, so
+  the wording deliberately doesn't claim "photo" support. Dropping a file anywhere on the page also
+  works. While uploading the button reads "Reading invoice…" and is disabled. Errors render as a red
+  line under the header. Subtitle: "Import a supplier invoice (PDF, CSV or Excel), review it, then
+  confirm. Nothing is saved until you confirm." A second row, **Sample files:** with three white outlined pill buttons (download icon + PDF / CSV /
+  Excel, `.sample-file-btn`), downloads the generated samples. They are light-on-translucent rather than
+  `.link-button` because that class is `--primary` text and disappears on the teal page header. There is deliberately one button, not one per format: the server
+  picks the parser from the file's bytes.
 - **Recent imports** — a paginated table (bill no, bill date, supplier, file name, item count,
   grand total, status, imported-on date), 10 rows per page with Previous/Next controls, filtered by
   the toolbar above. Status renders as a `.badge` (`badge-success` Confirmed, `badge-warning` In
@@ -77,9 +87,14 @@ Four sections, in order:
 - **Nothing is stored here.** Upload only parses the PDF. Invoice rows, the PDF file, products,
   batches, and stock are written together when Review import's Confirm import succeeds. Leaving
   that screen without confirming discards the parsed bill.
-- **PDF only** — client-side check on MIME type *or* `.pdf` extension; anything else gives
-  *"Choose a PDF invoice"* without a request.
+- **PDF, CSV or .xlsx** — the client only checks the extension (`.pdf|.csv|.xlsx`, else *"Choose a
+  PDF, CSV or Excel (.xlsx) invoice"* without a request). The server decides by content
+  (`detectInvoiceFormat()`): a valid CSV named `x.pdf` is read as CSV, and content that is none of
+  the three is rejected. Legacy `.xls` is rejected with "save as .xlsx".
 - **Text PDFs only.** Scanned/image PDFs have no text layer to parse; there is no OCR fallback.
+- **CSV/Excel never fail for missing values** — a blank supplier/bill field or a missing line value
+  reaches Review (header fields are editable when blank; the line is `REVIEW_REQUIRED`). Only an
+  unreadable file, no recognisable header row, no data rows, or more than 500 rows fail the upload.
 - The 10MB cap in the copy is the server's limit — `TBD — needs confirmation` that it is enforced
   client-side (it is not checked in this component).
 - The file input is cleared after each pick (`event.target.value = ''`) so re-selecting the same
@@ -96,8 +111,14 @@ Four sections, in order:
 
 ## Known gaps
 
-- No supplier selection, no manual/keyed entry path — PDF or nothing. (A manual entry grid is
-  under separate consideration — not part of this redesign pass.)
+- No supplier selection. A manual "+ New medicine" row exists on the Review screen but there is no
+  keyed-from-scratch invoice path.
+- CSV/Excel do not carry free qty, scheme, discount %, pack size or units-per-pack columns yet — the
+  Review screen defaults pack size (10) and the reviewer sets the rest, as for a PDF.
+- The sample **PDF** is generated to match the PDF parser's column layout and is checked by
+  `invoice-file.test.ts` ("the PDF sample is read by the PDF parser"). It needed three layout rules
+  from `extract-pdf-text.ts`: header text items matching its labels (`Rate`, not a single `Sale Rate`
+  item), the first body row more than 15pt below the header, and columns inside the page width.
 - Single-file only; no batch upload.
 - No progress indicator for large files beyond the static "Reading invoice…" text.
 - The history table's Search/From/To/Status filters run client-side over the loaded page only —

@@ -19,6 +19,12 @@ export interface ServerConfig {
   backupDir: string;
   purchaseInvoiceDir: string;
   shopLogoDir: string;
+  /** Payment screenshots attached to subscription renewal requests. */
+  renewalProofDir: string;
+  /** UPI payee shown to a pharmacy paying for a renewal. Both null = payee not configured. */
+  subscriptionUpi: { vpa: string; payeeName: string } | null;
+  /** Vendor inbox told about each new renewal request. Null = nobody is emailed (the queue still shows it). */
+  subscriptionNotifyEmail: string | null;
   logLevel: string;
   nodeEnv: NodeEnv;
   jwtSecret: string;
@@ -149,6 +155,12 @@ export function loadConfig(): ServerConfig {
   mkdirSync(purchaseInvoiceDir, { recursive: true });
   const shopLogoDir = resolve(process.env.SHOP_LOGO_DIR ?? './data/shop-logos');
   mkdirSync(shopLogoDir, { recursive: true });
+  const renewalProofDir = resolve(process.env.RENEWAL_PROOF_DIR ?? './data/renewal-proofs');
+  mkdirSync(renewalProofDir, { recursive: true });
+  const upiVpa = process.env.SUBSCRIPTION_UPI_VPA?.trim();
+  const upiPayee = process.env.SUBSCRIPTION_UPI_PAYEE?.trim();
+  const subscriptionUpi = upiVpa && upiPayee ? { vpa: upiVpa, payeeName: upiPayee } : null;
+  const subscriptionNotifyEmail = process.env.SUBSCRIPTION_NOTIFY_EMAIL?.trim() || null;
 
   // Whether X-Forwarded-For may be believed. OFF by default and explicitly configured
   // per deployment — never globally trusted: with it on, any client can forge its own
@@ -240,6 +252,9 @@ export function loadConfig(): ServerConfig {
     backupDir,
     purchaseInvoiceDir,
     shopLogoDir,
+    renewalProofDir,
+    subscriptionUpi,
+    subscriptionNotifyEmail,
     logLevel: process.env.LOG_LEVEL ?? 'info',
     nodeEnv,
     jwtSecret,

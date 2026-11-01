@@ -1,7 +1,13 @@
 # Purchases → Review import
 
-Step 2 of the purchase-invoice flow: check every parsed line, correct what the PDF got wrong,
-then confirm — which creates products and batches.
+Step 2 of the purchase-invoice flow: check every parsed line, correct what the file got wrong,
+then confirm — which creates products and batches. The source can be a PDF, a CSV or an Excel
+(.xlsx) file; all three arrive here as the same view, with no format-specific screen. For CSV/Excel,
+a supplier or bill field missing from the file is left blank here and is editable (the header boxes
+are only disabled when the file supplied a value); a row with a blank HSN/GST/other required value
+shows amber (`REVIEW_REQUIRED`) with a per-row warning. **HSN code is required to Confirm for every
+row** (red "Enter HSN code" hint under the HSN box) — see docs/BUSINESS_RULES.md § Purchase Invoice
+Import — file formats and required fields.
 
 **Source:** [PurchaseImportReviewPage.tsx](../../apps/web/src/pages/purchases/PurchaseImportReviewPage.tsx)
 
@@ -111,6 +117,19 @@ read-only and derived; the three totals are also summed in the footer (which alw
 hides nothing. The headers explicitly say **"(incl. GST)"** on Purchase total and Sales
 total — both are GST-inclusive, while Profit and Margin are computed **ex-GST on both sides** (see
 below) — this label exists because that distinction was unclear at a glance.
+
+**Combined GST % / GST Amt (columns key `...columns.v7`).** Two default-visible columns show
+`cgst + sgst + igst` for the percent and for the amount, so every layout (CGST+SGST, IGST, or a
+single "GST" rate) reads in one place; no database or API change (exactly one side is non-zero per
+row). Editing GST % writes the total to IGST when the row's Tax Type is IGST, else half to CGST and
+half to SGST. The separate CGST/SGST/IGST columns remain under **Columns**, default hidden; Tax Type
+is now default-visible. Line rule (`resolveLineGst()`, `packages/shared-utils/src/purchase-gst.ts`):
+IGST → CGST/SGST → single GST % (split half/half as in-state; flip Tax Type for interstate) →
+tax amounts only (percent = amount ÷ quantity × purchase rate) → missing (blocking, never 0%).
+Invoices come from other applications, so whichever tax value is present is used to build the GST.
+The CSV/Excel parser uses it (new `CGST Amt`/`SGST Amt`/`IGST Amt`/`GST Amt` header aliases in
+`invoice-columns.ts`); the **PDF parser still only knows the 10-number (CGST+SGST) and 8-number
+(IGST) layouts — a single-GST PDF layout is TBD, needs a sample PDF**.
 
 **Tax Type / IGST % / IGST Amt — interstate purchases (IGST), auto-detected per row.** A purchase
 line is either intrastate (CGST+SGST) or interstate (IGST), never both. The PDF parser already
@@ -323,9 +342,12 @@ the **Columns** button.
   editing immediately, reusing the single-row Edit state (it becomes the editable row) rather than a separate mode.
   The line grid is wider than the screen and scrolls sideways inside the panel; the header (and this
   button) stay in view. No scaffolding existed for this before; every row previously came only from the parsed PDF.
-  A manual row starts `matchStatus: 'NEW'`, `parseStatus: 'OK'`, and must satisfy the same
-  `rowReady()` gate as any PDF row before Confirm enables (batch, expiry, pack size, purchase rate,
-  selling price).
+  A manual row starts `matchStatus: 'NEW'`, `parseStatus: 'REVIEW_REQUIRED'`, and must satisfy the same
+  `rowReady()` gate as any imported row before Confirm enables (HSN, batch, expiry, pack size, purchase
+  rate, selling price). It starts in review on purpose: the reviewer enters the GST rate, then ticks
+  **Accept** (disabled until HSN, batch and expiry are filled) — a typed 0% GST and an untouched 0 are
+  indistinguishable once stored, so acceptance is the explicit "this rate is right" step. Before this
+  change a manual row started `OK` and HSN was optional.
 - **Product Name** on a manual row is a typeahead (`MedicineAutocomplete`, reusing the same
   debounced `searchProducts()` + keyboard-nav pattern as POS Checkout's product search — no second
   search implementation). Selecting a suggestion resolves the row to that product (`MATCHED`,

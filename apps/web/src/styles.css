@@ -950,6 +950,38 @@ textarea {
   text-decoration: underline;
 }
 
+/* Sample-file downloads on the teal Purchase header: light text on a translucent pill so they stay
+   readable on any theme colour (a plain .link-button is --primary and vanishes on this banner). */
+.sample-files {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.sample-files-label {
+  font-weight: 600;
+}
+
+.sample-file-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sample-file-btn:hover {
+  background: rgba(255, 255, 255, 0.3);
+}
+
 .quick-actions-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
@@ -1269,8 +1301,12 @@ textarea {
   width: 100%;
 }
 
+/* Widths rebalanced (was Name 34% / Address 5%, leaving a large empty gap under Name and
+   squeezing Address — the longest field in the row — to almost nothing). Name rarely needs more
+   than a couple of words; Address regularly runs a full street line and now gets the most room
+   after it. Every width below still sums to exactly 100%. */
 .customers-table .customer-name {
-  width: 40%;
+  width: 16%;
   font-weight: 600;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -1278,32 +1314,45 @@ textarea {
 }
 
 .customers-table .customer-phone {
-  width: 14%;
+  width: 11%;
   white-space: nowrap;
 }
 
 .customers-table .customer-gender {
-  width: 8%;
+  width: 7%;
   white-space: nowrap;
 }
 
 .customers-table .customer-email {
-  width: 12%;
+  width: 14%;
   overflow-wrap: anywhere;
 }
 
 .customers-table .customer-age {
-  width: 6%;
+  width: 5%;
   white-space: nowrap;
 }
 
 .customers-table .customer-address {
-  width: 6%;
+  width: 20%;
+  white-space: normal;
   overflow-wrap: anywhere;
 }
 
+.customers-table .customer-loyalty-earned {
+  width: 8%;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.customers-table .customer-loyalty-balance {
+  width: 8%;
+  white-space: nowrap;
+  text-align: right;
+}
+
 .customers-table .customer-actions {
-  width: 14%;
+  width: 11%;
   white-space: nowrap;
 }
 
@@ -3089,6 +3138,24 @@ input[type='number']::-webkit-inner-spin-button {
   gap: 16px;
   min-height: 0;
   margin-top: 12px;
+}
+
+/* Same shape as .product-edit-modal above: a capped modal height, header pinned, everything
+   else (bills table + pagination + loyalty/store-credit sections) scrolls on its own so a
+   customer with several bills and loyalty history isn't clipped at the window edge. */
+.modal.customer-history-modal {
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+}
+
+.customer-history-scroll {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 
 .edit-modal-scroll {

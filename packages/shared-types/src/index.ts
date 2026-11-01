@@ -50,6 +50,10 @@ export type ErrorCode =
   | 'AMBIGUOUS_USER_SHOP'
   | 'SYSTEM_TENANT_PROTECTED'
   | 'TRIAL_NOT_RENEWABLE'
+  // Subscription renewal requests (UPI payment approved by the vendor admin).
+  | 'RENEWAL_REQUEST_PENDING'
+  | 'RENEWAL_REQUEST_NOT_PENDING'
+  | 'PAYMENT_REFERENCE_IN_USE'
   // Pharmacy signup verification (email + WhatsApp one-time codes).
   | 'INVALID_CODE'
   | 'VERIFICATION_REQUIRED'

@@ -6,11 +6,13 @@ import {
   updateCustomer,
   fetchInvoicePdfBlob,
   fetchInvoiceHtml,
+  getSettings,
   listCustomers,
   listSales,
   searchByBarcode,
   searchProducts,
   type Customer,
+  type LoyaltySettings,
   type ProductMatchMode,
   type ProductSearchResult,
   type SaleListItem,
@@ -52,7 +54,7 @@ import {
   updateQuantity,
   type CartState,
 } from '../lib/cart.js';
-import { cashStatus, parseRupeesToPaise } from '../lib/checkout.js';
+import { cashStatus, loyaltyPointsPreview, loyaltyRedemption, parseRupeesToPaise } from '../lib/checkout.js';
 import {
   addParked,
   findParked,
@@ -155,6 +157,8 @@ export function PosPage({ onOpenShift }: PosPageProps) {
   // moment the name/phone is edited away from that customer so a stale balance is never relied on.
   const [attachedCustomer, setAttachedCustomer] = useState<Customer | null>(null);
   const [storeCreditInput, setStoreCreditInput] = useState('');
+  const [loyaltyPointsInput, setLoyaltyPointsInput] = useState('');
+  const [loyalty, setLoyalty] = useState<LoyaltySettings | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [needsTerminal, setNeedsTerminal] = useState(false);
@@ -162,6 +166,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
   const [lastInvoice, setLastInvoice] = useState<string | null>(null);
   const [lastSaleId, setLastSaleId] = useState<string | null>(null);
   const [lastTotalPaise, setLastTotalPaise] = useState<number | null>(null);
+  const [lastLoyaltyPointsEarned, setLastLoyaltyPointsEarned] = useState<number>(0);
   const [paymentModalOpen, setPaymentModalOpen] = useState(false);
   const [receiptBusy, setReceiptBusy] = useState<'print' | 'pdf' | null>(null);
   const [suggestions, setSuggestions] = useState<ProductSearchResult[]>([]);
@@ -193,6 +198,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
   const customerSearchRequestId = useRef(0);
   /** Set when a suggestion is chosen, so filling the name does not immediately reopen the list. */
   const customerSuggestHold = useRef(false);
+  const customerPhoneSearchRequestId = useRef(0);
   const blurTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   if (!token) {
@@ -263,6 +269,35 @@ export function PosPage({ onOpenShift }: PosPageProps) {
     return () => clearTimeout(timer);
   }, [customerName, accessToken]);
 
+  // Typing a phone that exactly matches an existing customer auto-fills their name/age/address
+  // and attaches them, the same as picking a row from the name-match dropdown — so a cashier who
+  // starts from the phone number (not the name) still gets the customer's details without having
+  // to find them a second time. Normalized the same way as ensureCustomerRecord()/the server's
+  // normalizePhone() (digits and + only), so "98765 43210" still matches a stored "9876543210".
+  useEffect(() => {
+    const normalized = customerPhone.replace(/[^\d+]/g, '');
+    if (normalized.length < 7) return;
+    if (attachedCustomer && attachedCustomer.phone === normalized) return;
+
+    const requestId = ++customerPhoneSearchRequestId.current;
+    const timer = setTimeout(() => {
+      listCustomers(accessToken, { q: normalized, limit: 5 })
+        .then((rows) => {
+          if (customerPhoneSearchRequestId.current !== requestId) return;
+          const match = rows.find((row) => row.phone === normalized);
+          if (match) selectCustomerMatch(match);
+        })
+        .catch(() => {
+          // A failed lookup just leaves the fields as typed — nothing to auto-fill from.
+        });
+    }, 250);
+
+    return () => clearTimeout(timer);
+    // selectCustomerMatch is a plain setter-closing function declaration, not a dependency — no
+    // real linter is wired up in this repo (see CLAUDE.md), and including it here would redefine
+    // the effect's identity, and therefore this debounce, on every render.
+  }, [customerPhone, accessToken, attachedCustomer]);
+
   // The attached customer (and whatever store credit was about to be applied) is only valid
   // while the typed name/phone still match the row the balance came from — editing either
   // away detaches it, so the server is never asked to spend a balance against the wrong id.
@@ -271,8 +306,26 @@ export function PosPage({ onOpenShift }: PosPageProps) {
     if (customerName !== attachedCustomer.name || customerPhone !== (attachedCustomer.phone ?? '')) {
       setAttachedCustomer(null);
       setStoreCreditInput('');
+      setLoyaltyPointsInput('');
     }
   }, [attachedCustomer, customerName, customerPhone]);
+
+  // Loyalty rates are shop settings; a failed load just leaves the programme hidden at the till
+  // (the server still enforces everything), so it is never an error the cashier has to handle.
+  useEffect(() => {
+    if (!accessToken) return;
+    let cancelled = false;
+    getSettings(accessToken)
+      .then((settings) => {
+        if (!cancelled) setLoyalty(settings.loyalty);
+      })
+      .catch(() => {
+        if (!cancelled) setLoyalty(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken]);
 
   useEffect(() => {
     function onKeyDown(event: globalThis.KeyboardEvent) {
@@ -632,6 +685,20 @@ export function PosPage({ onOpenShift }: PosPageProps) {
   async function handleCheckout() {
     if (cart.lines.length === 0 || checkoutInFlight.current) return;
 
+    // Re-fetch loyalty settings right before computing the redemption: the screen may have been
+    // open since before loyalty was enabled (or its rates changed), and the component-level
+    // `loyalty` state would otherwise be stale for this whole function — see the "stale settings"
+    // gotcha. Best-effort: on failure fall back to whatever was already loaded.
+    let currentLoyalty = loyalty;
+    if (accessToken) {
+      try {
+        currentLoyalty = (await getSettings(accessToken)).loyalty;
+        setLoyalty(currentLoyalty);
+      } catch {
+        // keep currentLoyalty as-is; the server still re-validates everything at commit time
+      }
+    }
+
     const billDiscountPaise = parseRupeesToPaise(billDiscountInput) ?? 0;
     const totalPaise = cartNetTotalPaise(cart, billDiscountPaise);
     const storeCreditAvailablePaise = attachedCustomer?.creditBalancePaise ?? 0;
@@ -639,7 +706,13 @@ export function PosPage({ onOpenShift }: PosPageProps) {
       0,
       Math.min(parseRupeesToPaise(storeCreditInput) ?? 0, storeCreditAvailablePaise, totalPaise),
     );
-    const amountDuePaise = totalPaise - storeCreditAppliedPaise;
+    const redemption = loyaltyRedemption({
+      typed: loyaltyPointsInput,
+      availablePoints: currentLoyalty?.enabled ? (attachedCustomer?.loyaltyPoints ?? 0) : 0,
+      pointValuePaise: currentLoyalty?.enabled ? currentLoyalty.pointValuePaise : 0,
+      remainingPaise: totalPaise - storeCreditAppliedPaise,
+    });
+    const amountDuePaise = totalPaise - storeCreditAppliedPaise - redemption.discountPaise;
     // Re-check the cash rule here, not only through the disabled button: a keyboard path or a
     // later UI change must not be able to bill a customer who hasn't handed over enough cash.
     if (paymentMethod === 'CASH') {
@@ -722,6 +795,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
         paymentMethod,
         totalPaise,
         storeCreditAppliedPaise,
+        loyaltyPoints: redemption.points,
         doctor,
         note,
         customerId,
@@ -738,6 +812,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
         items,
         payments: [{ method: paymentMethod, amountPaise: amountDuePaise }],
         ...(storeCreditAppliedPaise > 0 ? { storeCreditAppliedPaise } : {}),
+        ...(redemption.points > 0 ? { loyaltyPointsRedeemed: redemption.points } : {}),
         ...(doctor ? { doctorName: doctor } : {}),
         ...(note ? { notes: note } : {}),
         ...(age !== null ? { patientAge: age } : {}),
@@ -753,12 +828,14 @@ export function PosPage({ onOpenShift }: PosPageProps) {
       setCustomerAddress('');
       setAttachedCustomer(null);
       setStoreCreditInput('');
+      setLoyaltyPointsInput('');
       setCashReceived('');
       setBillDiscountInput('');
       setRemark('');
       setLastInvoice(sale.invoiceNumber);
       setLastSaleId(sale.id);
       setLastTotalPaise(totalPaise);
+      setLastLoyaltyPointsEarned(sale.loyaltyPointsEarned);
       setPaymentModalOpen(true);
       setStatus(`Sale complete — ${sale.invoiceNumber}`);
       barcodeRef.current?.focus();
@@ -844,7 +921,18 @@ export function PosPage({ onOpenShift }: PosPageProps) {
     0,
     Math.min(parseRupeesToPaise(storeCreditInput) ?? 0, storeCreditAvailablePaise, totalPaise),
   );
-  const amountDuePaise = totalPaise - storeCreditAppliedPaise;
+  // Same cap order as handleCheckout: store credit first, then points against what is left.
+  const loyaltyActive = loyalty?.enabled === true && attachedCustomer !== null;
+  const redemption = loyaltyRedemption({
+    typed: loyaltyPointsInput,
+    availablePoints: loyaltyActive ? (attachedCustomer?.loyaltyPoints ?? 0) : 0,
+    pointValuePaise: loyalty?.enabled ? loyalty.pointValuePaise : 0,
+    remainingPaise: totalPaise - storeCreditAppliedPaise,
+  });
+  const amountDuePaise = totalPaise - storeCreditAppliedPaise - redemption.discountPaise;
+  const loyaltyEarnPreview = loyaltyActive
+    ? loyaltyPointsPreview(totalPaise - redemption.discountPaise, loyalty?.pointsPer100 ?? 0)
+    : 0;
   const cash = cashStatus(amountDuePaise, parseRupeesToPaise(cashReceived));
   const cashSatisfied = paymentMethod !== 'CASH' || cash.kind === 'ok';
   // Prices are GST-inclusive, so the summary splits the existing (post-discount) total rather
@@ -922,6 +1010,11 @@ export function PosPage({ onOpenShift }: PosPageProps) {
               Invoice <strong>{lastInvoice}</strong>
               {lastTotalPaise != null ? <> · {formatPaise(lastTotalPaise)}</> : null}
             </p>
+            {lastLoyaltyPointsEarned > 0 ? (
+              <p className="muted" style={{ margin: '0 0 8px' }}>
+                Earned {lastLoyaltyPointsEarned} loyalty points.
+              </p>
+            ) : null}
             {error ? <p className="error">{error}</p> : null}
             <div className="receipt-actions">
               <button
@@ -1597,6 +1690,50 @@ export function PosPage({ onOpenShift }: PosPageProps) {
               {storeCreditAppliedPaise > 0 ? (
                 <p className="muted" style={{ fontSize: '0.85rem', margin: '4px 0 0' }}>
                   {formatPaise(storeCreditAppliedPaise)} applied — {formatPaise(amountDuePaise)} still due.
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+
+          {loyaltyActive && attachedCustomer ? (
+            <div className="loyalty-block" style={{ margin: '8px 0' }}>
+              <p style={{ margin: '0 0 4px' }}>
+                Loyalty points: <strong>{attachedCustomer.loyaltyPoints}</strong>
+                {loyalty && loyalty.pointValuePaise > 0
+                  ? ` (1 point = ${formatPaise(loyalty.pointValuePaise)})`
+                  : ''}
+              </p>
+              {attachedCustomer.loyaltyPoints > 0 ? (
+                <>
+                  <label>
+                    Redeem points
+                    <input
+                      inputMode="numeric"
+                      value={loyaltyPointsInput}
+                      onChange={(e) => setLoyaltyPointsInput(e.target.value.replace(/\D/g, ''))}
+                      placeholder="0"
+                      disabled={checkoutLoading}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={checkoutLoading}
+                    onClick={() => setLoyaltyPointsInput(String(attachedCustomer.loyaltyPoints))}
+                  >
+                    Use all
+                  </button>
+                </>
+              ) : null}
+              {redemption.points > 0 ? (
+                <p className="muted" style={{ fontSize: '0.85rem', margin: '4px 0 0' }}>
+                  {redemption.points} points = {formatPaise(redemption.discountPaise)} off —{' '}
+                  {formatPaise(amountDuePaise)} still due.
+                </p>
+              ) : null}
+              {loyaltyEarnPreview > 0 ? (
+                <p className="muted" style={{ fontSize: '0.85rem', margin: '4px 0 0' }}>
+                  This bill earns {loyaltyEarnPreview} points.
                 </p>
               ) : null}
             </div>

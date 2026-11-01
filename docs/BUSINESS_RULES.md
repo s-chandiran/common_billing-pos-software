@@ -179,6 +179,45 @@ packSize)`, so stale amounts would import the wrong cost. **Known limitation:** 
 client-supplied and the server does not re-derive them; server-side re-validation is a future
 production-hardening item. Disc % / Scheme / Free are record-only and not part of the maths.
 
+## Purchase Invoice Import — file formats and required fields
+
+Purchase invoices can be uploaded as **PDF, CSV or Excel (.xlsx)**. The server picks the parser from
+the file's bytes (`detectInvoiceFormat`: `%PDF-` → PDF, ZIP signature → xlsx, anything else text → CSV);
+filename and MIME type are never grounds to reject. Every parser returns the same `ParsedInvoice`
+(`pdf-to-text-parser.ts`), so matching, Review and Confirm are shared.
+
+**CSV / Excel layout** (`invoice-columns.ts`, one row per medicine, supplier/bill columns repeated and
+read from the first non-blank row): S No, Supplier Name, Supplier GSTIN, Bill No, Bill Date, Medicine
+Name, HSN Code, Batch No, Expiry Date, Quantity, MRP, Purchase Rate, CGST %, SGST %, IGST %. Headers are
+matched case/space-insensitively with aliases (e.g. Qty, Batch, PTR, Invoice No); a single `GST %`
+column is split evenly into CGST and SGST. The header row may be any of the first 20 rows. Delimiter
+(`,` `;` tab) is sniffed from the first lines; encodings are UTF-8, UTF-16 with BOM, or Windows-1252.
+A missing `S No` column numbers rows 1..n, which keeps the confirm-time re-parse deterministic.
+
+**Dates.** Bill date: `DD-MM-YYYY`, `DD/MM/YYYY`, `YYYY-MM-DD`, Excel serial. Expiry: those plus `MM/YY`,
+`MM/YYYY`, `Aug-27`, read as the **last day of that month**. Day/month order is Indian (05/04/2026 is
+5 April). An ambiguous or unreadable date becomes blank and the row goes to review — never guessed.
+
+**Required fields (one definition, `packages/shared-utils/src/purchase-required-fields.ts`):**
+- Header: supplier name, bill number, bill date (entered on Review when the file lacks them).
+- Line: medicine name, **HSN code**, batch number, expiry date, quantity, MRP, purchase rate, and a
+  **GST rate** (CGST+SGST or IGST; an explicit `0` is accepted, a blank is not).
+- Supplier/buyer GSTIN are optional (composition/unregistered suppliers exist); Drug License number,
+  free qty, scheme, discount % and manufacturer are not captured.
+- The Indian GST / Drugs & Cosmetics basis for this list is from general knowledge, not verified
+  against an external source — `TBD — needs confirmation` before it is cited as a compliance rule.
+
+**Blank vs zero.** CSV/Excel parsers check required fields on the raw cell text (`missingRequiredFieldsRaw`)
+before numbers are coerced; a blank HSN/GST/etc. sets the row `REVIEW_REQUIRED` with a warning, and
+only the Accept checkbox (or editing then accepting) clears it. A manually added "+ New medicine" row
+starts `REVIEW_REQUIRED` for the same reason (a typed GST of 0 and an untouched 0 are identical once
+stored). **HSN is blocking everywhere:** Review's `rowReady()` and the server's `buildConfirmItems()`
+reject a blank HSN for PDF, CSV, Excel and manual rows alike.
+
+**What fails the upload** (`400 VALIDATION_ERROR`): empty or over-10MB file, content that is not PDF/
+CSV/xlsx, legacy `.xls`, a ZIP that is not a workbook, no recognisable header row (needs Medicine Name
+plus one other known column), no data rows, or more than 500 rows. Everything else reaches Review.
+
 ## Purchase Invoice Import — product matching
 
 When a purchase invoice line is parsed or reviewed, the imported product name is matched against
@@ -718,6 +757,9 @@ Zod errors include `details: error.flatten()` in 400 responses for form debuggin
 
 ## Multi-tenancy and licensing
 
+### Subscription renewal requests (slices 1-2)
+Full rules in `docs/domain/subscription-renewal.md`. As built: a request is `PENDING` until the vendor approves, rejects, or the pharmacy cancels it. A submitted UPI reference is not proof of payment; the vendor must confirm it in the bank statement. Approve extends via `extendLicenseWithin()` (from `max(now, expiry)`) in the same transaction that closes the request. Known gap: the license row snapshots the plan's price at approval time, while the request snapshots it at submission; if the catalogue price changes in between, they differ (TBD, needs decision whether to block approval).
+
 - **Tenant hierarchy**: `tenants` → `shops` (via `shops.tenant_id`) → everything else (via `shop_id`, unchanged). No table other than `shops` carries `tenant_id` — tenant identity for any other row is always derived by joining through `shops.tenant_id`.
 - **Isolation invariant**: every pharmacy business route must derive its operating `shopId` from `request.auth.shopId` (the authenticated user's own shop), never from a client-supplied query/body/path parameter. A route that must accept a shop id from the client has to explicitly compare it against `request.auth.shopId` and reject a mismatch.
 - **`requireShopId(request)` is the only way to read the caller's shop** (`shared/middleware/auth.middleware.ts`). It throws `401 UNAUTHORIZED` when `request.auth` is absent. Route modules previously used `request.auth?.shopId ?? 'default'`; that fallback is banned, because on a multi-pharmacy database it silently serves the `default` pharmacy's rows to any request that reaches a handler without a token.
@@ -848,3 +890,16 @@ from address clears both; changing the MD address clears `md_verified` only. A t
 greeting retries up to 5 times (`[60, 300, 900, 3600]` seconds). A bad login, an unknown host, or a
 rejected mailbox fails once. A failed run is shown on the Email report tab; it is not reported by
 another email. This mailbox is not used for password reset or signup.
+
+## Customer loyalty points
+
+Full analysis: `docs/domain/customer-loyalty.md`. Earn `floor((total − loyalty discount) × pointsPer100 / 10 000)` on bills with a customer; redeem at `pointValuePaise` per point, capped by balance and amount still due; redemption is a payment-method substitute (GST unchanged). Void / full return take back earned points and restore redeemed ones; a partial return reverses a proportional rounded-down share and the completing return takes the exact remainder. The balance never goes negative (clamped). Rates are per-shop settings, off by default.
+
+**Slice 2 as built:** a pharmacy owner requests a renewal from Settings → Subscription, or, after expiry, from the renewal-only screen reached by signing in (domain doc R10). The UPI payee comes from the server environment (`SUBSCRIPTION_UPI_VPA` + `SUBSCRIPTION_UPI_PAYEE`); the domain doc's "editable in the vendor portal" is deferred. Proof is validated by magic bytes, stored under a server-generated name, and removed again if the request insert fails. Requests need the payee configured (`409` otherwise). Reminders and the in-app expiry banner are slice 3.
+
+**Slice 3 as built (reminders, banner, notifications):**
+- *Reminders:* an hourly pass (first run 1 minute after boot, started from `startServer()` only) emails each active, non-system pharmacy's `tenants.contact_email` once per (licence, kind): `D7` (<=7 days left), `D3`, `D1`, and `EXPIRED` (only within 14 days of lapsing). Only the single most urgent applicable kind is due, so a pharmacy first seen at 2 days gets `D3`, not `D7` + `D3`. Skipped: revoked licences, pharmacies with no contact email, and pharmacies with a `PENDING` renewal request (they have already paid).
+- *Gate:* subscription mail uses the platform email gate (`NOTIFY_MODE=live`, email channel enabled + live, credentials resolved) with the per-event toggle skipped; there is no separate subscription toggle. While the gate is closed the pass logs and records nothing, so reminders flow once email is switched on.
+- *Notifications:* a new request emails `SUBSCRIPTION_NOTIFY_EMAIL` (if set); approve and reject email the pharmacy's contact email. All fire-and-forget after commit; a mail failure never changes a renewal.
+- *Banner:* in the last 7 days an in-app banner shows on every screen; only a user with `subscription.manage` gets the Renew button, and it hides itself when a request is waiting.
+- Known gaps: email only (no WhatsApp); no vendor-portal editor for the notify address or UPI payee (environment variables); reminders go to the pharmacy contact email, not to every admin user.

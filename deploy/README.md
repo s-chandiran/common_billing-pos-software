@@ -4,18 +4,18 @@ Needs a **VPS** with root access (Docker). Shared/web hosting cannot run this st
 Files here: `nginx.prod.conf`, `admin-allow.conf`, `backup.sh`; overlay: `../docker-compose.prod.yml`.
 
 ## One-time setup
-1. Point a DNS **A record** for your domain at the VPS. Firewall (Hostinger panel + `ufw`): allow 22, 80, 443 only.
+1. Point a DNS **A record** for `srpmedical.shopmysrp.com` at the VPS. Firewall (Hostinger panel + `ufw`): allow 22, 80, 443 only.
 2. Install Docker + Compose (>= 2.24), `git`, `certbot`.
 3. `git clone` the repo at a **committed, tagged** revision (never deploy uncommitted state).
-4. Replace `pos.example.com` in `deploy/nginx.prod.conf` (3 places) with your domain.
+4. `deploy/nginx.prod.conf` is configured for `srpmedical.shopmysrp.com`.
 5. Certificate: `mkdir -p /var/www/certbot`, then run certbot in standalone mode once
-   (`certbot certonly --standalone -d <domain>`, nothing else may hold port 80) so
-   `/etc/letsencrypt/live/<domain>/` exists. Renewal is automated via `deploy/certbot-renew.sh`
+   (`certbot certonly --standalone -d srpmedical.shopmysrp.com`, nothing else may hold port 80) so
+   `/etc/letsencrypt/live/srpmedical.shopmysrp.com/` exists. Renewal is automated via `deploy/certbot-renew.sh`
    (same cron convention as the backup script below) — add once via `crontab -e`:
    `0 3 * * * cd /opt/retail-pos && ./deploy/certbot-renew.sh >> /var/log/certbot-renew.log 2>&1`.
    certbot only actually renews within the last 30 days of validity, so a daily run is a
    no-op most days; the script's `--deploy-hook` reloads nginx only on a real renewal.
-6. `cp .env.example .env` and fill **every** value (see below). Set `FRONTEND_ORIGIN` and `PUBLIC_BASE_URL` to `https://<domain>`.
+6. `cp .env.example .env` and fill **every** value (see below). Set `FRONTEND_ORIGIN` and `PUBLIC_BASE_URL` to `https://srpmedical.shopmysrp.com`.
 7. Edit `deploy/admin-allow.conf` to your office/VPN IP(s). Until you do, the vendor portal returns 403 to everyone.
 
 ## Required `.env` values

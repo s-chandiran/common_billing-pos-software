@@ -12,3 +12,6 @@ export { parseExpiryToken, parsePurchaseInvoiceText } from './purchase-invoice.j
 export type { PurchaseInvoiceLine } from './purchase-invoice.js';
 export { splitGst, addGstCapped } from './gst.js';
 export type { GstSplit, GstAddResult } from './gst.js';
+export * from './purchase-required-fields.js';
+export { resolveLineGst } from './purchase-gst.js';
+export type { RawLineGst, ResolvedLineGst } from './purchase-gst.js';

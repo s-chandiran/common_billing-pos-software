@@ -260,55 +260,70 @@ export async function renewLicense(
   tenantId: string,
   input: { planCode: string; paymentNote?: string | null | undefined },
 ): Promise<TenantSummary> {
-  if (input.planCode === 'TRIAL') {
-    throw new AppError('TRIAL_NOT_RENEWABLE', 'The trial plan cannot be renewed.', 409);
-  }
-
   return runInTransaction(pool, async (db) => {
-    const tenant = await db.get<{ id: string; is_system_tenant: number }>(
-      'SELECT id, is_system_tenant FROM tenants WHERE id = ? FOR UPDATE',
-      tenantId,
-    );
-    if (!tenant) {
-      throw AppError.notFound('Tenant not found');
-    }
-    if (tenant.is_system_tenant === 1) {
-      throw new AppError('SYSTEM_TENANT_PROTECTED', 'The SYSTEM tenant cannot receive a license.', 409);
-    }
-
-    const plan = await getPlanRow(db, input.planCode);
-    if (!plan) {
-      throw AppError.notFound(`License plan "${input.planCode}" not found or inactive`);
-    }
-
-    const now = new Date();
-    const currentLicense = await getCurrentLicenseRow(db, tenantId);
-    const currentExpiry = currentLicense ? new Date(currentLicense.expires_at) : now;
-    const base = currentExpiry.getTime() > now.getTime() ? currentExpiry : now;
-    const newExpiresAt = new Date(
-      base.getTime() + plan.duration_days * 24 * 60 * 60 * 1000,
-    ).toISOString();
-    const nowIso = now.toISOString();
-
-    await db.run(
-      `INSERT INTO licenses (id, tenant_id, license_key, issued_at, expires_at, status, plan_code, price_paise, payment_note, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?)`,
-      randomUUID(),
-      tenantId,
-      generateLicenseKey(),
-      nowIso,
-      newExpiresAt,
-      plan.code,
-      plan.price_paise,
-      input.paymentNote ?? null,
-      nowIso,
-      nowIso,
-    );
-
+    await extendLicenseWithin(db, tenantId, input);
     const detail = await getTenantDetail(db, tenantId);
     if (!detail) throw AppError.notFound('Tenant not found');
     return detail;
   });
+}
+
+/** The one place a paid license is extended. Transaction-neutral: runs on the caller's
+ *  transaction so a renewal request can be approved atomically with the license it creates
+ *  (renewal-requests.service.ts). Locks the tenant row, so callers needing several locks must
+ *  take the tenant lock first. Returns the new license id. Callers invalidate the license cache
+ *  after commit. */
+export async function extendLicenseWithin(
+  db: DbClient,
+  tenantId: string,
+  input: { planCode: string; paymentNote?: string | null | undefined },
+): Promise<{ licenseId: string }> {
+  if (input.planCode === 'TRIAL') {
+    throw new AppError('TRIAL_NOT_RENEWABLE', 'The trial plan cannot be renewed.', 409);
+  }
+
+  const tenant = await db.get<{ id: string; is_system_tenant: number }>(
+    'SELECT id, is_system_tenant FROM tenants WHERE id = ? FOR UPDATE',
+    tenantId,
+  );
+  if (!tenant) {
+    throw AppError.notFound('Tenant not found');
+  }
+  if (tenant.is_system_tenant === 1) {
+    throw new AppError('SYSTEM_TENANT_PROTECTED', 'The SYSTEM tenant cannot receive a license.', 409);
+  }
+
+  const plan = await getPlanRow(db, input.planCode);
+  if (!plan) {
+    throw AppError.notFound(`License plan "${input.planCode}" not found or inactive`);
+  }
+
+  const now = new Date();
+  const currentLicense = await getCurrentLicenseRow(db, tenantId);
+  const currentExpiry = currentLicense ? new Date(currentLicense.expires_at) : now;
+  const base = currentExpiry.getTime() > now.getTime() ? currentExpiry : now;
+  const newExpiresAt = new Date(
+    base.getTime() + plan.duration_days * 24 * 60 * 60 * 1000,
+  ).toISOString();
+  const nowIso = now.toISOString();
+  const licenseId = randomUUID();
+
+  await db.run(
+    `INSERT INTO licenses (id, tenant_id, license_key, issued_at, expires_at, status, plan_code, price_paise, payment_note, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?)`,
+    licenseId,
+    tenantId,
+    generateLicenseKey(),
+    nowIso,
+    newExpiresAt,
+    plan.code,
+    plan.price_paise,
+    input.paymentNote ?? null,
+    nowIso,
+    nowIso,
+  );
+
+  return { licenseId };
 }
 
 export async function revokeLicense(db: DbClient, tenantId: string, licenseId: string): Promise<TenantSummary> {

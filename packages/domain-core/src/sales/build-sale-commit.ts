@@ -288,7 +288,16 @@ export function buildSaleCommit(
   const mrpTotalPaise = items.reduce((sum, item) => sum + item.mrpPaise, 0);
   const totalPaise = subtotalPaise;
   const storeCreditAppliedPaise = request.storeCreditAppliedPaise ?? 0;
-  validatePayments(request.payments, totalPaise, storeCreditAppliedPaise, request.customerId ?? null);
+  const loyaltyPointsRedeemed = request.loyaltyPointsRedeemed ?? 0;
+  const loyaltyDiscountPaise = request.loyaltyDiscountPaise ?? 0;
+  validatePayments(
+    request.payments,
+    totalPaise,
+    storeCreditAppliedPaise,
+    loyaltyPointsRedeemed,
+    loyaltyDiscountPaise,
+    request.customerId ?? null,
+  );
 
   return {
     saleId: ids.saleId,
@@ -313,6 +322,8 @@ export function buildSaleCommit(
     totalPaise,
     mrpTotalPaise,
     storeCreditAppliedPaise,
+    loyaltyPointsRedeemed,
+    loyaltyDiscountPaise,
     items,
     payments: request.payments,
     movements,
@@ -475,6 +486,8 @@ function validatePayments(
   payments: CreateSaleRequest['payments'],
   totalPaise: number,
   storeCreditAppliedPaise: number,
+  loyaltyPointsRedeemed: number,
+  loyaltyDiscountPaise: number,
   customerId: string | null,
 ): void {
   if (storeCreditAppliedPaise < 0) {
@@ -483,11 +496,18 @@ function validatePayments(
   if (storeCreditAppliedPaise > 0 && !customerId) {
     throw new DomainError('VALIDATION_ERROR', 'Store credit requires a customer');
   }
+  if (loyaltyPointsRedeemed < 0 || loyaltyDiscountPaise < 0) {
+    throw new DomainError('VALIDATION_ERROR', 'Loyalty points redeemed cannot be negative');
+  }
+  if (loyaltyPointsRedeemed > 0 && !customerId) {
+    throw new DomainError('VALIDATION_ERROR', 'Redeeming loyalty points requires a customer');
+  }
   const paid = payments.reduce((sum, p) => sum + p.amountPaise, 0);
-  if (paid + storeCreditAppliedPaise !== totalPaise) {
+  const covered = paid + storeCreditAppliedPaise + loyaltyDiscountPaise;
+  if (covered !== totalPaise) {
     throw new DomainError(
       'VALIDATION_ERROR',
-      `Payment total plus store credit (${paid + storeCreditAppliedPaise}) must equal sale total (${totalPaise})`,
+      `Payment total plus store credit and loyalty discount (${covered}) must equal sale total (${totalPaise})`,
     );
   }
 }

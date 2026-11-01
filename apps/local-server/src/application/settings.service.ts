@@ -25,9 +25,20 @@ export interface ShopSettings {
   logoPath: string | null;
   /** Print header configuration; always complete — see header-config.ts. */
   receiptHeader: ReceiptHeaderConfig;
+  /** Loyalty programme settings (migration 055); off by default. */
+  loyalty: LoyaltySettings;
+}
+
+export interface LoyaltySettings {
+  enabled: boolean;
+  /** Points earned per Rs 100 of the sale total. */
+  pointsPer100: number;
+  /** Value of one redeemed point, in paise. */
+  pointValuePaise: number;
 }
 
 export interface UpdateShopSettingsPatch {
+  loyalty?: { [K in keyof LoyaltySettings]?: LoyaltySettings[K] | undefined } | undefined;
   name?: string | undefined;
   address?: string | null | undefined;
   phone?: string | null | undefined;
@@ -57,8 +68,12 @@ export async function getShopSettings(db: DbClient, shopId: string): Promise<Sho
     drug_license_number: string | null;
     logo_path: string | null;
     receipt_header_json: string | null;
+    loyalty_enabled: number;
+    loyalty_points_per_100: number;
+    loyalty_point_value_paise: number;
   }>(
-    `SELECT id, name, business_type, tax_config_json, invoice_prefix, address, phone, gst_number, drug_license_number, logo_path, receipt_header_json
+    `SELECT id, name, business_type, tax_config_json, invoice_prefix, address, phone, gst_number, drug_license_number, logo_path, receipt_header_json,
+            loyalty_enabled, loyalty_points_per_100, loyalty_point_value_paise
      FROM shops WHERE id = ?`,
     shopId,
   );
@@ -84,6 +99,11 @@ export async function getShopSettings(db: DbClient, shopId: string): Promise<Sho
     drugLicenseNumber: row.drug_license_number,
     logoPath: row.logo_path,
     receiptHeader: parseReceiptHeader(row.receipt_header_json),
+    loyalty: {
+      enabled: Number(row.loyalty_enabled) === 1,
+      pointsPer100: Number(row.loyalty_points_per_100),
+      pointValuePaise: Number(row.loyalty_point_value_paise),
+    },
   };
 }
 
@@ -122,8 +142,18 @@ async function applyShopSettingsPatch(
   ) as Partial<ReceiptHeaderConfig>;
   const receiptHeader: ReceiptHeaderConfig = { ...existing.receiptHeader, ...headerPatch };
 
+  const loyalty: LoyaltySettings = {
+    enabled: patch.loyalty?.enabled ?? existing.loyalty.enabled,
+    pointsPer100: patch.loyalty?.pointsPer100 ?? existing.loyalty.pointsPer100,
+    pointValuePaise: patch.loyalty?.pointValuePaise ?? existing.loyalty.pointValuePaise,
+  };
+  if (loyalty.enabled && (loyalty.pointsPer100 <= 0 || loyalty.pointValuePaise <= 0)) {
+    throw AppError.validation('Set both the points earned per ₹100 and the value of one point before enabling loyalty');
+  }
+
   await db.run(
-    `UPDATE shops SET name = ?, address = ?, phone = ?, gst_number = ?, drug_license_number = ?, invoice_prefix = ?, receipt_header_json = ?, updated_at = ?
+    `UPDATE shops SET name = ?, address = ?, phone = ?, gst_number = ?, drug_license_number = ?, invoice_prefix = ?, receipt_header_json = ?,
+       loyalty_enabled = ?, loyalty_points_per_100 = ?, loyalty_point_value_paise = ?, updated_at = ?
      WHERE id = ?`,
     patch.name ?? existing.name,
     patch.address !== undefined ? patch.address : existing.address,
@@ -132,6 +162,9 @@ async function applyShopSettingsPatch(
     patch.drugLicenseNumber !== undefined ? patch.drugLicenseNumber : existing.drugLicenseNumber,
     patch.invoicePrefix ?? existing.invoicePrefix,
     serializeReceiptHeader(receiptHeader),
+    loyalty.enabled ? 1 : 0,
+    loyalty.pointsPer100,
+    loyalty.pointValuePaise,
     new Date().toISOString(),
     shopId,
   );

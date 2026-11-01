@@ -3,7 +3,9 @@ import {
   createTenantSchema,
   createTenantUserSchema,
   issueLicenseSchema,
+  rejectRenewalRequestSchema,
   renewLicenseSchema,
+  renewalRequestListQuerySchema,
   resetTenantUserPasswordSchema,
   setTerminalEntitlementSchema,
   setUserSeatEntitlementSchema,
@@ -25,6 +27,12 @@ import {
   revokeLicense,
   setTenantActive,
 } from '../application/tenant-admin.service.js';
+import {
+  approveRenewalRequest,
+  countPendingRenewalRequests,
+  listRenewalRequests,
+  rejectRenewalRequest,
+} from '../application/renewal-requests.service.js';
 import {
   createTenantUser,
   listTenantActivity,
@@ -57,11 +65,15 @@ import { runInTransaction } from '../infrastructure/database/connection.js';
 import { hashPassword } from '../infrastructure/auth/password.js';
 import { AppError } from '../shared/errors/app-error.js';
 import { authorizeExact, createAuthenticateMiddleware } from '../shared/middleware/auth.middleware.js';
+import { openProof } from '../infrastructure/renewal-proof.js';
+import { notifyPharmacyOfDecision } from '../application/renewal-notifications.js';
+import { createRenewalMailer } from '../infrastructure/notifications/renewal-mailer.js';
 import { invalidateLicenseCache } from '../shared/middleware/license-guard.middleware.js';
 import { isSessionRevoked } from '../infrastructure/database/repositories/auth.repository.js';
 import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
 
 const tenantIdParamSchema = z.object({ tenantId: z.string().min(1) });
+const requestIdParamSchema = z.object({ requestId: z.string().min(1) });
 const licenseIdParamSchema = z.object({ tenantId: z.string().min(1), licenseId: z.string().min(1) });
 const tenantTerminalParamSchema = z.object({ tenantId: z.string().min(1), terminalId: z.string().min(1) });
 const tenantUserIdParamSchema = z.object({ tenantId: z.string().min(1), userId: z.string().min(1) });
@@ -74,6 +86,7 @@ export async function registerAdminRoutes(
     platformMail: null,
     platformWhatsapp: null,
   },
+  renewalProofDir = './data/renewal-proofs',
 ): Promise<void> {
   const tokenSigner = createTokenSigner(jwtSecret);
   const authenticate = createAuthenticateMiddleware(
@@ -256,6 +269,73 @@ export async function registerAdminRoutes(
       // transaction is committed and the cache can't go stale on rollback.
       invalidateLicenseCache(tenantId);
       reply.status(201).send({ success: true, data: tenant, requestId: request.id });
+    },
+  );
+
+  // Renewal requests a pharmacy paid by UPI. The vendor verifies the money in the bank, then approves
+  // (extends the license atomically) or rejects. Pharmacy-side create/cancel arrive in slice 2.
+  app.get(
+    '/v1/admin/renewal-requests',
+    { preHandler: [authenticate, requireTenantManage] },
+    async (request, reply) => {
+      const { status } = renewalRequestListQuerySchema.parse(request.query);
+      const [items, pendingCount] = await Promise.all([
+        listRenewalRequests(db.db, status),
+        countPendingRenewalRequests(db.db),
+      ]);
+      reply.status(200).send({ success: true, data: { items, pendingCount }, requestId: request.id });
+    },
+  );
+
+  // The pharmacy's payment screenshot. Authenticated like everything else here, so the portal
+  // fetches it with its Bearer token and shows it from a blob URL.
+  app.get(
+    '/v1/admin/renewal-requests/:requestId/proof',
+    { preHandler: [authenticate, requireTenantManage] },
+    async (request, reply) => {
+      const { requestId } = requestIdParamSchema.parse(request.params);
+      const row = await db.db.get<{ proof_path: string | null }>(
+        'SELECT proof_path FROM license_renewal_requests WHERE id = ?',
+        requestId,
+      );
+      const proof = row?.proof_path ? openProof(renewalProofDir, row.proof_path) : null;
+      if (!proof) throw AppError.notFound('No proof was attached to this request');
+      reply
+        .header('Content-Type', proof.mime)
+        .header('Content-Disposition', 'inline')
+        .header('X-Content-Type-Options', 'nosniff')
+        .header('Cache-Control', 'private, no-store');
+      return reply.send(proof.stream);
+    },
+  );
+
+  app.post(
+    '/v1/admin/renewal-requests/:requestId/approve',
+    { preHandler: [authenticate, requireTenantManage] },
+    async (request, reply) => {
+      const { requestId } = requestIdParamSchema.parse(request.params);
+      const result = await approveRenewalRequest(db.pool, requestId, request.auth!.sub);
+      // Post-commit, same as the direct renew above.
+      invalidateLicenseCache(result.tenantId);
+      void notifyPharmacyOfDecision(db.db, createRenewalMailer(db.db, platform, request.log), result.tenantId, {
+        status: 'APPROVED',
+      }).catch((error: unknown) => request.log.error({ err: error }, 'Renewal approval notification failed'));
+      reply.status(200).send({ success: true, data: result, requestId: request.id });
+    },
+  );
+
+  app.post(
+    '/v1/admin/renewal-requests/:requestId/reject',
+    { preHandler: [authenticate, requireTenantManage] },
+    async (request, reply) => {
+      const { requestId } = requestIdParamSchema.parse(request.params);
+      const body = rejectRenewalRequestSchema.parse(request.body);
+      const rejected = await rejectRenewalRequest(db.pool, requestId, request.auth!.sub, body.reason);
+      void notifyPharmacyOfDecision(db.db, createRenewalMailer(db.db, platform, request.log), rejected.tenantId, {
+        status: 'REJECTED',
+        reason: body.reason,
+      }).catch((error: unknown) => request.log.error({ err: error }, 'Renewal rejection notification failed'));
+      reply.status(200).send({ success: true, data: { id: requestId }, requestId: request.id });
     },
   );
 

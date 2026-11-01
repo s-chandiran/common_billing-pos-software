@@ -3,6 +3,7 @@ const REFRESH_KEY = 'pos.refreshToken';
 const USER_KEY = 'pos.user';
 const TENANT_KEY = 'pos.tenant';
 const LICENSE_KEY = 'pos.license';
+const RENEWAL_KEY = 'pos.renewalToken';
 
 export interface StoredUser {
   id: string;
@@ -81,7 +82,26 @@ export function userHasPermission(permission: string): boolean {
   return permissions.includes('*') || permissions.includes(permission);
 }
 
+/** A renewal-only session (licence expired): one short-lived token that opens the Subscription
+ *  screen and nothing else. Stored apart from the access token on purpose, so no other screen
+ *  or the silent-refresh path ever picks it up. */
+export function saveRenewalSession(
+  renewalToken: string,
+  user: { id: string; username: string; displayName: string; roleName: string },
+  tenant: StoredTenant,
+): void {
+  clearSession();
+  sessionStorage.setItem(RENEWAL_KEY, renewalToken);
+  sessionStorage.setItem(USER_KEY, JSON.stringify({ ...user, permissions: [] }));
+  sessionStorage.setItem(TENANT_KEY, JSON.stringify(tenant));
+}
+
+export function getRenewalToken(): string | null {
+  return sessionStorage.getItem(RENEWAL_KEY);
+}
+
 export function clearSession(): void {
+  sessionStorage.removeItem(RENEWAL_KEY);
   sessionStorage.removeItem(ACCESS_KEY);
   sessionStorage.removeItem(REFRESH_KEY);
   sessionStorage.removeItem(USER_KEY);

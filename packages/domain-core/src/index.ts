@@ -14,6 +14,8 @@ export type {
   PasswordResetTokenRecord,
   PasswordResetTokenRepository,
   RefreshResult,
+  RenewalOnlyLoginResult,
+  RenewalTokenPayload,
   SessionRecord,
   SessionRepository,
   TransactionRunner,
@@ -77,6 +79,7 @@ export { SalesService } from './sales/sales.service.js';
 export { buildSaleCommit, formatInvoiceNumber } from './sales/build-sale-commit.js';
 export { buildReturnCommit, formatReturnNumber, formatVoidNumber } from './sales/build-return-commit.js';
 export { splitGst } from './sales/gst.js';
+export { earnedPointsToReverse, loyaltyDiscountFor, loyaltyPointsEarned } from './sales/loyalty.js';
 export type { GstSplit } from './sales/gst.js';
 export type {
   CreateSaleRequest,

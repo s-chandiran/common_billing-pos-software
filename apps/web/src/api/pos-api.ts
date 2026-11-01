@@ -40,6 +40,18 @@ export interface LoginResult {
   };
 }
 
+/** Correct credentials, but the pharmacy's licence has expired and this user may renew it. */
+export interface RenewalOnlyLoginResult {
+  renewalOnly: true;
+  renewalToken: string;
+  expiresInSeconds: number;
+  user: { id: string; username: string; displayName: string; roleName: string };
+  tenant: { id: string; code: string; displayName: string };
+  shop: { id: string };
+  license?: { planCode: string | null; planName: string | null; expiresAt: string };
+  message: string;
+}
+
 export interface ProductSearchResult {
   id: string;
   name: string;
@@ -75,6 +87,9 @@ export interface SaleResult {
   totalPaise: number;
   mrpTotalPaise: number;
   storeCreditAppliedPaise: number;
+  loyaltyPointsRedeemed: number;
+  loyaltyDiscountPaise: number;
+  loyaltyPointsEarned: number;
   items: Array<{
     id: string;
     productId: string;
@@ -129,6 +144,16 @@ export interface ShopSettings {
   drugLicenseNumber: string | null;
   logoPath: string | null;
   receiptHeader: ReceiptHeaderConfig;
+  loyalty: LoyaltySettings;
+}
+
+/** Loyalty programme settings (docs/domain/customer-loyalty.md); off until the shop enables it. */
+export interface LoyaltySettings {
+  enabled: boolean;
+  /** Points earned per Rs 100 of the sale total. */
+  pointsPer100: number;
+  /** Value of one redeemed point, in paise (100 = Rs 1). */
+  pointValuePaise: number;
 }
 
 export interface DashboardTrendPoint {
@@ -213,10 +238,11 @@ export interface UpdateShopSettingsInput {
   invoicePrefix?: string;
   /** Partial: only the keys sent are changed, the rest keep their stored value. */
   receiptHeader?: Partial<ReceiptHeaderConfig>;
+  loyalty?: Partial<LoyaltySettings>;
 }
 
 export function login(tenantCode: string, username: string, password: string) {
-  return apiRequest<LoginResult>('/v1/auth/login', {
+  return apiRequest<LoginResult | RenewalOnlyLoginResult>('/v1/auth/login', {
     method: 'POST',
     body: JSON.stringify(tenantCode ? { tenantCode, username, password } : { username, password }),
   });
@@ -225,7 +251,7 @@ export function login(tenantCode: string, username: string, password: string) {
 /** Email-first login (self-signed-up pharmacy owners): no Pharmacy Code, no username.
  *  `users.email` is globally unique, so the email alone resolves the account and tenant. */
 export function loginWithEmail(email: string, password: string) {
-  return apiRequest<LoginResult>('/v1/auth/login', {
+  return apiRequest<LoginResult | RenewalOnlyLoginResult>('/v1/auth/login', {
     method: 'POST',
     body: JSON.stringify({ email, password }),
   });
@@ -433,6 +459,8 @@ export function createSale(
     payments: Array<{ method: 'CASH' | 'CARD' | 'UPI'; amountPaise: number }>;
     /** Pure payment-method substitute; requires customerId. See docs/domain/customer-store-credit.md. */
     storeCreditAppliedPaise?: number;
+    /** Points to redeem; the server derives the rupee value. Requires customerId. */
+    loyaltyPointsRedeemed?: number;
     doctorName?: string;
     customerId?: string;
     patientName?: string;
@@ -997,6 +1025,10 @@ export interface Customer {
   isActive: boolean;
   /** Running store-credit balance owed to the customer. Never negative. */
   creditBalancePaise: number;
+  /** Running loyalty-point balance. Never negative. */
+  loyaltyPoints: number;
+  /** Points earned, net of returns/voids. Floored at 0; unaffected by redemption. */
+  loyaltyEarnedNet: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -1069,7 +1101,40 @@ export function listCustomerCreditLedger(
   );
 }
 
-export type PurchaseMatchStatus = 'MATCHED' | 'UNMATCHED' | 'NEW' | 'SKIPPED';
+export type LoyaltyEntryType = 'EARN' | 'REDEEM' | 'EARN_REVERSAL' | 'REDEEM_RESTORE';
+
+export interface LoyaltyLedgerEntry {
+  id: string;
+  entryType: LoyaltyEntryType;
+  /** Signed: positive added to the balance, negative taken from it. */
+  pointsChange: number;
+  balanceAfter: number;
+  saleId: string | null;
+  invoiceNumber: string | null;
+  createdAt: string;
+}
+
+export interface LoyaltyLedgerResult {
+  items: LoyaltyLedgerEntry[];
+  total: number;
+}
+
+export function listCustomerLoyaltyLedger(
+  token: string,
+  customerId: string,
+  params: { page?: number; pageSize?: number } = {},
+) {
+  const usp = new URLSearchParams();
+  if (params.page) usp.set('page', String(params.page));
+  if (params.pageSize) usp.set('pageSize', String(params.pageSize));
+  const query = usp.toString();
+  return apiRequest<LoyaltyLedgerResult>(
+    `/v1/customers/${customerId}/loyalty-ledger${query ? `?${query}` : ''}`,
+    { token },
+  );
+}
+
+export type PurchaseMatchStatus ='MATCHED' | 'UNMATCHED' | 'NEW' | 'SKIPPED';
 export type PurchaseParseStatus = 'OK' | 'REVIEW_REQUIRED';
 export type PurchaseUnit = 'STRIP' | 'BOTTLE' | 'BOX' | 'TUBE' | 'SACHET' | 'UNIT';
 export type PurchaseBaseUnit = 'TABLET' | 'ML' | 'G' | 'CAPSULE' | 'UNIT';
@@ -1222,6 +1287,12 @@ export interface PurchaseInvoiceListResult {
 
 export function uploadPurchaseInvoice(token: string, file: File) {
   return apiUpload<PurchaseInvoiceView>('/v1/purchases/import/upload', token, file);
+}
+
+export type PurchaseSampleFormat = 'pdf' | 'csv' | 'xlsx';
+
+export function fetchPurchaseSampleBlob(token: string, format: PurchaseSampleFormat): Promise<Blob> {
+  return apiRequestBlob(`/v1/purchases/import/samples/${format}`, token);
 }
 
 export interface ConfirmUploadedPurchaseInput {
@@ -1586,5 +1657,54 @@ export function resetUserPassword(token: string, userId: string, newPassword: st
     method: 'POST',
     token,
     body: JSON.stringify({ newPassword }),
+  });
+}
+
+export type RenewalRequestStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'CANCELLED';
+
+export interface RenewalRequestView {
+  id: string;
+  planCode: string;
+  amountPaise: number;
+  paymentReference: string;
+  hasProof: boolean;
+  status: RenewalRequestStatus;
+  rejectReason: string | null;
+  createdAt: string;
+  decidedAt: string | null;
+}
+
+export interface SubscriptionOverview {
+  tenant: { id: string; code: string; displayName: string };
+  license: {
+    planCode: string | null;
+    expiresAt: string;
+    status: 'ACTIVE' | 'REVOKED';
+    expired: boolean;
+    daysRemaining: number;
+  } | null;
+  plans: Array<{ code: string; displayName: string; durationDays: number; pricePaise: number }>;
+  upi: { vpa: string; payeeName: string } | null;
+  openRequest: RenewalRequestView | null;
+  history: RenewalRequestView[];
+}
+
+/** `token` is the access token, or the renewal-only token when the licence has expired. */
+export function getSubscription(token: string) {
+  return apiRequest<SubscriptionOverview>('/v1/subscription', { token });
+}
+
+export function submitRenewalRequest(token: string, planCode: string, paymentReference: string, proof: File | null) {
+  return apiUpload<RenewalRequestView>('/v1/subscription/renewal-requests', token, proof, 'file', {
+    planCode,
+    paymentReference,
+  });
+}
+
+export function cancelRenewalRequest(token: string, requestId: string) {
+  return apiRequest<{ id: string }>(`/v1/subscription/renewal-requests/${requestId}/cancel`, {
+    method: 'POST',
+    token,
+    body: JSON.stringify({}),
   });
 }

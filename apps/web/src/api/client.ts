@@ -125,12 +125,12 @@ export async function apiRequest<T>(
 export async function apiUpload<T>(
   path: string,
   token: string,
-  file: File,
+  file: File | null,
   fieldName = 'file',
   fields?: Record<string, string>,
 ): Promise<T> {
   const body = new FormData();
-  body.append(fieldName, file);
+  if (file) body.append(fieldName, file);
   if (fields) {
     for (const [key, value] of Object.entries(fields)) body.append(key, value);
   }

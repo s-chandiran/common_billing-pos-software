@@ -42,7 +42,7 @@ EXPOSE 3000
 # container, before switching images — this Dockerfile change alone does not
 # fix permissions on a volume that already exists.
 RUN mkdir -p /app/apps/local-server/data/backups /app/apps/local-server/data/purchase-invoices \
-    /app/apps/local-server/data/shop-logos \
+    /app/apps/local-server/data/shop-logos /app/apps/local-server/data/renewal-proofs \
   && chown -R node:node /app/apps/local-server/data
 USER node
 

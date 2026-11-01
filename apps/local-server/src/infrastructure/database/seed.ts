@@ -91,6 +91,7 @@ const ALL_PERMISSIONS = [
     code: 'users.manage',
     description: 'Create and manage additional logins for this shop, within the paid seat limit',
   },
+  { code: 'subscription.manage', description: 'Request and track subscription renewals for this pharmacy' },
   { code: 'backups.create', description: 'Create backups (vendor only)' },
   { code: 'backups.restore', description: 'Restore backups (vendor only)' },
   { code: 'tenant.manage', description: 'Create/manage tenants and licenses (vendor only)' },

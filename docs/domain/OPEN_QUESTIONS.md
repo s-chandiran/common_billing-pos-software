@@ -60,3 +60,13 @@ Unresolved business questions for the customer. Never guessed — answered here,
 5. ~~4th `payments.method` value, or a separate `sales` column?~~ **RESOLVED: separate `sales.store_credit_applied_paise` column.**
 6. ~~What permission gates `POST /v1/returns`?~~ **CONFIRMED (code): `sales.return`** — distinct from `sales.create`; no stricter gate needed for credit-method refunds.
 7. ~~Can a customer with a nonzero credit balance be deactivated?~~ **RESOLVED: no, blocked while balance > 0.** (Shared answer with dues Q8.)
+
+## Subscription renewal (`docs/domain/subscription-renewal.md`) — open
+
+1. Must the vendor issue a GST tax invoice for the subscription? (out of scope until answered)
+2. Is the listed plan price GST-inclusive?
+3. Approval SLA, and should a pending request grant a temporary extension? (assumed no)
+4. Reminder channel: email only, or WhatsApp too? (assumed email only)
+5. Plan change mid-term / stacking renewals? (assumed stacking, no upgrades)
+6. Retention period for payment proof screenshots?
+7. Besides SUPER_ADMIN, who may request a renewal? (assumed nobody)

@@ -170,6 +170,8 @@ Every `<button>` gets the same behaviour from one block in `apps/web/src/styles.
 | Tenant detail | `{ tenantDetail: id }` | [admin-tenant-detail.md](admin-tenant-detail.md) |
 | Renew license | `{ renewLicense: id }` | [admin-renew-license.md](admin-renew-license.md) |
 | Notifications | `notifications` | [admin-notifications.md](admin-notifications.md) |
+| Renewals | `renewals` | [admin-renewal-requests.md](admin-renewal-requests.md) |
+| Subscription (Shop Settings tab / renewal-only screen) | `settings` tab `subscription` | [subscription.md](subscription.md) |
 
 ## Adding a screen
 

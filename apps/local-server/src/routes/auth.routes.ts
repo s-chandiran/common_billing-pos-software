@@ -140,6 +140,18 @@ export async function registerAuthRoutes(
   );
   const loginLimiter = new LoginFailureLimiter({ max: 5, windowMs: 15 * 60 * 1000 });
 
+  // An expired pharmacy's owner gets a token that only opens the Subscription screen. It is
+  // recorded separately so a support question ("how did they get in?") has an answer.
+  const auditRenewalOnlyLogin = (result: { shop: { id: string }; user: { id: string; username: string } }) =>
+    writeAuditLog(db.db, {
+      shopId: result.shop.id,
+      userId: result.user.id,
+      action: 'RENEWAL_ONLY_SESSION_ISSUED',
+      entityType: 'session',
+      entityId: null,
+      metadata: { username: result.user.username },
+    });
+
   // 5 FAILED attempts per 15 minutes per ip + pharmacy + username. Successful logins and
   // non-credential rejections (ALREADY_LOGGED_IN, licence, disabled tenant) are refunded, so a
   // cashier who signs in and out repeatedly is never locked out by their own correct password.
@@ -166,6 +178,7 @@ export async function registerAuthRoutes(
           password: emailAttempt.data.password,
           verifyPassword,
           burnPasswordCheck,
+          allowRenewalOnly: true,
         })
         .catch((error: unknown) => {
           const code = error instanceof Error && 'code' in error ? (error as { code?: unknown }).code : undefined;
@@ -177,6 +190,12 @@ export async function registerAuthRoutes(
           throw error;
         });
       loginLimiter.reset(limiterKey);
+
+      if ('renewalOnly' in result) {
+        await auditRenewalOnlyLogin(result);
+        reply.status(200).send({ success: true, data: result, requestId: request.id });
+        return;
+      }
 
       await writeAuditLog(db.db, {
         shopId: result.shop.id,
@@ -208,6 +227,7 @@ export async function registerAuthRoutes(
         password: body.password,
         verifyPassword,
         burnPasswordCheck,
+        allowRenewalOnly: true,
       })
       .catch((error: unknown) => {
         const code = error instanceof Error && 'code' in error ? (error as { code?: unknown }).code : undefined;
@@ -230,6 +250,12 @@ export async function registerAuthRoutes(
       });
     // A correct password clears this account's failure history from this IP.
     loginLimiter.reset(limiterKey);
+
+    if ('renewalOnly' in result) {
+      await auditRenewalOnlyLogin(result);
+      reply.status(200).send({ success: true, data: result, requestId: request.id });
+      return;
+    }
 
     await writeAuditLog(db.db, {
       shopId: result.shop.id,

@@ -14,16 +14,20 @@ import {
   WhatsappSettingsSection,
 } from '../components/WhatsappSettingsSection.js';
 import { EmailSettingsSection } from '../components/EmailSettingsSection.js';
+import { LoyaltySettingsSection } from '../components/LoyaltySettingsSection.js';
 import { TerminalsSection } from '../components/TerminalsSection.js';
 import { UsersSection } from '../components/UsersSection.js';
+import { SubscriptionSection } from '../components/SubscriptionSection.js';
 import { getAccessToken, userHasPermission } from '../lib/session.js';
 import { applyTheme, getStoredTheme, THEMES, type ThemeId } from '../lib/theme.js';
 
-type SettingsTab = 'info' | 'print' | 'whatsapp' | 'email' | 'terminals' | 'users' | 'theme';
+export type SettingsTab = 'info' | 'print' | 'loyalty' | 'whatsapp' | 'email' | 'terminals' | 'users' | 'subscription' | 'theme';
 
 interface ShopSettingsPageProps {
   onBack: () => void;
   onSaved?: (name: string) => void;
+  /** Tab to open first (the expiry banner opens Subscription). */
+  initialTab?: SettingsTab;
 }
 
 // Mirrors the server defaults (header-config.ts) so the form has something
@@ -91,7 +95,7 @@ function LogoHistoryThumb({ token, id }: { token: string; id: string }) {
   );
 }
 
-export function ShopSettingsPage({ onBack, onSaved }: ShopSettingsPageProps) {
+export function ShopSettingsPage({ onBack, onSaved, initialTab = 'info' }: ShopSettingsPageProps) {
   const token = getAccessToken();
 
   const [settings, setSettings] = useState<ShopSettings | null>(null);
@@ -110,7 +114,7 @@ export function ShopSettingsPage({ onBack, onSaved }: ShopSettingsPageProps) {
   const [logoFileName, setLogoFileName] = useState<string | null>(null);
   const [uploadingLogo, setUploadingLogo] = useState(false);
   const [logoHistory, setLogoHistory] = useState<LogoHistoryEntry[]>([]);
-  const [tab, setTab] = useState<SettingsTab>('info');
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [theme, setTheme] = useState<ThemeId>(getStoredTheme);
   const logoObjectUrlRef = useRef<string | null>(null);
   const logoInputRef = useRef<HTMLInputElement>(null);
@@ -228,10 +232,12 @@ export function ShopSettingsPage({ onBack, onSaved }: ShopSettingsPageProps) {
   const tabs: Array<{ id: SettingsTab; label: string }> = [
     { id: 'info', label: 'Pharmacy Info' },
     { id: 'print', label: 'Print Header' },
+    ...(userHasPermission('settings.update') ? [{ id: 'loyalty' as const, label: 'Loyalty' }] : []),
     ...(showWhatsapp ? [{ id: 'whatsapp' as const, label: 'WhatsApp' }] : []),
     ...(showWhatsapp ? [{ id: 'email' as const, label: 'Email report' }] : []),
     ...(userHasPermission('terminals.manage') ? [{ id: 'terminals' as const, label: 'POS Terminals' }] : []),
     ...(userHasPermission('users.manage') ? [{ id: 'users' as const, label: 'Users' }] : []),
+    ...(userHasPermission('subscription.manage') ? [{ id: 'subscription' as const, label: 'Subscription' }] : []),
     { id: 'theme', label: 'Theme' },
   ];
 
@@ -545,6 +551,10 @@ export function ShopSettingsPage({ onBack, onSaved }: ShopSettingsPageProps) {
                 SUPER_ADMIN-gated endpoints, so this screen never fetches a WhatsApp token
                 for a user who is not allowed to see one. The server enforces the same
                 gate; the tab is also hidden when the user lacks it. */}
+            {tab === 'loyalty' && settings && userHasPermission('settings.update') ? (
+              <LoyaltySettingsSection initial={settings.loyalty} />
+            ) : null}
+
             {tab === 'whatsapp' && settings && showWhatsapp ? (
               <WhatsappSettingsSection shopName={settings.name} />
             ) : null}
@@ -556,6 +566,8 @@ export function ShopSettingsPage({ onBack, onSaved }: ShopSettingsPageProps) {
             {tab === 'terminals' && userHasPermission('terminals.manage') ? <TerminalsSection /> : null}
 
             {tab === 'users' && userHasPermission('users.manage') ? <UsersSection /> : null}
+
+            {tab === 'subscription' && userHasPermission('subscription.manage') ? <SubscriptionSection /> : null}
 
             {tab === 'theme' ? (
               <div className="settings-section">

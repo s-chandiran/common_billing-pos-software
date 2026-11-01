@@ -53,6 +53,10 @@ services:
       BACKUP_DIR: /app/apps/local-server/data/backups
       PURCHASE_INVOICE_DIR: /app/apps/local-server/data/purchase-invoices
       SHOP_LOGO_DIR: /app/apps/local-server/data/shop-logos
+      RENEWAL_PROOF_DIR: /app/apps/local-server/data/renewal-proofs
+      SUBSCRIPTION_UPI_VPA: ${SUBSCRIPTION_UPI_VPA:-}
+      SUBSCRIPTION_UPI_PAYEE: ${SUBSCRIPTION_UPI_PAYEE:-}
+      SUBSCRIPTION_NOTIFY_EMAIL: ${SUBSCRIPTION_NOTIFY_EMAIL:-}
       LOG_LEVEL: info
       FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:3080}
       # The web service's nginx is the only thing in front of the API here, and it sets
@@ -115,6 +119,7 @@ services:
       - retail_pos_backups:/app/apps/local-server/data/backups
       - retail_pos_purchase_invoices:/app/apps/local-server/data/purchase-invoices
       - retail_pos_shop_logos:/app/apps/local-server/data/shop-logos
+      - retail_pos_renewal_proofs:/app/apps/local-server/data/renewal-proofs
       # Host directory for an optional extra CA cert (see NODE_EXTRA_CA_CERTS above).
       # Always mounted — empty by default and harmless when NODE_EXTRA_CA_CERTS is unset.
       - ./certs/mail:/app/certs/mail:ro
@@ -162,3 +167,4 @@ volumes:
   retail_pos_backups:
   retail_pos_purchase_invoices:
   retail_pos_shop_logos:
+  retail_pos_renewal_proofs:
