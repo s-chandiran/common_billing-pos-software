@@ -1,5 +1,12 @@
 import { DomainError } from '../errors/domain-error.js';
-import { addGstCapped, splitGst } from './gst.js';
+import { addGstCapped } from './gst.js';
+import {
+  lineExGstPaise,
+  lineMrpCapPaise,
+  priceLine,
+  splitGstAmount,
+  unitFromPack,
+} from '@retail-pos/shared-utils';
 import type {
   CreateSaleRequest,
   FefoAllocator,
@@ -87,66 +94,180 @@ function resolveUnitPrice(line: SaleLineRequest, product: SaleProductContext, ba
   return line.unitPricePaise;
 }
 
-/** Charged price for one whole strip, mirroring chargedUnitPrice()'s retail-vs-pharmacy rule
- *  but capped at the whole-strip MRP (`batch.mrpPaise * unitsPerPack`, since batch.mrpPaise
- *  itself is stored per base unit/tablet — see docs/DATABASE.md). */
-function chargedStripPrice(
-  stripPricePaise: number,
-  unitsPerPack: number,
-  product: SaleProductContext,
-  batch: FefoBatch | undefined,
-): number {
-  if (batch == null) return stripPricePaise;
-  return addGstCapped(stripPricePaise, product.gstRatePercent, batch.mrpPaise * unitsPerPack).chargedPaise;
+/** One stock allocation of a request line: a FEFO chunk, the pinned batch, or (retail) no batch. */
+interface LineChunk {
+  batch: FefoBatch | undefined;
+  quantity: number;
+}
+
+/** How one chunk is priced, ex-GST (pharmacy) or GST-inclusive (retail). */
+interface ChunkBasis {
+  /** PACK: whole strips at the exact strip price + loose tablets at the derived tablet price (R2).
+   *  UNIT: a flat per-unit price × quantity (no strip pricing, or a reviewer-typed tablet price). */
+  kind: 'PACK' | 'UNIT';
+  pricePaise: number;
+  unitsPerPack: number | null;
+  /** Exact strip MRP (or per-unit MRP when there is no strip); null = no ceiling. */
+  packMrpPaise: number | null;
+  mrpUnits: number | null;
+}
+
+/** Turns an engine RangeError (bad input, discount larger than the line) into a 422. */
+function engine<T>(compute: () => T): T {
+  try {
+    return compute();
+  } catch (err) {
+    if (err instanceof RangeError) throw new DomainError('VALIDATION_ERROR', err.message);
+    throw err;
+  }
 }
 
 /**
- * Exact gross charge for `quantity` base units (tablets) of a line/chunk — fixes the
- * rounding-amplification bug where a rounded per-tablet price (`round(stripPrice /
- * unitsPerPack)`, the only option when no explicit tablet price is stored) got multiplied by
- * a potentially large tablet quantity, so the rounding error scaled with quantity sold.
- *
- * When a product/batch has strip pricing but no stored per-tablet price, split `quantity`
- * into whole strips (charged EXACTLY off the real, un-rounded strip price — no rounding at
- * any `stripCount`) plus a loose-tablet remainder bounded to `unitsPerPack - 1` tablets
- * (still charged at the rounded per-tablet rate — the only rounding left, now bounded
- * instead of scaling). Every other case (no strip pricing, or an explicit stored tablet
- * price already exact) charges `resolvedUnitPricePaise * quantity` directly, unchanged.
- *
- * `unitPricePaise` in the returned value is a weighted-average display figure only —
- * `grossPaise` is the authoritative charge. See docs/BUSINESS_RULES.md § strip/tablet pricing.
+ * Decides how a chunk is priced. The client's unitPricePaise is still validated exactly as before
+ * (resolveUnitPrice — a per-tablet, GST-inclusive figure the till shows), but it only selects WHICH
+ * ex-GST rate applies; the amount itself comes from the pricing engine (docs/domain/pricing-
+ * engine.md). The derived rate (strip ÷ tablets, also what an imported batch stores) means whole
+ * strips are charged off the exact strip price; only a genuinely different typed tablet price is
+ * charged tablet × quantity.
  */
-function resolveLineGross(
-  line: SaleLineRequest,
-  product: SaleProductContext,
-  batch: FefoBatch | undefined,
-  quantity: number,
-): { grossPaise: number; unitPricePaise: number } {
+function chunkBasis(line: SaleLineRequest, product: SaleProductContext, batch: FefoBatch | undefined): ChunkBasis {
   const resolvedUnitPricePaise = resolveUnitPrice(line, product, batch);
-
   const coherentBatch = batch != null && batch.unitsPerPack != null;
   const unitsPerPack = coherentBatch ? batch!.unitsPerPack : product.unitsPerPack;
   const stripPricePaise = coherentBatch ? batch!.sellingPricePaise : product.sellingPricePaise;
+  const tabletPricePaise = coherentBatch ? batch!.unitSellingPricePaise : product.unitSellingPricePaise;
+  const units = unitsPerPack != null && unitsPerPack > 0 ? unitsPerPack : null;
 
-  // The rate in effect is the rounded per-tablet figure (round(strip / unitsPerPack)) whenever the
-  // resolved price equals it — true for an imported batch, whose confirm stores exactly that figure
-  // as unit_selling_price_paise. Only a genuinely different per-tablet price (a reviewer-typed one,
-  // submitted by the client) is charged tablet × quantity as-is.
-  const derivedUnitPricePaise =
-    unitsPerPack != null && unitsPerPack > 0
-      ? chargedUnitPrice(Math.round(stripPricePaise / unitsPerPack), product, batch)
-      : null;
-  const usingDerivedRate = derivedUnitPricePaise != null && resolvedUnitPricePaise === derivedUnitPricePaise;
-  if (!usingDerivedRate) {
-    return { grossPaise: resolvedUnitPricePaise * quantity, unitPricePaise: resolvedUnitPricePaise };
+  // MRP ceiling: the exact strip MRP (migration 065) when stored, else per-tablet × tablets (the
+  // estimate the till has always enforced, R6). Retail (no batch) has no MRP.
+  const packMrpPaise =
+    batch == null || !(batch.mrpPaise > 0 || (batch.mrpPackPaise ?? 0) > 0)
+      ? null
+      : units != null
+        ? (batch.mrpPackPaise ?? batch.mrpPaise * units)
+        : batch.mrpPaise;
+
+  if (units != null) {
+    const derivedExGst = unitFromPack(stripPricePaise, units);
+    if (resolvedUnitPricePaise === chargedUnitPrice(derivedExGst, product, batch)) {
+      return { kind: 'PACK', pricePaise: stripPricePaise, unitsPerPack: units, packMrpPaise, mrpUnits: units };
+    }
+    if (tabletPricePaise != null && resolvedUnitPricePaise === chargedUnitPrice(tabletPricePaise, product, batch)) {
+      return { kind: 'UNIT', pricePaise: tabletPricePaise, unitsPerPack: null, packMrpPaise, mrpUnits: units };
+    }
+  }
+  return { kind: 'UNIT', pricePaise: stripPricePaise, unitsPerPack: null, packMrpPaise, mrpUnits: units };
+}
+
+/** Splits `total` across `weights` in proportion: floor per share, the last positive weight takes
+ *  the exact remainder (same rule as bill-discount proration), so shares always sum to `total`. */
+function apportion(total: number, weights: number[]): number[] {
+  const weightTotal = weights.reduce((sum, w) => sum + w, 0);
+  const shares = weights.map(() => 0);
+  if (total === 0) return shares;
+  let last = -1;
+  weights.forEach((w, i) => {
+    if (w > 0) last = i;
+  });
+  if (last === -1) {
+    shares[shares.length - 1] = total;
+    return shares;
+  }
+  let allocated = 0;
+  weights.forEach((w, i) => {
+    if (w <= 0) return;
+    shares[i] = i === last ? total - allocated : Math.floor((total * w) / weightTotal);
+    allocated += shares[i]!;
+  });
+  return shares;
+}
+
+/**
+ * Prices one request line through the engine and writes one SaleCommitItem per chunk.
+ *
+ * 1. Chunks with identical pricing are grouped and priced on their combined quantity, so a FEFO
+ *    split between two batches of the same strip price still charges whole strips exactly — the
+ *    same figure the POS cart previews for the line (R2).
+ * 2. The whole line is priced ONCE: MRP cap first, then the line discount (ex-GST for pharmacy),
+ *    then GST once (R1, R3, R4). Retail lines are GST-inclusive (R5).
+ * 3. The line's taxable, discount and GST are shared out to the chunks by their ex-GST weight, so
+ *    the stored sale_items rows always sum to exactly the line the cashier saw.
+ */
+function priceLineChunks(
+  line: SaleLineRequest,
+  product: SaleProductContext,
+  chunks: LineChunk[],
+  discountPaise: number,
+  nextItemId: () => string,
+): SaleCommitItem[] {
+  const bases = chunks.map((chunk) => chunkBasis(line, product, chunk.batch));
+  const exGst = chunks.map(() => 0);
+  const caps: Array<number | null> = chunks.map(() => null);
+
+  const groups = new Map<string, number[]>();
+  bases.forEach((basis, i) => {
+    const key = `${basis.kind}|${basis.pricePaise}|${basis.unitsPerPack}|${basis.packMrpPaise}|${basis.mrpUnits}`;
+    groups.set(key, [...(groups.get(key) ?? []), i]);
+  });
+  for (const indexes of groups.values()) {
+    const basis = bases[indexes[0]!]!;
+    const quantities = indexes.map((i) => chunks[i]!.quantity);
+    const groupQty = quantities.reduce((sum, q) => sum + q, 0);
+    const groupExGst = engine(() =>
+      lineExGstPaise({ packExGstPaise: basis.pricePaise, unitsPerPack: basis.unitsPerPack, baseQty: groupQty }),
+    );
+    const groupCap = engine(() =>
+      lineMrpCapPaise({ packMrpPaise: basis.packMrpPaise, unitsPerPack: basis.mrpUnits, baseQty: groupQty }),
+    );
+    apportion(groupExGst, quantities).forEach((share, k) => (exGst[indexes[k]!] = share));
+    if (groupCap != null) apportion(groupCap, quantities).forEach((share, k) => (caps[indexes[k]!] = share));
   }
 
-  const stripCount = Math.floor(quantity / unitsPerPack!);
-  const looseQty = quantity - stripCount * unitsPerPack!;
-  const chargedStripPaise = chargedStripPrice(stripPricePaise, unitsPerPack!, product, batch);
-  const grossPaise = stripCount * chargedStripPaise + looseQty * resolvedUnitPricePaise;
-  const unitPricePaise = quantity > 0 ? Math.round(grossPaise / quantity) : resolvedUnitPricePaise;
-  return { grossPaise, unitPricePaise };
+  const isRetail = !product.isPharmacy;
+  const lineExGst = exGst.reduce((sum, v) => sum + v, 0);
+  const lineCap = caps.every((c) => c != null) ? caps.reduce<number>((sum, c) => sum + (c ?? 0), 0) : null;
+  const priced = engine(() =>
+    priceLine({
+      basePaise: lineExGst,
+      discountPaise,
+      gstRatePercent: product.gstRatePercent,
+      mrpCapPaise: isRetail ? null : lineCap,
+      taxMode: isRetail ? 'GST_INCLUSIVE' : 'GST_ON_TOP',
+    }),
+  );
+
+  const discountShares = apportion(priced.discountPaise, exGst);
+  const taxableShares = apportion(priced.taxablePaise, exGst);
+  const gstShares = apportion(priced.gstPaise, exGst);
+  const halfRate = product.gstRatePercent / 2;
+
+  return chunks.map((chunk, i) => {
+    const gst = splitGstAmount(gstShares[i]!, 'CGST_SGST');
+    const lineTotalPaise = taxableShares[i]! + gstShares[i]!;
+    // Display-only weighted per-unit figure; lineTotalPaise is the authoritative charge.
+    const unitPricePaise = chunk.quantity > 0 ? Math.round(lineTotalPaise / chunk.quantity) : 0;
+    return {
+      id: nextItemId(),
+      productId: product.id,
+      productName: product.name,
+      batchId: chunk.batch?.id ?? null,
+      batchNumber: chunk.batch?.batchNumber ?? null,
+      expiryDate: chunk.batch?.expiryDate ?? null,
+      hsnCode: product.hsnCode ?? null,
+      packSize: product.packSize ?? null,
+      quantity: chunk.quantity,
+      unitPricePaise,
+      discountPaise: discountShares[i]!,
+      lineTotalPaise,
+      // MRP of the stock sold (exact strip MRP when stored). Retail has no MRP and keeps its
+      // pre-discount charged amount, as before.
+      mrpPaise: isRetail ? exGst[i]! : (caps[i] ?? (chunk.batch?.mrpPaise ?? 0) * chunk.quantity),
+      cgstRatePercent: product.gstRatePercent > 0 ? halfRate : 0,
+      cgstPaise: gst.cgstPaise,
+      sgstRatePercent: product.gstRatePercent > 0 ? halfRate : 0,
+      sgstPaise: gst.sgstPaise,
+    };
+  });
 }
 
 function cloneBatches(source: Map<string, FefoBatch[]>): Map<string, FefoBatch[]> {
@@ -182,7 +303,7 @@ export function buildSaleCommit(
   // Pinned sticker lines reserve their batch before any FEFO pass, so a normal line
   // later on the same bill cannot take those units. The working copy is request-local.
   const workingBatches = cloneBatches(context.batchesByProduct);
-  const pinnedByIndex = new Map<number, SaleCommitItem[]>();
+  const pinnedByIndex = new Map<number, LineChunk[]>();
 
   for (let index = 0; index < request.items.length; index++) {
     const line = request.items[index]!;
@@ -194,10 +315,7 @@ export function buildSaleCommit(
     if (!product.isPharmacy) {
       throw new DomainError('VALIDATION_ERROR', 'A batch can only be pinned on a pharmacy product.');
     }
-    pinnedByIndex.set(
-      index,
-      buildPinnedLines(line, product, workingBatches.get(product.id) ?? [], context.today, ids.nextItemId),
-    );
+    pinnedByIndex.set(index, allocatePinned(line, product, workingBatches.get(product.id) ?? [], context.today));
   }
 
   for (let index = 0; index < request.items.length; index++) {
@@ -207,30 +325,18 @@ export function buildSaleCommit(
       throw new DomainError('NOT_FOUND', `Product not found: ${line.productId}`);
     }
 
+    // Pharmacy: ex-GST discount, taken before GST (pricing-engine.md R3). Retail: off the
+    // GST-inclusive price (R5). Either way it can never exceed the line.
     const discountPaise = line.discountPaise ?? 0;
     if (discountPaise < 0) {
       throw new DomainError('VALIDATION_ERROR', 'Discount cannot be negative');
     }
 
     if (product.isPharmacy) {
-      const batchLines = line.batchId
+      const chunks = line.batchId
         ? pinnedByIndex.get(index)!
-        : buildPharmacyLines(
-            line,
-            product,
-            workingBatches.get(product.id) ?? [],
-            context.today,
-            allocateFefo,
-            ids.nextItemId,
-          );
-      applyLineDiscount(batchLines, discountPaise);
-      for (const item of batchLines) {
-        const gst = splitGst(item.lineTotalPaise, product.gstRatePercent);
-        item.cgstRatePercent = gst.cgstRatePercent;
-        item.cgstPaise = gst.cgstPaise;
-        item.sgstRatePercent = gst.sgstRatePercent;
-        item.sgstPaise = gst.sgstPaise;
-      }
+        : allocatePharmacy(line, product, workingBatches.get(product.id) ?? [], context.today, allocateFefo);
+      const batchLines = priceLineChunks(line, product, chunks, discountPaise, ids.nextItemId);
       items.push(...batchLines);
       for (const item of batchLines) {
         movements.push({
@@ -247,33 +353,9 @@ export function buildSaleCommit(
           `Insufficient stock for "${product.name}": ${line.quantity} requested, ${balance} available.`,
         );
       }
-
-      const { grossPaise: gross, unitPricePaise } = resolveLineGross(line, product, undefined, line.quantity);
-      if (discountPaise > gross) {
-        throw new DomainError('VALIDATION_ERROR', 'Discount exceeds line total');
-      }
-
-      const lineTotalPaise = gross - discountPaise;
-      const gst = splitGst(lineTotalPaise, product.gstRatePercent);
-      items.push({
-        id: ids.nextItemId(),
-        productId: product.id,
-        productName: product.name,
-        batchId: null,
-        batchNumber: null,
-        expiryDate: null,
-        hsnCode: product.hsnCode ?? null,
-        packSize: product.packSize ?? null,
-        quantity: line.quantity,
-        unitPricePaise,
-        discountPaise,
-        lineTotalPaise,
-        mrpPaise: unitPricePaise * line.quantity,
-        cgstRatePercent: gst.cgstRatePercent,
-        cgstPaise: gst.cgstPaise,
-        sgstRatePercent: gst.sgstRatePercent,
-        sgstPaise: gst.sgstPaise,
-      });
+      items.push(
+        ...priceLineChunks(line, product, [{ batch: undefined, quantity: line.quantity }], discountPaise, ids.nextItemId),
+      );
       movements.push({
         productId: product.id,
         batchId: null,
@@ -330,13 +412,12 @@ export function buildSaleCommit(
   };
 }
 
-function buildPinnedLines(
+function allocatePinned(
   line: SaleLineRequest,
   product: SaleProductContext,
   batches: FefoBatch[],
   today: string,
-  nextItemId: () => string,
-): SaleCommitItem[] {
+): LineChunk[] {
   const batch = batches.find((item) => item.id === line.batchId);
   if (!batch) {
     throw new DomainError('NOT_FOUND', `Batch not found for "${product.name}".`);
@@ -354,40 +435,20 @@ function buildPinnedLines(
       `Insufficient stock for "${product.name}" batch ${batch.batchNumber}: ${line.quantity} requested, ${sellable} available.`,
     );
   }
-
-  const { grossPaise: gross, unitPricePaise } = resolveLineGross(line, product, batch, line.quantity);
+  // Validate the submitted price against this batch before reserving it.
+  resolveUnitPrice(line, product, batch);
+  const chunk: LineChunk = { batch: { ...batch }, quantity: line.quantity };
   consumeBatch(batches, batch.id, line.quantity);
-  return [
-    {
-      id: nextItemId(),
-      productId: product.id,
-      productName: product.name,
-      batchId: batch.id,
-      batchNumber: batch.batchNumber,
-      expiryDate: batch.expiryDate,
-      hsnCode: product.hsnCode ?? null,
-      packSize: product.packSize ?? null,
-      quantity: line.quantity,
-      unitPricePaise,
-      discountPaise: 0,
-      lineTotalPaise: gross,
-      mrpPaise: batch.mrpPaise * line.quantity,
-      cgstRatePercent: 0,
-      cgstPaise: 0,
-      sgstRatePercent: 0,
-      sgstPaise: 0,
-    },
-  ];
+  return [chunk];
 }
 
-function buildPharmacyLines(
+function allocatePharmacy(
   line: SaleLineRequest,
   product: SaleProductContext,
   batches: FefoBatch[],
   today: string,
   allocateFefo: FefoAllocator,
-  nextItemId: () => string,
-): SaleCommitItem[] {
+): LineChunk[] {
   const allocations = allocateFefo(batches, line.quantity, today);
 
   if (allocations.length === 0) {
@@ -416,65 +477,18 @@ function buildPharmacyLines(
     );
   }
 
+  // Known limitation (docs/BUSINESS_RULES.md § strip/tablet pricing): FEFO can split one line
+  // across batches with different strip/tablet pricing. Each chunk is priced off its own batch,
+  // but the POS cart previews the whole line at the first batch's price, so a mixed-price split
+  // can still differ from the preview (and fail the payment-total check). Same-price splits are
+  // grouped in priceLineChunks() and match exactly.
   const batchMap = new Map(batches.map((b) => [b.id, b]));
-  const lines = allocations.map((alloc) => {
-    const batch = batchMap.get(alloc.batchId);
-    // Known limitation: FEFO can split one line across batches with different strip/tablet
-    // pricing. A single validated unitPricePaise is applied to every chunk of this line
-    // (from whichever batch produced the price used in permitted-price validation) — see
-    // docs/BUSINESS_RULES.md § strip/tablet pricing for why this is accepted, not solved, here.
-    // Each chunk's own gross IS now exact for its own batch's strip/tablet pricing, via
-    // resolveLineGross() — this narrows but does not eliminate the limitation above.
-    const { grossPaise: gross, unitPricePaise } = resolveLineGross(line, product, batch, alloc.quantity);
-
-    return {
-      id: nextItemId(),
-      productId: product.id,
-      productName: product.name,
-      batchId: alloc.batchId,
-      batchNumber: batch?.batchNumber ?? null,
-      expiryDate: batch?.expiryDate ?? null,
-      hsnCode: product.hsnCode ?? null,
-      packSize: product.packSize ?? null,
-      quantity: alloc.quantity,
-      unitPricePaise,
-      discountPaise: 0,
-      lineTotalPaise: gross,
-      mrpPaise: (batch?.mrpPaise ?? unitPricePaise) * alloc.quantity,
-      cgstRatePercent: 0,
-      cgstPaise: 0,
-      sgstRatePercent: 0,
-      sgstPaise: 0,
-    };
-  });
+  const chunks = allocations.map((alloc) => ({
+    batch: batchMap.get(alloc.batchId) ? { ...batchMap.get(alloc.batchId)! } : undefined,
+    quantity: alloc.quantity,
+  }));
   for (const alloc of allocations) consumeBatch(batches, alloc.batchId, alloc.quantity);
-  return lines;
-}
-
-function applyLineDiscount(items: SaleCommitItem[], discountPaise: number): void {
-  if (discountPaise <= 0) return;
-
-  // item.lineTotalPaise is the exact pre-discount gross at this point (set by the caller
-  // before applyLineDiscount runs) — use it directly rather than recomputing
-  // unitPricePaise * quantity, which is only a weighted-average display figure once a line
-  // mixes exact-strip + rounded-loose-tablet pricing (see resolveLineGross()).
-  const gross = items.reduce((sum, item) => sum + item.lineTotalPaise, 0);
-  if (discountPaise > gross) {
-    throw new DomainError('VALIDATION_ERROR', 'Discount exceeds line total');
-  }
-
-  let remainingDiscount = discountPaise;
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i]!;
-    const itemGross = item.lineTotalPaise;
-    const share =
-      i === items.length - 1
-        ? remainingDiscount
-        : Math.floor((discountPaise * itemGross) / gross);
-    remainingDiscount -= share;
-    item.discountPaise = share;
-    item.lineTotalPaise = itemGross - share;
-  }
+  return chunks;
 }
 
 /** Store credit is a pure payment-method substitute (docs/domain/customer-store-credit.md

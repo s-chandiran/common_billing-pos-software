@@ -80,6 +80,7 @@ export class CustomersService {
       age: validateAge(input.age),
       address: optionalText(input.address),
       gender: validateGender(input.gender),
+      refillOptIn: input.refillOptIn === true,
       id: this.generateId(),
       createdAt: ts,
       updatedAt: ts,
@@ -122,6 +123,7 @@ export class CustomersService {
     if (patch.age !== undefined) next.age = validateAge(patch.age);
     if (patch.address !== undefined) next.address = optionalText(patch.address);
     if (patch.gender !== undefined) next.gender = validateGender(patch.gender);
+    if (patch.refillOptIn !== undefined) next.refillOptIn = patch.refillOptIn === true;
     if (patch.isActive !== undefined) {
       // Blocked while a store-credit balance is outstanding (docs/domain/customer-store-credit.md,
       // resolved) — keeps the customer visible/collectible until the shop's liability to them

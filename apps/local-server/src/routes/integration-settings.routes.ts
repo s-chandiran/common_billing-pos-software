@@ -11,6 +11,7 @@ import { SqlTenantRepository } from '../infrastructure/database/repositories/ten
 import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
 import { writeAuditLog } from '../infrastructure/database/audit-log.js';
 import { getProvider, shouldSend } from '../infrastructure/notifications/channels/index.js';
+import { templateShopName } from '../infrastructure/notifications/channels/whatsapp-meta-cloud.js';
 import { normalizePhone } from '../infrastructure/notifications/phone.js';
 import { buildTestInvoicePdf } from '../infrastructure/notifications/templates/test-invoice.js';
 import {
@@ -24,6 +25,7 @@ import {
   getLatestEmailReport,
   testEmailConnection,
 } from '../application/email-report.service.js';
+import { getRefillStatus } from '../application/refill-reminders.service.js';
 import { getShopSettings } from '../application/settings.service.js';
 import { isGroup } from '../infrastructure/config/settings-registry.js';
 import { AppError } from '../shared/errors/app-error.js';
@@ -79,6 +81,12 @@ export async function registerIntegrationSettingsRoutes(
     return notificationsSettingsPatchSchema.parse(body) as Record<string, unknown>;
   }
 
+  // Counts by status plus the latest 50 refill reminders for THIS shop (outbox rows).
+  app.get('/v1/settings/integrations/refill-reminders', { preHandler: gate }, async (request, reply) => {
+    const data = await getRefillStatus(db.db, requireShopId(request));
+    reply.send({ success: true, data, requestId: request.id });
+  });
+
   app.get('/v1/settings/integrations/:group', { preHandler: gate }, async (request, reply) => {
     const group = assertGroupParam((request.params as { group: string }).group);
     // Masked: a secret is reported as set-or-not with a 4-character hint. The value is
@@ -100,6 +108,16 @@ export async function registerIntegrationSettingsRoutes(
         await setGroup(db.db, shopId, group, clears, request.auth?.sub ?? null);
       }
     } else {
+      // Turning refill reminders on without an approved refill template would enqueue
+      // messages that can never be delivered; refuse it up front.
+      if (group === 'notifications' && patch.refill_enabled === true) {
+        const whatsapp = await getWhatsappConfig(db.db, shopId);
+        if (!whatsapp.refill_template_name) {
+          throw AppError.validation(
+            'Set the refill template name in the WhatsApp tab before enabling refill reminders.',
+          );
+        }
+      }
       await setGroup(db.db, shopId, group, patch, request.auth?.sub ?? null);
     }
 
@@ -192,7 +210,7 @@ export async function registerIntegrationSettingsRoutes(
               mediaId,
               filename: 'test-invoice.pdf',
               // Same positional contract as a real bill, with obviously-synthetic values.
-              bodyParams: [shopSettings?.name ?? 'Test pharmacy', 'TEST-0001', '0.00'],
+              bodyParams: [templateShopName(shopSettings?.name), 'TEST-0001', '0.00'],
             },
             config,
           );

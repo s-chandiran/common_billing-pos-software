@@ -173,3 +173,9 @@ Backend chain: [customers.routes.ts](../../apps/local-server/src/routes/customer
 ## Earned / Balance points columns
 
 Two optional columns, `Earned points` (`customer.loyaltyEarnedNet`) and `Balance points` (`customer.loyaltyPoints`), follow the same show-if-any-row-has-data convention as Gender/Email/Age/Address — hidden entirely for a shop that has never earned a point. Earned points is net of returns and voids and is not reduced by redemption. See `docs/domain/customer-loyalty.md` and `docs/DATABASE.md` for why this is computed from `sales`/`sale_returns`/`sale_voids` rather than summed from the ledger.
+
+## Refill reminder consent
+The add/edit form has a checkbox *Send monthly refill reminders on WhatsApp (customer has agreed)* (`refillOptIn`, default off). Unticking opts the customer out. Nothing is sent unless the pharmacy also enables refill reminders in Shop Settings → WhatsApp.
+
+## Refill reminders (manual, click-to-chat)
+The **Refill reminders** header button (visible with `customers.view`) opens `RefillReminderModal`: an editable message (`{name}`, `{medicines}`, `{shop}`; draft kept in `localStorage['pos.refillManualMessage']`), a searchable list of opted-in customers (`GET /v1/customers/refill-reminders`) and a per-row **WhatsApp** button that opens `wa.me` with the message pre-filled, then logs `POST .../refill-reminders/manual`. Status shows *Opened*, *Opened (not logged)* or *Auto-sent this month*; the POS never claims "Sent". No "send all" (browsers block multiple popups). Invalid phone numbers disable the row's button. Rules: `docs/BUSINESS_RULES.md` § Manual refill reminders.

@@ -1072,6 +1072,7 @@ export class SqliteSalesRepository implements SalesRepository {
           quantity: number;
           selling_price_paise: number;
           mrp_paise: number;
+          mrp_pack_paise: number | string | null;
           units_per_pack: number | null;
           unit_selling_price_paise: number | null;
         }>(
@@ -1079,7 +1080,7 @@ export class SqliteSalesRepository implements SalesRepository {
           // batch as available and one lose to a late, generic INSUFFICIENT_STOCK at allocation
           // time — the second transaction now queues here instead of racing recordStockMovement.
           `SELECT id, product_id, batch_number, expiry_date, quantity, selling_price_paise, mrp_paise,
-                  units_per_pack, unit_selling_price_paise
+                  mrp_pack_paise, units_per_pack, unit_selling_price_paise
            FROM product_batches WHERE shop_id = ? AND product_id = ? FOR UPDATE`,
           request.shopId,
           productId,
@@ -1095,6 +1096,7 @@ export class SqliteSalesRepository implements SalesRepository {
             quantity: b.quantity,
             sellingPricePaise: b.selling_price_paise,
             mrpPaise: b.mrp_paise,
+            mrpPackPaise: b.mrp_pack_paise == null ? null : Number(b.mrp_pack_paise),
             unitsPerPack: b.units_per_pack ?? null,
             unitSellingPricePaise: b.unit_selling_price_paise ?? null,
           })),

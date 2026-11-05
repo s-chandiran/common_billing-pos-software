@@ -11,6 +11,10 @@ export interface Customer {
   address: string | null;
   gender: GenderCode | null;
   isActive: boolean;
+  /** Explicit consent to the monthly WhatsApp refill reminder (migration 064). Default false. */
+  refillOptIn: boolean;
+  refillOptInAt: string | null;
+  refillOptOutAt: string | null;
   /** Running store-credit balance owed to the customer (docs/domain/customer-store-credit.md).
    *  Never negative; earned by a STORE_CREDIT return, spent at a later checkout. */
   creditBalancePaise: number;
@@ -32,6 +36,7 @@ export interface CreateCustomerInput {
   age?: number | null;
   address?: string | null;
   gender?: GenderCode | null;
+  refillOptIn?: boolean;
 }
 
 export interface UpdateCustomerInput {
@@ -42,6 +47,7 @@ export interface UpdateCustomerInput {
   address?: string | null;
   gender?: GenderCode | null;
   isActive?: boolean;
+  refillOptIn?: boolean;
 }
 
 export interface ListCustomersOptions {

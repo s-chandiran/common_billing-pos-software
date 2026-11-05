@@ -12,7 +12,7 @@ import {
   updateBatchSchema,
   updateProductSchema,
 } from '@retail-pos/shared-validation';
-import { toPaise } from '@retail-pos/shared-utils';
+import { saleRateAboveMrp, toPaise, unitFromPack } from '@retail-pos/shared-utils';
 import type { DatabaseConnection } from '../infrastructure/database/connection.js';
 import { isSessionRevoked } from '../infrastructure/database/repositories/auth.repository.js';
 import { SqliteCatalogRepository } from '../infrastructure/database/repositories/catalog.repository.js';
@@ -340,6 +340,20 @@ export async function registerCatalogRoutes(
   );
 
   // --- Batches ---
+  // POS batch picker: the product's sellable batches (unexpired, in stock), FEFO order, each pinned
+  // like a shelf-sticker scan. Gated like the rest of billing (sales.create), not products.view, so
+  // a cashier can use it. A foreign product id is a 404 via getProduct(shopId, …).
+  app.get(
+    '/v1/products/:productId/sellable-batches',
+    { preHandler: [...protectedPreHandlers, authorize('sales.create')] },
+    async (request, reply) => {
+      const { productId } = request.params as { productId: string };
+      await catalogService.getProduct(shopId(request), productId);
+      const products = await catalogRepo.listSellableBatchProducts(shopId(request), productId);
+      reply.send({ success: true, data: products, requestId: request.id });
+    },
+  );
+
   app.get(
     '/v1/products/:productId/batches',
     { preHandler: [...protectedPreHandlers, authorize('products.view')] },
@@ -405,7 +419,35 @@ export async function registerCatalogRoutes(
         const resolvedUnitSellingPrice =
           resolvedUnitsPerPack == null || resolvedUnitsPerPack < 1
             ? null
-            : Math.round(resolvedSellingPrice / resolvedUnitsPerPack);
+            : unitFromPack(resolvedSellingPrice, resolvedUnitsPerPack);
+
+        // MRP (docs/domain/pricing-engine.md D3/R6). mrp_pack_paise is the exact strip MRP; the
+        // per-tablet mrp_paise the sale path reads is always derived from it here, so the two can
+        // never disagree. A strip MRP sent by the client wins; a per-tablet-only edit (older
+        // clients) makes the stored strip figure stale, so it is cleared; a tablets-per-strip change
+        // re-derives the per-tablet figure from the stored strip MRP, keeping the strip exact.
+        const packUnits = resolvedUnitsPerPack != null && resolvedUnitsPerPack >= 1 ? resolvedUnitsPerPack : 1;
+        let mrpPatch: { mrpPaise?: number; mrpPackPaise?: number | null } = {};
+        if (body.mrpPackPaise !== undefined) {
+          mrpPatch = { mrpPackPaise: body.mrpPackPaise, mrpPaise: unitFromPack(body.mrpPackPaise, packUnits) };
+        } else if (body.mrpPaise !== undefined) {
+          mrpPatch = { mrpPaise: body.mrpPaise, mrpPackPaise: null };
+        } else if (body.unitsPerPack !== undefined && existing.mrpPackPaise != null) {
+          mrpPatch = { mrpPaise: unitFromPack(existing.mrpPackPaise, packUnits) };
+        }
+
+        // R4a (pricing-engine.md): reject a strip sale rate above the strip MRP. Checked only when
+        // this save touches the price, MRP or pack size, so an unrelated edit (expiry) on an older
+        // batch is never blocked by data it did not change.
+        if (body.sellingPricePaise !== undefined || body.mrpPaise !== undefined || body.mrpPackPaise !== undefined || body.unitsPerPack !== undefined) {
+          const stripMrpPaise =
+            mrpPatch.mrpPackPaise ??
+            (mrpPatch.mrpPackPaise === null ? null : existing.mrpPackPaise) ??
+            (mrpPatch.mrpPaise ?? existing.mrpPaise) * packUnits;
+          if (saleRateAboveMrp(resolvedSellingPrice, stripMrpPaise)) {
+            throw new DomainError('VALIDATION_ERROR', 'Sale rate cannot be above MRP. Lower the sale rate or correct the MRP.');
+          }
+        }
 
         const updatedAt = new Date().toISOString();
         const batchPatch = {
@@ -417,7 +459,7 @@ export async function registerCatalogRoutes(
           ...(body.sellingPricePaise !== undefined
             ? { sellingPricePaise: body.sellingPricePaise }
             : {}),
-          ...(body.mrpPaise !== undefined ? { mrpPaise: body.mrpPaise } : {}),
+          ...mrpPatch,
           unitsPerPack: resolvedUnitsPerPack,
           unitSellingPricePaise: resolvedUnitSellingPrice,
         };

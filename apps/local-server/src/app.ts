@@ -23,6 +23,7 @@ import { registerIntegrationSettingsRoutes } from './routes/integration-settings
 import { registerUsersRoutes } from './routes/users.routes.js';
 import { registerSubscriptionRoutes } from './routes/subscription.routes.js';
 import { startLicenseReminderSchedule } from './application/license-reminders.service.js';
+import { startRefillReminderSchedule } from './application/refill-reminders.service.js';
 import { createRenewalMailer } from './infrastructure/notifications/renewal-mailer.js';
 import { SqliteSalesRepository } from './infrastructure/database/repositories/sales.repository.js';
 import { loadInvoiceView } from './application/invoice-view.service.js';
@@ -193,12 +194,15 @@ export async function startServer() {
   // build the app directly, and a 60s interval plus a kick() on every sale would leave
   // timers and stray queries behind in Vitest. The interval is .unref()'d either way.
   const salesRepo = new SqliteSalesRepository(db.db, db.pool);
-  startBackgroundDrain({
+  const dispatcherDeps = {
     db: db.db,
     log: app.log,
-    loadInvoiceView: (shopId, saleId) =>
+    loadInvoiceView: (shopId: string, saleId: string) =>
       loadInvoiceView(db.db, salesRepo, config.shopLogoDir, shopId, saleId),
-  });
+  };
+  startBackgroundDrain(dispatcherDeps);
+  // Monthly refill reminders: enqueue-only (live and sandbox); the drain above delivers.
+  startRefillReminderSchedule(db.db, app.log, dispatcherDeps);
   // Expiry reminders for pharmacies. Gated by the same platform email switch as signup mail, so
   // while that is closed the pass only logs and records nothing.
   startLicenseReminderSchedule(db.db, createRenewalMailer(db.db, config, app.log), app.log);

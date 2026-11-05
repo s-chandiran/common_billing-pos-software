@@ -1209,88 +1209,129 @@ textarea {
   background: #f8fafc;
 }
 
-/* 14 columns: expand toggle, S No, Name, HSN, Pack, Exp. Date, MRP (Pack),
-   Selling price (excl. GST), Strip Qty, Price, Quantity, Remaining, GST,
-   Actions. Widths must be kept in sync with the number of <th>s in
-   ProductsPage.tsx's catalog table — a column added/removed there without a
-   matching update here leaves the tail column(s) at 0 width, squeezing
-   headers/icons together. */
+/* 15 columns: expand toggle, S No, Name, HSN, Pack, Batch No., Exp. Date, MRP (Pack),
+   Selling price (excl. GST), Strip Qty, Quantity, Remaining, GST %, GST Amount, Actions.
+   Widths must sum to 100% and be kept in sync with the number of <th>s in ProductsPage.tsx's
+   catalog table — a column added there without a matching width here leaves the tail column
+   (Actions) at 0 width, which cut the row's edit/delete icons off the right edge. */
 .catalog-table {
   table-layout: fixed;
   min-width: 1280px;
 }
 
-.catalog-table th:nth-child(1),
-.catalog-table td:nth-child(1) {
-  width: 3%;
-}
-
-.catalog-table th:nth-child(2),
-.catalog-table td:nth-child(2) {
+.catalog-table > thead > tr > th:nth-child(1),
+.catalog-table > tbody > tr > td:nth-child(1) {
   width: 4%;
 }
 
-.catalog-table th:nth-child(3),
-.catalog-table td:nth-child(3) {
-  width: 14%;
+.catalog-table > thead > tr > th:nth-child(2),
+.catalog-table > tbody > tr > td:nth-child(2) {
+  width: 4%;
+}
+
+.catalog-table > thead > tr > th:nth-child(3),
+.catalog-table > tbody > tr > td:nth-child(3) {
+  width: 13%;
   white-space: normal;
   word-break: break-word;
   line-height: 1.35;
 }
 
-.catalog-table th:nth-child(4),
-.catalog-table td:nth-child(4) {
-  width: 7%;
+.catalog-table > thead > tr > th:nth-child(4),
+.catalog-table > tbody > tr > td:nth-child(4) {
+  width: 6%;
 }
 
-.catalog-table th:nth-child(5),
-.catalog-table td:nth-child(5) {
-  width: 7%;
+.catalog-table > thead > tr > th:nth-child(5),
+.catalog-table > tbody > tr > td:nth-child(5) {
+  width: 6%;
 }
 
-.catalog-table th:nth-child(6),
-.catalog-table td:nth-child(6) {
+.catalog-table > thead > tr > th:nth-child(6),
+.catalog-table > tbody > tr > td:nth-child(6) {
   width: 8%;
 }
 
-.catalog-table th:nth-child(7),
-.catalog-table td:nth-child(7) {
+.catalog-table > thead > tr > th:nth-child(7),
+.catalog-table > tbody > tr > td:nth-child(7) {
   width: 8%;
 }
 
-.catalog-table th:nth-child(8),
-.catalog-table td:nth-child(8) {
-  width: 9%;
-}
-
-.catalog-table th:nth-child(9),
-.catalog-table td:nth-child(9) {
-  width: 6%;
-}
-
-.catalog-table th:nth-child(10),
-.catalog-table td:nth-child(10) {
+.catalog-table > thead > tr > th:nth-child(8),
+.catalog-table > tbody > tr > td:nth-child(8) {
   width: 7%;
 }
 
-.catalog-table th:nth-child(11),
-.catalog-table td:nth-child(11) {
-  width: 6%;
+.catalog-table > thead > tr > th:nth-child(9),
+.catalog-table > tbody > tr > td:nth-child(9) {
+  width: 7%;
 }
 
-.catalog-table th:nth-child(12),
-.catalog-table td:nth-child(12) {
-  width: 6%;
-}
-
-.catalog-table th:nth-child(13),
-.catalog-table td:nth-child(13) {
+.catalog-table > thead > tr > th:nth-child(10),
+.catalog-table > tbody > tr > td:nth-child(10) {
   width: 5%;
 }
 
-.catalog-table th:nth-child(14),
-.catalog-table td:nth-child(14) {
-  width: 10%;
+.catalog-table > thead > tr > th:nth-child(11),
+.catalog-table > tbody > tr > td:nth-child(11) {
+  width: 5%;
+}
+
+.catalog-table > thead > tr > th:nth-child(12),
+.catalog-table > tbody > tr > td:nth-child(12) {
+  width: 6%;
+}
+
+.catalog-table > thead > tr > th:nth-child(13),
+.catalog-table > tbody > tr > td:nth-child(13) {
+  width: 4%;
+}
+
+.catalog-table > thead > tr > th:nth-child(14),
+.catalog-table > tbody > tr > td:nth-child(14) {
+  width: 6%;
+}
+
+.catalog-table > thead > tr > th:nth-child(15),
+.catalog-table > tbody > tr > td:nth-child(15) {
+  width: 11%;
+}
+
+.catalog-table > tbody > tr > td:nth-child(15) .row-actions {
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+}
+
+/* Desktop alignment: text left, money right, expand/S No/Actions centred.
+   Scoped so the <900px card layout (label/value rows) is untouched. */
+@media (min-width: 901px) {
+  .catalog-table > thead > tr > th:nth-child(1),
+  .catalog-table > tbody > tr > td:nth-child(1),
+  .catalog-table > thead > tr > th:nth-child(2),
+  .catalog-table > tbody > tr > td:nth-child(2),
+  .catalog-table > thead > tr > th:nth-child(15),
+  .catalog-table > tbody > tr > td:nth-child(15) {
+    text-align: center;
+  }
+  .catalog-table > tbody > tr > td:nth-child(15) .row-actions {
+    justify-content: center;
+  }
+  .catalog-table > thead > tr > th:nth-child(n+3):nth-child(-n+7),
+  .catalog-table > tbody > tr > td:nth-child(n+3):nth-child(-n+7) {
+    text-align: left;
+  }
+  .catalog-table > thead > tr > th:nth-child(8),
+  .catalog-table > tbody > tr > td:nth-child(8),
+  .catalog-table > thead > tr > th:nth-child(9),
+  .catalog-table > tbody > tr > td:nth-child(9),
+  .catalog-table > thead > tr > th:nth-child(14),
+  .catalog-table > tbody > tr > td:nth-child(14) {
+    text-align: right;
+  }
+  .catalog-table > thead > tr > th:nth-child(7),
+  .catalog-table > tbody > tr > td:nth-child(7) {
+    white-space: nowrap;
+  }
 }
 
 /* Customers directory has its own columns (Name, Phone, Gender, Email, Age,
@@ -1469,8 +1510,40 @@ textarea {
 }
 
 .pos-content {
-  display: grid;
-  gap: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+  min-height: 0;
+}
+
+/* POS Checkout owns the viewport: the shell is exactly one screen tall and only the
+   cart body / checkout panel scroll, so the bill bar (Total + Go) is never pushed off. */
+.app-shell-pos {
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+}
+
+.app-main-pos {
+  min-height: 0;
+  overflow: hidden;
+  padding: 12px 16px;
+}
+
+@media (max-width: 1100px) {
+  .app-shell-pos {
+    height: auto;
+    min-height: 100dvh;
+  }
+
+  .app-main-pos {
+    overflow: visible;
+  }
+
+  .pos-content {
+    height: auto;
+  }
 }
 
 .pos-toolbar {
@@ -1690,7 +1763,8 @@ button.icon-btn.done:active:not(:disabled) {
     .metric-toggle,
     .quick-actions-grid,
     .suggestions-list,
-    .medicine-autocomplete-list
+    .medicine-autocomplete-list,
+    .settings-tabs
   )
   button:hover:not(:disabled),
 :is(
@@ -1701,7 +1775,8 @@ button.icon-btn.done:active:not(:disabled) {
     .metric-toggle,
     .quick-actions-grid,
     .suggestions-list,
-    .medicine-autocomplete-list
+    .medicine-autocomplete-list,
+    .settings-tabs
   )
   button:active:not(:disabled),
 .app-topnav-logout:hover:not(:disabled),
@@ -1777,34 +1852,36 @@ button.icon-btn.done:active:not(:disabled) {
 .pos-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 360px;
-  gap: 16px;
-  height: calc(100vh - 230px);
-  min-height: 420px;
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
 }
 
 .pos-billbar {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 16px;
-  padding: 12px 16px;
+  gap: 12px;
+  padding: 8px 12px;
   border-radius: 12px;
+  flex-shrink: 0;
 }
 
 .pos-billbar-totals {
   display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  gap: 12px;
-  flex: 1;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 .pos-billbar-totals > div {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  min-width: 72px;
-  padding: 6px 12px;
+  gap: 2px;
+  min-width: 0;
+  padding: 4px 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--surface-2, transparent);
@@ -1826,13 +1903,20 @@ button.icon-btn.done:active:not(:disabled) {
   font-variant-numeric: tabular-nums;
 }
 
+.pos-billbar-total {
+  margin-left: auto;
+  padding: 4px 14px !important;
+}
+
 .pos-billbar-total strong {
-  font-size: 1.3rem;
+  font-size: 1.5rem;
+  line-height: 1.1;
   color: var(--primary);
+  white-space: nowrap;
 }
 
 .bill-discount-input {
-  width: 70px;
+  width: 64px;
   padding: 0;
   border: none;
   background: transparent;
@@ -1847,8 +1931,8 @@ button.icon-btn.done:active:not(:disabled) {
   letter-spacing: 0.04em;
   text-transform: uppercase;
   color: var(--text-2);
-  flex: 1;
-  min-width: 220px;
+  flex: 1 1 140px;
+  min-width: 100px;
 }
 
 .pos-billbar-remark input {
@@ -1872,6 +1956,36 @@ button.icon-btn.done:active:not(:disabled) {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
+}
+
+.pos-billbar-actions .checkout {
+  padding: 12px 18px;
+  font-size: 1.05rem;
+  white-space: nowrap;
+}
+
+/* Narrower desktops: keep one row by dropping Items/Qty (still in the cart title). */
+@media (max-width: 1280px) {
+  .pos-grid {
+    grid-template-columns: minmax(0, 1fr) 320px;
+  }
+  .pos-billbar-totals > div:nth-child(1),
+  .pos-billbar-totals > div:nth-child(2) {
+    display: none;
+  }
+}
+
+@media (max-width: 1100px) {
+  .pos-billbar {
+    position: sticky;
+    bottom: 0;
+    z-index: 5;
+    flex-wrap: wrap;
+  }
+  .pos-billbar-totals {
+    flex-wrap: wrap;
+  }
 }
 
 .pos-billbar-help {
@@ -2096,7 +2210,34 @@ button.icon-btn.done:active:not(:disabled) {
 
 .pos-fields {
   display: grid;
+  grid-template-columns: 1fr 1fr;
   gap: 8px;
+}
+
+/* name and address take the full row; phone/age/doctor pair up */
+.pos-fields > .customer-suggest,
+.pos-fields > .pos-field-wide {
+  grid-column: 1 / -1;
+}
+
+.pos-fields .settings-toggle {
+  grid-column: 1 / -1;
+  font-size: 0.8rem;
+}
+
+.pos-fields input {
+  min-width: 0;
+}
+
+/* Payment stays reachable when the panel has to scroll on short screens. */
+.pos-payment {
+  position: sticky;
+  bottom: 0;
+  display: grid;
+  gap: 8px;
+  padding-top: 8px;
+  background: var(--card);
+  margin-top: auto;
 }
 
 .customer-suggest {
@@ -2169,7 +2310,7 @@ button.icon-btn.done:active:not(:disabled) {
 @media (max-width: 1100px) {
   .pos-grid {
     grid-template-columns: 1fr;
-    height: auto;
+    flex: none;
   }
 
   .pos-cart {
@@ -3621,34 +3762,58 @@ select {
 }
 
 /* ── Shop Settings ── */
+/* Shop Settings tabs: a segmented bar. Every label is bold; the selected tab is filled with the
+   theme colour (white text) so it stands apart from the rest, which get a soft tint on hover.
+   Listed in the button-system hover exclusion below so the global brightness() filter does not
+   fight these colours. */
 .settings-tabs {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
-  border-bottom: 1px solid var(--border);
-  margin-bottom: 20px;
+  gap: 6px;
+  padding: 6px;
+  margin-bottom: 22px;
+  background: var(--bg, #f1f5f9);
+  border: 1px solid var(--border, #e2e8f0);
+  border-radius: 12px;
 }
 
 .settings-tab {
-  background: none;
-  border: none;
-  border-bottom: 2px solid transparent;
-  border-radius: 0;
-  color: var(--text-2);
-  padding: 10px 16px;
-  font-weight: 500;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--text-2, #475569);
+  padding: 9px 18px;
+  font-weight: 700;
+  font-size: 0.95rem;
+  letter-spacing: 0.01em;
   cursor: pointer;
   white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
 }
 
-.settings-tab:hover {
-  color: var(--text);
-  background: none;
+.settings-tab:hover:not(.active) {
+  color: var(--primary, #0f766e);
+  background: var(--primary-tint, #e6f4f1);
 }
 
 .settings-tab.active {
-  color: var(--primary);
-  border-bottom-color: var(--primary);
+  color: #fff;
+  background: var(--primary, #0f766e);
+  border-color: var(--primary, #0f766e);
+  box-shadow: 0 2px 6px rgb(15 118 110 / 0.28);
+}
+
+.settings-tab:focus-visible {
+  outline: 2px solid var(--primary-light, #5eead4);
+  outline-offset: 2px;
+}
+
+@media (max-width: 900px) {
+  .settings-tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: thin;
+  }
 }
 
 .theme-grid {
@@ -4274,4 +4439,69 @@ select {
   border-radius: 8px;
   padding: 10px 12px;
   word-break: break-word;
+}
+
+/* Shared sale-rate editor (components/SaleRateEditor.tsx) — Purchase Import Review rows and
+   Inventory → Edit product batches use the same markup, so they look and behave the same. */
+.sale-rate-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 140px;
+}
+
+.sale-rate-editor-input {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sale-rate-editor-input input {
+  width: 100%;
+  min-width: 80px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.sale-rate-editor-currency {
+  color: var(--muted, #64748b);
+  font-weight: 600;
+}
+
+.sale-rate-editor-value {
+  font-variant-numeric: tabular-nums;
+}
+
+.sale-rate-editor .unit-toggle {
+  margin-top: 0;
+}
+
+.sale-rate-editor-customer {
+  font-size: 0.8rem;
+  color: var(--primary, #0f766e);
+}
+
+.sale-rate-editor-customer.capped {
+  color: #b45309;
+}
+
+.sale-rate-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border, #e2e8f0);
+  border-radius: 8px;
+  background: var(--bg, #f8fafc);
+}
+
+.sale-rate-field-label {
+  font-weight: 600;
+}
+
+.field-error {
+  font-size: 0.8rem;
+  color: #b91c1c;
+  font-weight: 600;
 }

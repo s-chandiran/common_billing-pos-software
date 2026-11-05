@@ -98,9 +98,13 @@ export interface Product {
 
 /** Inventory-list snapshot of one batch. Display only; checkout must not read it. */
 export interface CatalogStockBatch {
+  /** The batch this catalog row summarises (earliest-expiring sellable batch). */
+  batchNumber?: string;
   expiryDate: string;
   /** Per tablet, same storage as product_batches.mrp_paise. */
   mrpPaise: Paise;
+  /** Exact strip MRP (migration 065); null on older batches — see ProductBatch.mrpPackPaise. */
+  mrpPackPaise?: Paise | null;
   unitsPerPack: number | null;
   /** Whole-strip ex-GST selling price, same figure as the batch grid. */
   sellingPricePaise: Paise;
@@ -120,6 +124,16 @@ export interface ProductBatch {
   unitsPerPack: number | null;
   /** Per-tablet selling price for this batch. See Product.unitSellingPricePaise for the independence rule. */
   unitSellingPricePaise: Paise | null;
+  /** Exact ex-GST amount of the purchase line this batch was created from (migration 054), and
+   *  the base-unit quantity it covered. Null for older or topped-up batches. Display code must
+   *  use these instead of `purchasePricePaise × quantity`, which is a rounded per-unit figure. */
+  originalAmountPaise: Paise | null;
+  originalBaseQuantity: number | null;
+  /** Exact whole-pack (strip) MRP and purchase rate as invoiced (migration 065). Null for batches
+   *  stocked before 065, or after a purchase-price edit — callers fall back to the rounded
+   *  per-tablet figure × unitsPerPack and must show it as an estimate (pricing-engine.md R6). */
+  mrpPackPaise: Paise | null;
+  purchasePricePackPaise: Paise | null;
   createdAt: string;
   updatedAt: string;
 }

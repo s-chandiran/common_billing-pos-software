@@ -66,7 +66,27 @@ Unresolved business questions for the customer. Never guessed — answered here,
 1. Must the vendor issue a GST tax invoice for the subscription? (out of scope until answered)
 2. Is the listed plan price GST-inclusive?
 3. Approval SLA, and should a pending request grant a temporary extension? (assumed no)
-4. Reminder channel: email only, or WhatsApp too? (assumed email only)
+4. Reminder channel: email only, or WhatsApp too? (assumed email only) — subscription reminders stay email only; the separate customer refill reminder is WhatsApp (see BUSINESS_RULES).
 5. Plan change mid-term / stacking renewals? (assumed stacking, no upgrades)
 6. Retention period for payment proof screenshots?
 7. Besides SUPER_ADMIN, who may request a renewal? (assumed nobody)
+
+## Pricing engine (`docs/domain/pricing-engine.md`) — open
+
+Domain doc approved and Slice 1 (Purchase Import) implemented 2026-11-05. Resolved 2026-11-05: GST once per line; discount before GST; add exact pack-level MRP and purchase price columns; slice order Purchase Import → Inventory → POS.
+
+- **PE-1.** MRP cap with a discount: cap the undiscounted line at MRP first and then apply the discount (proposed, R4 — ₹98.80 in example G5), or apply the discount first and cap only if the result is still above MRP (₹100.80)?
+- **PE-2.** May a reviewer or inventory manager type a per-tablet sale price that differs from strip price ÷ tablets per strip (for example to round loose tablets to ₹2.50), or is the tablet price always derived from the strip? Today the till always derives it.
+- **PE-3.** For batches stocked before the migration, is an "estimated" marker on screen enough, or must the printed bill also show something when the MRP ceiling came from an estimate?
+- **PE-4.** After Slice 3 some bill totals change by a few paise (₹130.00 becomes ₹129.99). Should pharmacies get a release note before this goes live?
+- **PE-5.** CGST/SGST odd paisa: proposed rule gives it to CGST (R1.3). Is there a customer or accountant preference for SGST instead?
+
+## Batch integrity (`docs/domain/batch-integrity.md`) — BI-1 to BI-4 approved as recommended (2026-11-05); BI-1b open
+
+Confirmed 2026-11-05: batch number identifies a batch within a product; different expiry dates are never merged; same product + batch + different expiry blocks purchase Confirm (checked inside the Confirm transaction); FEFO default; expired stock never sold; every stock reduction is an atomic, audited stock movement. The items below are **not decided** — each shows the user's recommendation for review.
+
+- **BI-1. RESOLVED (approved recommendation, implemented in Phase 1).** Same-batch top-up on purchase Confirm: keep the batch's existing prices, or take the new invoice's prices (today: overwritten)? *Recommended (pending approval):* keep existing batch prices; change prices only through Edit Batch; never overwrite purchase-invoice lines.
+- **BI-1b.** One batch bought at two purchase costs: how is stock valued (weighted average, latest cost, per-invoice)? *No recommendation yet.*
+- **BI-2. RESOLVED (approved recommendation).** POS batch picker trigger: only when sellable batches differ in MRP/price/pack, or whenever there are 2+ sellable batches? *Recommended (pending approval):* whenever 2+ sellable batches exist; FEFO batch preselected.
+- **BI-3. RESOLVED (approved; reason codes EXPIRED, BROKEN, LEAKED, STORAGE_FAULT, OTHER — see batch-integrity.md §10).** Write-off scope: expired only, or also damaged/near-expiry; reason codes? *Recommended (pending approval):* expired and damaged, mandatory reason codes; near-expiry never written off automatically.
+- **BI-4. RESOLVED (approved; stock leaves when marked Sent, Sent returns are locked — see batch-integrity.md §10).** Supplier return: statuses, partial quantities, credit note, permission, when stock leaves? *Recommended (pending approval):* Draft → Sent to supplier → Credit received; partial returns; credit-note reference and amount; authorised permission only; movement type separate from write-off. When stock leaves (on Sent?) still to confirm.

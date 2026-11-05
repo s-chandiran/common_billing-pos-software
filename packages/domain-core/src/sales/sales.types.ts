@@ -7,7 +7,10 @@ export interface FefoBatch {
   expiryDate: string;
   quantity: number;
   sellingPricePaise: Paise;
+  /** Per tablet (rounded). */
   mrpPaise: Paise;
+  /** Exact strip MRP (migration 065); null/absent on older batches → per-tablet × units is used. */
+  mrpPackPaise?: Paise | null;
   /** Coherent-set strip/tablet pricing for this batch (both set together, or both null —
    *  see docs/BUSINESS_RULES.md § strip/tablet pricing). Never mixed with the product's. */
   unitsPerPack: number | null;

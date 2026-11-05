@@ -14,4 +14,5 @@ export { splitGst, addGstCapped } from './gst.js';
 export type { GstSplit, GstAddResult } from './gst.js';
 export * from './purchase-required-fields.js';
 export { resolveLineGst } from './purchase-gst.js';
+export * from './pricing.js';
 export type { RawLineGst, ResolvedLineGst } from './purchase-gst.js';

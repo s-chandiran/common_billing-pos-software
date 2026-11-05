@@ -315,3 +315,59 @@ Both import endpoints return a `ProductImportSummary`
   `CreateProductInput` type already support them, but `updateProductSchema` and the
   `PATCH /v1/products/:id` route don't expose them yet. Only each batch's own value (via the
   **Edit product** modal's batch section) is editable today.
+
+## Batch table: Purchase total, Sales total and Profit
+The expanded batch table now reads `... Amount | Taxable Amount | CGST/SGST | Purchase total (incl. GST) | Sales total (excl. GST) | Profit (Sales total − Amount)`. **Sales total (excl. GST)** is `batchProfitLine().salesExGstPaise` (selling price ex-GST × quantity, e.g. ₹20.00 × 20 strips = ₹400.00) — the same figure Profit is computed from, so `Sales total − Amount = Profit` holds on screen (₹400.00 − ₹224.00 = ₹176.00). Both Sales total and Profit show "—" while the batch has no selling price. The old "Total" header was renamed "Purchase total (incl. GST)" so it is not confused with the sale figure; its value is unchanged. The Edit Batch live preview already showed Sales total (incl. GST), excl. GST, Profit and Margin.
+
+## Exact purchase and sales amounts in the batch table (rounding fix)
+`product_batches.purchase_price_paise` is a ROUNDED per-tablet price, so `price × quantity` drifted from the invoice (imported line ₹261.80 showed as ₹262.00, total ₹275.10 vs ₹274.89). The batch API now returns `originalAmountPaise` / `originalBaseQuantity` (migration 054) and `batchInvoiceLine()` (`apps/web/src/lib/batch-pricing.ts`) uses the exact stored line amount while the batch still holds exactly what the line brought in (`quantity === originalBaseQuantity`); a partly sold or topped-up batch falls back to the rounded estimate. GST is rounded once and split (CGST rounded, SGST = total − CGST, same as `addGstCapped()`), so CGST + SGST equals the single GST figure the invoice prints. `batchProfitLine()` prices whole strips exactly off the strip price and only loose tablets at the rounded per-tablet price, so Sales total and Profit reconcile (₹13.09 × 20 strips = ₹261.80, not 131 × 200 = ₹262.00). `PATCH .../batches/:batchId` clears `original_amount_paise` / `original_base_quantity` whenever the purchase price changes, so a stale "exact" amount is never shown. Edit Batch's live preview uses the exact amount only while the purchase price is untouched. Known remaining approximation: purchase price and MRP are still stored per tablet (rounded), so the displayed per-tablet purchase price and `MRP (Pack)` (= per-tablet MRP × tablets per strip) can differ from the invoice by up to a few paise. Fixing that needs strip-level exact columns (a migration). Tests: `batch-pricing.test.ts`.
+
+## Catalog GST columns
+The catalog table has exactly one **GST %** column and one **GST Amount** column. GST Amount is `catalogGstAmountPaise()` (`lib/batch-pricing.ts`): for a pharmacy product it is GST added on top of the whole-strip selling price excl. GST (₹25.75 at 12% → ₹3.09; the MRP cap is not applied, it is GST on the listed price); for a retail product, whose price is GST-inclusive, it is the GST contained in the price (₹120.50 at 5% → ₹5.74). Same rounding as the bill (`addGstCapped` / `splitGst`). "—" when there is no price or no rate. The audit of every rounding point is `docs/domain/money-precision-audit.md`.
+
+## Combined GST columns in the batch table
+The expanded batch table and the Edit Batch live preview show one **GST %** and one **GST Amount** (`batchInvoiceLine().gstPercent / gstPaise` = CGST + SGST) instead of four CGST/SGST cells. GST is rounded once on the taxable amount, so the figure equals the invoice's single GST amount (₹261.80 at 5% → ₹13.09). The stored `cgst_paise`/`sgst_paise` values and the printed bill are unchanged. Purchase Import Review keeps the supplier invoice's own CGST/SGST/IGST values as parsed (they are stored on `purchase_invoice_items` for later checking) and was not changed.
+
+## Pricing engine, Slice 2 — exact strip figures and two-way sale price (migration 065)
+
+All price maths on this screen now goes through the shared engine (`packages/shared-utils/src/pricing.ts`, spec `docs/domain/pricing-engine.md`); `apps/web/src/lib/batch-pricing.ts` only maps a batch to engine inputs. This supersedes the "known remaining approximation" in the section above for every batch confirmed after migration 065.
+
+- **Exact strip figures.** The batch API (`GET /v1/products/:id/batches`, `PATCH .../batches/:batchId`) now returns `mrpPackPaise` and `purchasePricePackPaise`, and the catalog row's `catalogBatch` returns `mrpPackPaise`. `MRP (Pack)` and the new **Purchase price (Pack)** column show those exact figures (₹53.65, not ₹53.70). A batch stocked before 065 has NULL there; it shows per-tablet × tablets per strip prefixed with **≈** (an estimate, R6). The batch **Amount** is exact from (1) the stored invoice line while untouched, (2) the exact strip purchase rate (whole strips exact), else (3) per-tablet × quantity shown with ≈.
+- **Edit product → purchase price is read-only.** It shows the strip purchase price (≈ when estimated) and the per-tablet figure under it. Purchase prices come from the supplier invoice; this screen no longer sends `purchasePricePaise`. (The API still accepts it; a per-tablet purchase edit clears `purchase_price_pack_paise` and the 054 columns, since they would be stale.)
+- **Sale strip ↔ tablet is two-way.** Typing the strip price derives the tablet price (`unitFromPack`); typing the tablet price sets the strip to tablet × tablets per strip (`editSaleRate`, exact). The tablet field is disabled until tablets per strip is set. The saved `unitSellingPricePaise` is always derived from the strip on the server, which gives a typed tablet price back exactly.
+- **MRP.** A typed strip MRP is sent as `mrpPackPaise`; the server stores it exactly and derives the per-tablet `mrp_paise` the sale path reads, so the two never disagree. An **untouched** MRP is not sent, so an estimate is never stored as exact; the label says "(estimated — retype to store exactly)" until it is retyped. If tablets per strip changes, the server re-derives the per-tablet MRP from the stored exact strip MRP; for an estimated MRP the client re-sends the per-tablet figure as before (it stays an estimate).
+- **Known gaps.** Typing the same estimated figure again (e.g. 53.70) does not count as "retyped" — change it to the true value. A multi-batch product's catalog price still mirrors whichever batch was saved last (unchanged behaviour). POS still prices with `cart.ts` / `build-sale-commit.ts` until Slice 3.
+
+## Shared sale-rate editor and the above-MRP block
+
+Purchase Import Review (each row's **Sale Rate** cell) and Inventory → **Edit product** (each batch)
+use one component, `apps/web/src/components/SaleRateEditor.tsx`: one ₹ box, a **per strip / per
+tablet** switch (only when tablets per strip > 1), the other unit's price under it, and **Customer
+pays ₹X / strip incl. GST** (one strip priced like the till: GST once, capped at the strip MRP).
+The strip price is the stored figure; typing per tablet sets strip = tablet × tablets per strip
+(engine `editSaleRate`), so switching the unit never changes the price. Prices are excluding GST.
+
+**A strip sale rate above the strip MRP is rejected** (`saleRateAboveMrp()`, rule R4a in
+`docs/domain/pricing-engine.md`): the editor shows a red "Sale rate is above MRP" line, Purchase
+Review blocks Confirm for that row (`rowReady()` + an error hint), Edit product refuses to save, and
+the server rejects it with `422 VALIDATION_ERROR` on purchase confirm (`buildConfirmItems()`) and on
+`PATCH /v1/products/:id/batches/:batchId` (only when the save touches price, MRP or pack size). A rate
+under MRP whose GST pushes it over is still allowed and is charged at MRP (amber "capped at MRP").
+
+Edit product's batch form is now: Units per pack | Quantity, then the shared sale-rate editor (the separate strip and tablet price boxes are gone).
+
+## Catalog grid vs. batch grid (no repeated columns)
+
+**Rule: the main row summarises one selected batch; the expanded grid explains the individual batches.**
+
+- **Main row** — Expand, S No, Name, HSN, Pack, **Batch No.**, Exp. Date, MRP (Pack), Selling price (excl. GST), Strip Qty, Quantity, Remaining, GST %, GST Amount, Actions. The batch shown is `catalogBatch` = the earliest-expiring batch with `quantity > 0` and not expired (`catalog.repository.ts`), so an expired batch is never chosen while a valid one exists; with none, those cells show "—". `catalogBatch.batchNumber` was added for the Batch No. cell, placed next to Exp. Date. The old **Price** column (`products.selling_price_paise`) was removed as a duplicate of Selling price; a retail product (no batches) shows its stored price in Selling price instead of "—".
+- **Expanded grid** (`BatchAccordion`) lists **every** batch, including the one on the main row and expired ones. It never repeats a main-row column for a single-batch product: Barcode, Purchase price (Pack), Amount, Taxable Amount, Purchase GST (GST on the purchase amount — not the main row's sale GST), Purchase total (incl. GST), Sales total (excl. GST), Profit. HSN and GST % were dropped (same as the row). When the product has **more than one batch**, each batch's S No, Batch No., Exp. Date (with Expired tag), MRP (Pack), Selling price, Quantity and Strip Qty lead the row, because those differ per batch.
+- **No ≈ sign.** Pack figures rebuilt from a rounded per-tablet value (batches stocked before migration 065) now print as plain amounts. The estimate state is kept internally (`PackFigure.exact`) and still drives Edit product's "(estimated — retype to store exactly)" MRP hint and the rule that an untouched MRP is never sent as exact.
+- `.catalog-table` column widths (15 columns) are scoped with `>` child selectors so they no longer leak into the nested batch grid.
+
+## Write off a batch (expiry / damage)
+In the expanded batch grid, users with `inventory.adjust` see a **Write off** button per batch (red on an expired batch, disabled at zero stock). It opens `WriteOffModal.tsx`: reason (Expired is selectable only when the batch is past its expiry; Broken, Leaked, Storage fault, Other), quantity (defaults to the whole batch), note (required for Other). Submit calls `POST /v1/inventory/batches/:batchId/write-off`; one `clientRequestId` is generated per opened modal, so a double click or retry cannot deduct twice. On success the batch grid and catalog list reload. The batch row stays (history); stock leaves as an `EXPIRED` or `DAMAGE` movement. Server guard: `inventory.adjust`. Known gaps: no write-off history screen yet (only `GET /v1/inventory/write-offs`); a write-off cannot be undone from the UI.
+
+## Catalog column alignment (desktop)
+
+On desktop (>=901px) the catalog table centres the expand arrow, S No and Actions columns, left-aligns the text columns (Name, HSN, Pack, Batch No., Exp. Date) and right-aligns the money columns (MRP (Pack), Selling price, GST Amount). Exp. Date never wraps. The batch accordion row spans all 15 columns. The mobile card layout is unchanged. Source: `.catalog-table` rules in `apps/web/src/styles.css`.

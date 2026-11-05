@@ -244,6 +244,27 @@ export class PurchasesRepository {
     );
   }
 
+  /** Batch number + expiry of the given products, shop-scoped. Feeds Purchase Review's
+   *  "batch already exists with another expiry" warning. */
+  async listBatchesForProducts(
+    shopId: string,
+    productIds: string[],
+  ): Promise<Array<{ productId: string; batchNumber: string; expiryDate: string }>> {
+    if (productIds.length === 0) return [];
+    const placeholders = productIds.map(() => '?').join(', ');
+    const rows = await this.db.all<{ product_id: string; batch_number: string; expiry_date: string }>(
+      `SELECT product_id, batch_number, expiry_date FROM product_batches
+       WHERE shop_id = ? AND product_id IN (${placeholders})`,
+      shopId,
+      ...productIds,
+    );
+    return rows.map((row) => ({
+      productId: row.product_id,
+      batchNumber: row.batch_number,
+      expiryDate: String(row.expiry_date).slice(0, 10),
+    }));
+  }
+
   async updateItems(invoiceId: string, patches: ItemPatch[]): Promise<void> {
     await runInTransaction(this.pool, async (tx) => {
       await applyItemPatches(tx, invoiceId, patches);
@@ -467,55 +488,70 @@ async function confirmWithin(
             ? Math.round(item.amountPaise / baseQuantity)
             : Math.round(item.purchaseCostPaise / item.packSize);
           const mrpPerBase = Math.round(item.mrpPaise / item.packSize);
+          // The exact pack (strip) figures as invoiced — migration 065, docs/domain/pricing-engine.md
+          // D3/R6. The per-base figures above are rounded and cannot give the strip back exactly
+          // (₹53.65 ÷ 10 → 537 → ₹53.70), so the pricing engine reads these instead.
+          const mrpPackPaise = item.mrpPaise;
+          const purchasePricePackPaise = item.purchaseCostPaise;
 
-          // Existing products (MATCHED rows) may predate strip pricing — keep their
-          // units_per_pack/unit_selling_price_paise in step with this invoice's review values.
-          // Strip rows also store the whole-strip selling price (tablet price × tablets per strip).
-          if (item.matchStatus === 'MATCHED') {
-            if (stripToTablet) {
-              await tx.run(
-                `UPDATE products SET selling_price_paise = ?, units_per_pack = ?, unit_selling_price_paise = ? WHERE id = ?`,
-                item.sellingPricePaise,
-                item.packSize,
-                unitSellingPrice,
-                productId,
-              );
-            } else {
-              await tx.run(
-                `UPDATE products SET units_per_pack = ?, unit_selling_price_paise = ? WHERE id = ?`,
-                item.packSize,
-                unitSellingPrice,
-                productId,
-              );
-            }
-          }
-
-          const existingBatch = await tx.get<{ id: string }>(
-            `SELECT id FROM product_batches
-             WHERE shop_id = ? AND product_id = ? AND batch_number = ?`,
+          // Batch identity (docs/domain/batch-integrity.md §2): a batch number identifies one batch
+          // of one product, with ONE expiry. Locked so a concurrent confirm can't race the check.
+          const existingBatch = await tx.get<{ id: string; expiry_date: string }>(
+            `SELECT id, expiry_date FROM product_batches
+             WHERE shop_id = ? AND product_id = ? AND batch_number = ?
+             FOR UPDATE`,
             shopId,
             productId,
             item.batchNo,
           );
 
+          // Same product + batch number + DIFFERENT expiry is never merged — refused here, inside
+          // the Confirm transaction, so no screen or script can bypass it. The whole invoice rolls back.
+          if (existingBatch && String(existingBatch.expiry_date).slice(0, 10) !== item.expDate) {
+            throw new Error(
+              `VALIDATION_ERROR:Item ${item.sNo} (${item.productName}): batch ${item.batchNo} is already in stock ` +
+                `with expiry ${String(existingBatch.expiry_date).slice(0, 10)}, but this invoice says ${item.expDate}. ` +
+                'One batch number cannot have two expiry dates — correct the batch number or the expiry.',
+            );
+          }
+
           let batchId: string;
           if (existingBatch) {
+            // Same product + batch + expiry → add stock only (BI-1, approved 2026-11-05): the batch
+            // keeps its existing prices, MRP and tablets per strip, so stock already on the shelf
+            // never changes price because of a new invoice. Prices change only through Edit Batch.
+            // This invoice's own purchase cost stays on its purchase_invoice_items row below.
             batchId = existingBatch.id;
             await tx.run(
-              `UPDATE product_batches
-               SET purchase_price_paise = ?, selling_price_paise = ?, mrp_paise = ?,
-                   units_per_pack = ?, unit_selling_price_paise = ?, updated_at = ?
-               WHERE id = ?`,
-              costPerBase,
-              item.sellingPricePaise,
-              mrpPerBase,
-              item.packSize,
-              unitSellingPrice,
+              `UPDATE product_batches SET updated_at = ? WHERE id = ? AND shop_id = ?`,
               confirmedAt,
               batchId,
+              shopId,
             );
             batchesUpdated += 1;
           } else {
+            // A NEW batch of an existing product (MATCHED) re-syncs the product's catalog price and
+            // strip size from this invoice, as before; a top-up (above) leaves them untouched (BI-1).
+            // Strip rows also store the whole-strip selling price (tablet price × tablets per strip).
+            if (item.matchStatus === 'MATCHED') {
+              if (stripToTablet) {
+                await tx.run(
+                  `UPDATE products SET selling_price_paise = ?, units_per_pack = ?, unit_selling_price_paise = ? WHERE id = ?`,
+                  item.sellingPricePaise,
+                  item.packSize,
+                  unitSellingPrice,
+                  productId,
+                );
+              } else {
+                await tx.run(
+                  `UPDATE products SET units_per_pack = ?, unit_selling_price_paise = ? WHERE id = ?`,
+                  item.packSize,
+                  unitSellingPrice,
+                  productId,
+                );
+              }
+            }
+
             batchId = crypto.randomUUID();
             // original_amount_paise/original_base_quantity capture this purchase line's exact,
             // pre-rounding figures — the batch is brand new here, so quantity (set via
@@ -528,9 +564,9 @@ async function confirmWithin(
               `INSERT INTO product_batches (
                 id, shop_id, product_id, batch_number, expiry_date,
                 purchase_price_paise, selling_price_paise, mrp_paise, quantity,
-                units_per_pack, unit_selling_price_paise,
+                units_per_pack, unit_selling_price_paise, mrp_pack_paise, purchase_price_pack_paise,
                 original_amount_paise, original_base_quantity, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
               batchId,
               shopId,
               productId,
@@ -541,6 +577,8 @@ async function confirmWithin(
               mrpPerBase,
               item.packSize,
               unitSellingPrice,
+              mrpPackPaise,
+              purchasePricePackPaise,
               item.amountPaise,
               baseQuantity,
               confirmedAt,

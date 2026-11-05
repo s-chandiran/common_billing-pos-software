@@ -28,14 +28,14 @@ const stripRow = {
 };
 
 describe('recalcLineAmounts', () => {
-  it('30 strips x 5.90 + 2.5%+2.5% GST: amount 177.00; each tax line rounds half-up on its own (442.5 -> 443), so 185.86 vs the invoice\'s 185.85', () => {
+  it('30 strips x 5.90 + 2.5%+2.5% GST: GST 8.85 once, split 4.43 + 4.42 — 185.85, the invoice figure', () => {
     expect(recalcLineAmounts(stripRow)).toEqual({
       amountPaise: 17700,
       taxablePaise: 17700,
       cgstPaise: 443,
-      sgstPaise: 443,
+      sgstPaise: 442,
       igstPaise: 0,
-      totalPaise: 18586,
+      totalPaise: 18585,
     });
   });
 
@@ -118,12 +118,17 @@ describe('rowFieldIssues', () => {
     expect(rowFieldIssues({ ...okRow, purchaseCostPaise: 0 }, 'STRIP', today).purchaseCost?.level).toBe('warn');
   });
 
-  it('sale rate above MRP warns, comparing the whole-strip price in either unit', () => {
-    expect(rowFieldIssues({ ...okRow, saleRatePaise: 800 }, 'STRIP', today).saleRate?.level).toBe('warn');
+  it('sale rate above MRP is an error (R4a), comparing the whole-strip price in either unit', () => {
+    expect(rowFieldIssues({ ...okRow, saleRatePaise: 800 }, 'STRIP', today).saleRate?.level).toBe('error');
     // 0.59 per tablet x 10 = 5.90 strip, under the 7.00 MRP
     expect(rowFieldIssues({ ...okRow, saleRatePaise: 59 }, 'TABLET', today).saleRate).toBeUndefined();
     // 0.80 per tablet x 10 = 8.00 strip, over the 7.00 MRP
-    expect(rowFieldIssues({ ...okRow, saleRatePaise: 80 }, 'TABLET', today).saleRate?.level).toBe('warn');
+    expect(rowFieldIssues({ ...okRow, saleRatePaise: 80 }, 'TABLET', today).saleRate?.level).toBe('error');
+  });
+
+  it('only warns when the rate is under MRP but GST takes it over (charged at MRP, R4)', () => {
+    // 6.90 strip is under the 7.00 MRP; with GST it exceeds it, so the till caps at 7.00.
+    expect(rowFieldIssues({ ...okRow, saleRatePaise: 690 }, 'STRIP', today).saleRate?.level).toBe('warn');
   });
 
   it('no MRP on the row means no MRP warning', () => {
@@ -279,5 +284,54 @@ describe('strip / tablet sales total', () => {
     const row = { ...stripRow, quantity: 3, saleRatePaise: 3933, sellingPricePaise: 3933 };
     expect(lineSalesExGstPaise(row)).toBe(3 * 3933);
     expect(lineSalesExGstPaise(row)).not.toBe(393 * 3 * 10);
+  });
+});
+
+import { batchExpiryConflicts } from './purchase-line.js';
+
+describe('batchExpiryConflicts (batch-integrity.md §2.1)', () => {
+  const row = (over: Record<string, unknown>) => ({
+    id: 'r1',
+    sNo: 1,
+    productId: 'p1',
+    productName: 'Paracetamol',
+    matchStatus: 'MATCHED' as const,
+    batchNo: 'B001',
+    expDate: '2027-12-31',
+    ...over,
+  });
+  const stock = { p1: [{ batchNumber: 'B001', expiryDate: '2027-12-31' }] };
+
+  it('same product + batch + expiry in stock is fine (stock is added)', () => {
+    expect(batchExpiryConflicts([row({})], stock).size).toBe(0);
+  });
+
+  it('same product + batch in stock with a different expiry is a conflict', () => {
+    const conflicts = batchExpiryConflicts([row({ expDate: '2028-06-30' })], stock);
+    expect(conflicts.get('r1')).toMatch(/already in stock with expiry 2027-12-31/);
+  });
+
+  it('compares batch numbers trimmed and case-insensitively', () => {
+    expect(batchExpiryConflicts([row({ batchNo: ' b001 ', expDate: '2028-06-30' })], stock).size).toBe(1);
+  });
+
+  it('a new batch number, or the same batch on another product, is fine', () => {
+    expect(batchExpiryConflicts([row({ batchNo: 'B002', expDate: '2028-06-30' })], stock).size).toBe(0);
+    expect(batchExpiryConflicts([row({ productId: 'p2', expDate: '2028-06-30' })], stock).size).toBe(0);
+  });
+
+  it('flags two rows of one invoice that give one batch two expiries', () => {
+    const conflicts = batchExpiryConflicts(
+      [
+        row({ id: 'a', sNo: 1, matchStatus: 'NEW', productId: null, batchNo: 'X1', expDate: '2027-12-31' }),
+        row({ id: 'b', sNo: 2, matchStatus: 'NEW', productId: null, batchNo: 'X1', expDate: '2028-06-30' }),
+      ],
+      {},
+    );
+    expect([...conflicts.keys()].sort()).toEqual(['a', 'b']);
+  });
+
+  it('ignores skipped and unmatched rows', () => {
+    expect(batchExpiryConflicts([row({ matchStatus: 'SKIPPED', expDate: '2028-06-30' })], stock).size).toBe(0);
   });
 });

@@ -1,6 +1,8 @@
 import type { FastifyInstance } from 'fastify';
 import { InventoryService } from '@retail-pos/domain-core';
-import { adjustmentSchema, openingStockSchema } from '@retail-pos/shared-validation';
+import { adjustmentSchema, openingStockSchema, writeOffSchema } from '@retail-pos/shared-validation';
+import { z } from 'zod';
+import { StockWriteOffService } from '../application/stock-write-off.service.js';
 import type { DatabaseConnection } from '../infrastructure/database/connection.js';
 import { isSessionRevoked } from '../infrastructure/database/repositories/auth.repository.js';
 import { SqliteInventoryRepository } from '../infrastructure/database/repositories/inventory.repository.js';
@@ -20,6 +22,7 @@ export async function registerInventoryRoutes(
 ): Promise<void> {
   const inventoryRepo = new SqliteInventoryRepository(db.db, db.pool);
   const inventoryService = new InventoryService({ inventoryRepo });
+  const writeOffService = new StockWriteOffService(db.pool);
 
   const tokenSigner = createTokenSigner(jwtSecret);
   const protectedPreHandlers = createProtectedPreHandlers(
@@ -83,6 +86,51 @@ export async function registerInventoryRoutes(
         createdBy: userId(request),
       });
       reply.status(201).send({ success: true, data: movement, requestId: request.id });
+    },
+  );
+
+  // Expiry / damage write-off (docs/domain/batch-integrity.md section 10.1). Idempotent by
+  // clientRequestId: a repeat answers 200 with the first record and deducts nothing more.
+  app.post(
+    '/v1/inventory/batches/:batchId/write-off',
+    { preHandler: [...protectedPreHandlers, authorize('inventory.adjust')] },
+    async (request, reply) => {
+      const { batchId } = z.object({ batchId: z.string().min(1).max(64) }).parse(request.params);
+      const body = writeOffSchema.parse(request.body);
+      const result = await writeOffService.writeOff({
+        shopId: shopId(request),
+        batchId,
+        quantity: body.quantity,
+        reasonCode: body.reasonCode,
+        notes: body.notes ?? null,
+        clientRequestId: body.clientRequestId,
+        createdBy: userId(request),
+      });
+      reply
+        .status(result.replayed ? 200 : 201)
+        .send({ success: true, data: result.record, requestId: request.id });
+    },
+  );
+
+  app.get(
+    '/v1/inventory/write-offs',
+    { preHandler: [...protectedPreHandlers, authorize('inventory.view')] },
+    async (request, reply) => {
+      const q = z
+        .object({
+          batchId: z.string().min(1).max(64).optional(),
+          productId: z.string().min(1).max(64).optional(),
+          page: z.coerce.number().int().min(1).default(1),
+          pageSize: z.coerce.number().int().min(1).max(100).default(25),
+        })
+        .parse(request.query);
+      const result = await writeOffService.list(shopId(request), q);
+      reply.send({
+        success: true,
+        data: result.items,
+        meta: { page: q.page, pageSize: q.pageSize, total: result.total },
+        requestId: request.id,
+      });
     },
   );
 

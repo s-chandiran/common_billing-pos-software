@@ -1,4 +1,12 @@
-import { addGstCapped, splitGst } from '@retail-pos/shared-utils';
+import {
+  addGstCapped,
+  lineExGstPaise,
+  lineMrpCapPaise,
+  listTaxablePaise,
+  priceLine,
+  type PriceLineInput,
+  type PricedLine,
+} from '@retail-pos/shared-utils';
 
 export type CartUnitMode = 'STRIP' | 'TABLET';
 
@@ -15,6 +23,11 @@ export interface CartLine {
   batchNumber?: string | null;
   expiryDate?: string | null;
   mrpPaise?: number | null;
+  /** Exact whole-strip MRP (migration 065). Absent/null on older batches → per-tablet × units. */
+  mrpPackPaise?: number | null;
+  /** False for a retail product (stored price already includes GST). Absent on lines parked before
+   *  this field existed — then a line without an MRP is treated as retail, as before. */
+  isPharmacy?: boolean;
   availableQuantity?: number | undefined;
   /** Null when this product has no strip pricing set — no Strip/Tablet toggle is shown then,
    *  and unitMode/stripPricePaise/tabletPricePaise are irrelevant. */
@@ -67,6 +80,8 @@ export interface AddableProduct {
   /** False only for a retail product, whose stored price is already the charged amount.
    *  Omitted means pharmacy-style GST-on-top, which is what existing cart callers do. */
   isPharmacy?: boolean;
+  /** The batch the price/MRP came from; only its exact strip MRP is read. */
+  catalogBatch?: { mrpPackPaise?: number | null } | null;
 }
 
 /** Identity of a cart line. Unpinned lines stay keyed by product so existing callers keep working. */
@@ -191,6 +206,8 @@ export function addProduct(cart: CartState, product: AddableProduct): CartState 
         batchNumber: product.batchNumber ?? null,
         expiryDate: product.expiryDate ?? null,
         mrpPaise: product.mrpPaise ?? null,
+        mrpPackPaise: product.catalogBatch?.mrpPackPaise ?? null,
+        isPharmacy: product.isPharmacy !== false,
         availableQuantity: product.availableQuantity,
         unitsPerPack,
         unitMode,
@@ -268,62 +285,103 @@ export function clearCart(): CartState {
 }
 
 /**
- * Exact gross for this line — mirrors resolveLineGross() in
- * packages/domain-core/src/sales/build-sale-commit.ts, so the cart preview always equals what
- * the server will actually charge. Fixes the rounding-amplification bug where
- * `unitPricePaise * quantity` multiplied a rounded per-tablet price by a potentially large
- * tablet quantity, so the error scaled with quantity sold. Deliberately **ignores any stored
- * tablet price** here, same as `exGstUnitPricePaise()`/`setUnitMode()` always do — a cached
- * `tabletPricePaise` can be stale after a pack-size change (see "prices Tablet mode from the
- * current pack, not a stale per-tablet price" in cart.test.ts), so this line's own charged rate
- * is always the freshly-derived one, and that's what gets split into exact strips below. When
- * the product has no strip pricing, `unitPricePaise * quantity` is already exact and unchanged.
- * Otherwise, split quantity into whole strips (charged exactly off stripPricePaise) plus a
- * loose-tablet remainder bounded to `unitsPerPack - 1` tablets (still at the rounded per-tablet
- * rate — the only rounding left). Guarded on `mrpPaise != null` as the pharmacy/GST-on-top
- * signal, matching how this line's own `unitPricePaise` was originally computed (see
- * `chargedUnitPricePaise()`) — a retail line has no MRP concept and keeps the simple multiply.
+ * Cart pricing is the shared pricing engine (packages/shared-utils/src/pricing.ts,
+ * docs/domain/pricing-engine.md) fed exactly the inputs the server's priceLineChunks() uses in
+ * build-sale-commit.ts, so the preview is the charge:
+ *  - pharmacy: ex-GST amount = whole strips at the exact strip price + loose tablets at the derived
+ *    per-tablet price (R2); MRP ceiling from the exact strip MRP (R4, cap first); discounts are
+ *    ex-GST and come off before GST (R3); GST is added ONCE on the line (R1).
+ *  - retail (isPharmacy false): the stored price already includes GST; discounts come off it and
+ *    GST is backed out (R5).
+ * The cart never trusts a stored per-tablet price (it can be stale after a pack-size change); the
+ * till always submits the derived figure, which the server prices the same way.
+ */
+
+function isRetailLine(line: CartLine): boolean {
+  return line.isPharmacy === false || (line.isPharmacy === undefined && line.mrpPaise == null);
+}
+
+function packUnits(line: CartLine): number | null {
+  return line.unitsPerPack != null && line.unitsPerPack > 0 && line.stripPricePaise != null ? line.unitsPerPack : null;
+}
+
+function nonNegativeInt(value: number | null | undefined): number {
+  return Number.isSafeInteger(value) && (value as number) > 0 ? (value as number) : 0;
+}
+
+/** The engine input for this line before any discount. */
+function lineInput(line: CartLine): PriceLineInput {
+  const units = packUnits(line);
+  const qty = nonNegativeInt(line.quantity);
+  const retail = isRetailLine(line);
+  const basePaise = units
+    ? lineExGstPaise({ packExGstPaise: nonNegativeInt(line.stripPricePaise), unitsPerPack: units, baseQty: qty })
+    : nonNegativeInt(retail ? line.unitPricePaise : (line.exGstUnitPricePaise ?? line.unitPricePaise)) * qty;
+  let mrpCapPaise: number | null = null;
+  if (!retail && line.mrpPaise != null && (line.mrpPaise > 0 || (line.mrpPackPaise ?? 0) > 0)) {
+    const packMrp = units ? (line.mrpPackPaise ?? line.mrpPaise * units) : line.mrpPaise;
+    mrpCapPaise = lineMrpCapPaise({ packMrpPaise: nonNegativeInt(packMrp), unitsPerPack: units, baseQty: qty });
+  }
+  return {
+    basePaise,
+    gstRatePercent: Math.max(0, line.gstRatePercent || 0),
+    mrpCapPaise,
+    taxMode: retail ? 'GST_INCLUSIVE' : 'GST_ON_TOP',
+  };
+}
+
+/** Prices the line with a total discount, clamping it so a half-typed discount never throws. */
+function pricedLine(line: CartLine, discountPaise: number): PricedLine {
+  const input = lineInput(line);
+  const gross = lineGrossPaise(line);
+  return priceLine({ ...input, discountPaise: Math.max(0, Math.min(nonNegativeInt(discountPaise), gross)) });
+}
+
+/**
+ * The amount discounts are measured against: for pharmacy the ex-GST value after the MRP cap
+ * (R4: the list price is legal first), for retail the GST-inclusive price.
  */
 export function lineGrossPaise(line: CartLine): number {
-  const unitsPerPack = line.unitsPerPack;
-  const usingDerivedRate =
-    unitsPerPack != null && unitsPerPack > 0 && line.stripPricePaise != null && line.mrpPaise != null;
-  if (!usingDerivedRate) return line.unitPricePaise * line.quantity;
-
-  const stripCount = Math.floor(line.quantity / unitsPerPack!);
-  const looseQty = line.quantity - stripCount * unitsPerPack!;
-  const chargedStripPaise = addGstCapped(
-    line.stripPricePaise!,
-    line.gstRatePercent,
-    line.mrpPaise! * unitsPerPack!,
-  ).chargedPaise;
-  return stripCount * chargedStripPaise + looseQty * line.unitPricePaise;
+  const input = lineInput(line);
+  return input.taxMode === 'GST_INCLUSIVE' ? input.basePaise : listTaxablePaise(input).listTaxablePaise;
 }
 
 /** This line's own %-based discount, in paise — never the bill-level discount, which isn't
  *  stored per line. See distributeBillDiscount() for the combined figure sent at Charge. */
 export function lineDiscountPaise(line: CartLine): number {
   if (!line.discountPercent) return 0;
-  return Math.round((lineGrossPaise(line) * line.discountPercent) / 100);
+  const gross = lineGrossPaise(line);
+  return Math.min(gross, Math.round((gross * line.discountPercent) / 100));
 }
 
+/** What the customer pays for this line after its own discount (GST included). */
 export function lineTotalPaise(line: CartLine): number {
-  return lineGrossPaise(line) - lineDiscountPaise(line);
+  return pricedLine(line, lineDiscountPaise(line)).totalPaise;
 }
 
+/** CGST/SGST of this line after its own discount — the engine split (CGST + SGST = GST). */
 export function lineGst(line: CartLine) {
-  return splitGst(lineTotalPaise(line), line.gstRatePercent);
+  const priced = pricedLine(line, lineDiscountPaise(line));
+  const half = line.gstRatePercent > 0 ? line.gstRatePercent / 2 : 0;
+  return {
+    taxableAmountPaise: priced.taxablePaise,
+    cgstRatePercent: half,
+    cgstPaise: priced.cgstPaise,
+    sgstRatePercent: half,
+    sgstPaise: priced.sgstPaise,
+  };
 }
 
 export function lineMrpTotalPaise(line: CartLine): number {
   return (line.mrpPaise ?? line.unitPricePaise) * line.quantity;
 }
 
-/** Constant per-pack MRP for display — unlike lineMrpTotalPaise(), never scales with quantity.
- *  Whole-strip MRP when the product has strip pricing, else the flat per-unit MRP. */
+/** Constant per-pack MRP for display — never scales with quantity. The exact strip MRP when the
+ *  batch stores one (migration 065), else per-tablet MRP × tablets per strip. */
 export function lineMrpUnitPaise(line: CartLine): number {
   const base = line.mrpPaise ?? line.unitPricePaise;
-  return line.unitsPerPack ? base * line.unitsPerPack : base;
+  if (!line.unitsPerPack) return base;
+  return line.mrpPackPaise ?? base * line.unitsPerPack;
 }
 
 export function cartTotalPaise(cart: CartState): number {
@@ -368,67 +426,72 @@ export interface LineDiscountShare {
   billSharePaise: number;
   /** The combined figure to submit as this line's `discountPaise` at Charge. */
   totalDiscountPaise: number;
-  /** Line total after both discounts — feeds the GST split shown on screen. */
+  /** Line total after both discounts, GST included — what the server will charge for the line. */
   netPaise: number;
+  /** GST on the line after both discounts. */
+  cgstPaise: number;
+  sgstPaise: number;
 }
 
 /**
- * Distributes a single bill-level discount (entered once, e.g. "Bill Discount ₹") across cart
- * lines proportional to each line's already-line-discounted total, floor-rounded with the last
- * line absorbing the remainder — the same allocation the server's applyLineDiscount() uses for
- * a lump discount, so the totals shown here and the discountPaise sent per item at Charge never
- * disagree. Clamped to the cart's post-line-discount total: a bill discount can never exceed
- * what's actually owed.
+ * Distributes the bill-level discount across lines in proportion to each line's value after its
+ * own discount (ex-GST for pharmacy, R3), floor per line with the last line taking the exact
+ * remainder. The combined figure per line is what Charge sends as `discountPaise`, and each line
+ * is then priced with it exactly as the server prices it. Clamped so a bill discount can never
+ * exceed what the lines are worth.
  */
 export function distributeBillDiscount(cart: CartState, billDiscountPaise: number): LineDiscountShare[] {
-  const afterLineDiscount = cartTotalPaise(cart);
-  const clamped = Math.max(0, Math.min(billDiscountPaise, afterLineDiscount));
-  let remaining = clamped;
+  const own = cart.lines.map((line) => lineDiscountPaise(line));
+  const weights = cart.lines.map((line, i) => Math.max(0, lineGrossPaise(line) - own[i]!));
+  const weightTotal = weights.reduce((sum, w) => sum + w, 0);
+  const clamped = Math.max(0, Math.min(nonNegativeInt(billDiscountPaise), weightTotal));
+  let last = -1;
+  weights.forEach((w, i) => {
+    if (w > 0) last = i;
+  });
+  let allocated = 0;
   return cart.lines.map((line, index) => {
-    const netBefore = lineTotalPaise(line);
-    const share =
-      index === cart.lines.length - 1
-        ? remaining
-        : afterLineDiscount > 0
-          ? Math.floor((clamped * netBefore) / afterLineDiscount)
-          : 0;
-    remaining -= share;
-    const ownDiscount = lineDiscountPaise(line);
+    let share = 0;
+    if (clamped > 0 && weights[index]! > 0) {
+      share = index === last ? clamped - allocated : Math.floor((clamped * weights[index]!) / weightTotal);
+      allocated += share;
+    }
+    const totalDiscountPaise = own[index]! + share;
+    const priced = pricedLine(line, totalDiscountPaise);
     return {
       productId: line.productId,
-      lineDiscountPaise: ownDiscount,
+      lineDiscountPaise: own[index]!,
       billSharePaise: share,
-      totalDiscountPaise: ownDiscount + share,
-      netPaise: netBefore - share,
+      totalDiscountPaise,
+      netPaise: priced.totalPaise,
+      cgstPaise: priced.cgstPaise,
+      sgstPaise: priced.sgstPaise,
     };
   });
 }
 
 /** Cart total after both line-level and bill-level discounts — what the customer actually pays. */
 export function cartNetTotalPaise(cart: CartState, billDiscountPaise: number): number {
-  const afterLineDiscount = cartTotalPaise(cart);
-  return afterLineDiscount - Math.max(0, Math.min(billDiscountPaise, afterLineDiscount));
+  return distributeBillDiscount(cart, billDiscountPaise).reduce((sum, share) => sum + share.netPaise, 0);
 }
 
-/** Bill-level CGST/SGST after both discounts, split per line off distributeBillDiscount()'s
- *  net figure — this is what the printed/screen GST summary must show once a bill discount
- *  is entered, not cartGstTotals() (line-discount only). */
+/** Total discount (line + bill) actually applied — the bill bar's Discount figure. */
+export function cartNetDiscountPaise(cart: CartState, billDiscountPaise: number): number {
+  return distributeBillDiscount(cart, billDiscountPaise).reduce((sum, share) => sum + share.totalDiscountPaise, 0);
+}
+
+/** Bill-level CGST/SGST after both discounts — the same per-line figures the server stores. */
 export function cartNetGstTotals(
   cart: CartState,
   billDiscountPaise: number,
 ): { cgstPaise: number; sgstPaise: number } {
-  const breakdown = distributeBillDiscount(cart, billDiscountPaise);
-  return cart.lines.reduce(
-    (totals, line, index) => {
-      const gst = splitGst(breakdown[index]!.netPaise, line.gstRatePercent);
-      return { cgstPaise: totals.cgstPaise + gst.cgstPaise, sgstPaise: totals.sgstPaise + gst.sgstPaise };
-    },
+  return distributeBillDiscount(cart, billDiscountPaise).reduce(
+    (totals, share) => ({ cgstPaise: totals.cgstPaise + share.cgstPaise, sgstPaise: totals.sgstPaise + share.sgstPaise }),
     { cgstPaise: 0, sgstPaise: 0 },
   );
 }
 
-/** Bill-level CGST/SGST, summed from the same per-line split the printed invoice uses, so the
- *  screen's GST summary and the bill can never disagree. */
+/** Bill-level CGST/SGST with line discounts only. */
 export function cartGstTotals(cart: CartState): { cgstPaise: number; sgstPaise: number } {
   return cart.lines.reduce(
     (totals, line) => {

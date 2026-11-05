@@ -32,6 +32,9 @@ export const SETTING_DEFS: Record<string, SettingDef> = {
   'whatsapp.template_name': { type: 'string' },
   'whatsapp.template_lang': { type: 'string', default: 'en' },
   'whatsapp.attach_pdf': { type: 'bool', default: true },
+  // Approved Meta template for the monthly refill reminder. Body {{1}} shop name,
+  // {{2}} customer name, {{3}} medicine list. The invoice template is never reused.
+  'whatsapp.refill_template_name': { type: 'string' },
 
   // Meta deprecates Graph versions on roughly a two-year cycle. Keeping this as
   // configuration rather than a buried constant makes a version bump an ops action
@@ -45,6 +48,12 @@ export const SETTING_DEFS: Record<string, SettingDef> = {
 
   'notifications.on_sale_completed': { type: 'bool', default: true },
   'notifications.min_total_paise': { type: 'int', default: 0 },
+
+  // Monthly refill reminder (independent of the bill notification above). Send day is
+  // 1-28 so it exists in every month; hour is shop-local (Asia/Kolkata).
+  'notifications.refill_enabled': { type: 'bool', default: false },
+  'notifications.refill_send_day': { type: 'int', default: 25 },
+  'notifications.refill_send_hour': { type: 'int', default: 10 },
 
   // Daily sales email to the pharmacy's MD. Credentials are per shop, same rule as
   // WhatsApp: no environment fallback. `smtp_verified` and `md_verified` are written

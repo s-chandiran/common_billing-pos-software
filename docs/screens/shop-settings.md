@@ -194,3 +194,7 @@ the server refuses it anyway (`409`) — use Log out. Known gap: a pharmacy with
 ## Loyalty tab
 
 Visible to users with `settings.update`. `LoyaltySettingsSection` edits **Enable loyalty points**, **Points earned per ₹100** and **Value of one point (₹)** through `PUT /v1/settings { loyalty }` (only those keys). The server refuses enabling with either rate at 0. Shows a worked example for ₹1,000.
+
+## Tab bar styling
+
+The tab row (`.settings-tabs` / `.settings-tab` in `apps/web/src/styles.css`) is a segmented bar: every tab label is bold, the selected tab (`.active`, `aria-selected="true"`) is filled with the theme colour (`--primary`) with white text and a light shadow, and the other tabs get a soft `--primary-tint` on hover. Keyboard focus shows a 2 px `--primary-light` ring. `.settings-tabs` is listed in the button-system hover exclusion rule so the global `filter: brightness()` hover does not apply. Below 900 px the bar scrolls sideways instead of wrapping. Follows the Theme picker (teal / indigo / slate). Styling only — no behaviour change.

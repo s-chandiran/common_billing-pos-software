@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { formatPaise, missingRequiredFields } from '@retail-pos/shared-utils';
+import { formatPaise, missingRequiredFields, saleRateAboveMrp } from '@retail-pos/shared-utils';
 import {
   confirmPurchaseInvoice,
   confirmUploadedPurchase,
@@ -15,6 +15,7 @@ import {
 } from '../../api/pos-api.js';
 import { ApiError } from '../../api/client.js';
 import { getAccessToken } from '../../lib/session.js';
+import { SaleRateEditor } from '../../components/SaleRateEditor.js';
 import {
   deriveStripPricing,
   gstFactor,
@@ -25,6 +26,8 @@ import {
   lineSalesPaise,
   recalcLineAmounts,
   rowFieldIssues,
+  batchExpiryConflicts,
+  totalGstRatePercent,
   type FieldIssue,
   type IssueField,
   type SaleRateUnit,
@@ -355,6 +358,7 @@ function rowReady(item: PurchaseInvoiceItemView): boolean {
     (item.packSize ?? 0) > 0 &&
     item.purchaseCostPaise != null &&
     item.sellingPricePaise != null &&
+    !saleRateAboveMrp(item.sellingPricePaise, item.mrpPaise) &&
     isUsableBatch(item.batchNo) &&
     isUsableExpiry(item.expDate)
   );
@@ -623,8 +627,9 @@ export function PurchaseImportReviewPage({
           next.unitSellingPricePaise = derived.unitSellingPricePaise;
           next.sellingPricePaise = derived.sellingPricePaise;
         } else if (isStripTabletRow(next) && next.packSize != null) {
-          const tabletPaise = next.unitSellingPricePaise ?? next.saleRatePaise;
-          next.sellingPricePaise = tabletPaise * next.packSize;
+          // Re-derive from Sale Rate in its own unit — multiplying the rounded per-tablet figure
+          // back out (1.31 × 10) turned an exact ₹13.09 strip into ₹13.10 on any unrelated edit.
+          next.sellingPricePaise = deriveStripPricing(next, saleRateUnits[id] ?? DEFAULT_SALE_RATE_UNIT).sellingPricePaise;
         }
         // Purchase amounts are derived from the edited inputs (qty × purchase cost, GST on top),
         // never typed. confirm() sends these figures and the server prices stock from
@@ -724,12 +729,19 @@ export function PurchaseImportReviewPage({
     });
   }
 
+  // Same product + batch number + different expiry is never merged (batch-integrity.md §2.1).
+  // Advisory here; Confirm re-checks inside its transaction.
+  const batchConflicts = useMemo(
+    () => batchExpiryConflicts(items, view?.existingBatches ?? {}),
+    [items, view],
+  );
+
   const blockers = useMemo(() => {
     const review = items.filter((item) => item.parseStatus === 'REVIEW_REQUIRED').length;
-    const missing = items.filter((item) => !rowReady(item)).length;
+    const missing = items.filter((item) => !rowReady(item) || batchConflicts.has(item.id)).length;
     const unresolvedMatch = items.filter((item) => item.matchStatus === 'UNMATCHED').length;
     return { review, missing, unresolvedMatch };
-  }, [items]);
+  }, [items, batchConflicts]);
 
   const totals = useMemo(
     () => ({
@@ -753,7 +765,10 @@ export function PurchaseImportReviewPage({
   // usable batch/expiry/price — surfaces on page 1 instead of being buried
   // among 100+ clean rows. S.No order preserved within each group.
   const needsAttention = (item: PurchaseInvoiceItemView) =>
-    item.parseStatus === 'REVIEW_REQUIRED' || item.matchStatus === 'UNMATCHED' || !rowReady(item);
+    item.parseStatus === 'REVIEW_REQUIRED' ||
+    item.matchStatus === 'UNMATCHED' ||
+    !rowReady(item) ||
+    batchConflicts.has(item.id);
 
   const sortedItems = useMemo(
     () =>
@@ -763,7 +778,7 @@ export function PurchaseImportReviewPage({
         if (aAttn !== bAttn) return aAttn ? -1 : 1;
         return a.sNo - b.sNo;
       }),
-    [items],
+    [items, batchConflicts],
   );
 
   const headerBillNo = view?.invoice.billNo || typedBillNo;
@@ -1155,6 +1170,7 @@ export function PurchaseImportReviewPage({
                   disabled={saving || confirmed}
                   editing={editingId === item.id}
                   saleRateUnit={saleRateUnits[item.id] ?? DEFAULT_SALE_RATE_UNIT}
+                  batchConflict={batchConflicts.get(item.id) ?? null}
                   onToggleEdit={() => toggleRowEdit(item.id)}
                   onAcceptParse={() => acceptParse(item.id)}
                   onEditField={(patch) => editReviewField(item.id, patch)}
@@ -1478,6 +1494,7 @@ function ReviewRow({
   disabled,
   editing,
   saleRateUnit,
+  batchConflict,
   onToggleEdit,
   onAcceptParse,
   onEditField,
@@ -1494,6 +1511,8 @@ function ReviewRow({
   /** True only for the single row currently being edited. */
   editing: boolean;
   saleRateUnit: SaleRateUnit;
+  /** Set when this row's batch already exists with another expiry (or repeats in this invoice). */
+  batchConflict: string | null;
   onToggleEdit: () => void;
   onAcceptParse: () => void;
   onSetMatch: (productId: string | null) => void;
@@ -1545,6 +1564,10 @@ function ReviewRow({
   const rowClass = reviewRequired ? 'row-amber' : undefined;
   const rowRef = useRef<HTMLTableRowElement>(null);
   const issues = rowFieldIssues(item, saleRateUnit);
+  if (batchConflict) {
+    issues.batchNo = { level: 'error', message: batchConflict };
+    issues.expDate = { level: 'error', message: 'Expiry differs from this batch' };
+  }
 
   // Opening a row puts the cursor in its first useful field so the reviewer can type straight away.
   useEffect(() => {
@@ -1785,47 +1808,26 @@ function ReviewRow({
         )}
       </td>
       <td data-label="Sale Rate (excl. GST)">
-        {editing ? (
-          <MoneyInput
-            paise={item.saleRatePaise}
-            disabled={disabled}
-            ariaLabel={stripRow ? `Sale rate per ${saleRateUnit.toLowerCase()}` : 'Sale rate'}
-            onPaise={(paise) => onEditField({ saleRatePaise: paise })}
-          />
-        ) : (
-          rupees(item.saleRatePaise)
-        )}
-        {stripRow && editing ? (
-          <div className="unit-toggle" role="group" aria-label="Sale rate is per">
-            <button
-              type="button"
-              className={saleRateUnit === 'STRIP' ? 'active' : undefined}
-              disabled={disabled}
-              onClick={() => onSetSaleRateUnit('STRIP')}
-            >
-              per strip
-            </button>
-            <button
-              type="button"
-              className={saleRateUnit === 'TABLET' ? 'active' : undefined}
-              disabled={disabled}
-              onClick={() => onSetSaleRateUnit('TABLET')}
-            >
-              per tablet
-            </button>
-          </div>
-        ) : stripRow ? (
-          <div className="muted">per {saleRateUnit.toLowerCase()}</div>
-        ) : null}
+        {/* One shared editor with Inventory → Edit product (components/SaleRateEditor.tsx), so
+         *  setting a strip or tablet price works the same on both screens. Sale Rate is stored in
+         *  the toggle's unit; the existing editReviewField() path re-derives strip/tablet prices. */}
+        <SaleRateEditor
+          idPrefix={`sale-rate-${item.id}`}
+          stripPricePaise={stripRow ? (item.sellingPricePaise ?? item.saleRatePaise) : item.saleRatePaise}
+          unitsPerPack={stripRow ? item.packSize : null}
+          unit={saleRateUnit}
+          onUnitChange={onSetSaleRateUnit}
+          onChange={(rate) =>
+            onEditField({
+              saleRatePaise: stripRow && saleRateUnit === 'TABLET' ? rate.unitExGstPaise : rate.packExGstPaise,
+            })
+          }
+          gstRatePercent={totalGstRatePercent(item)}
+          mrpStripPaise={item.mrpPaise}
+          editing={editing}
+          disabled={disabled}
+        />
         {fieldHint('saleRate')}
-        {/* Always show the OTHER unit's price last — whichever unit the toggle has selected is
-         *  already the value shown above, so echoing that same number again would duplicate it.
-         *  Per strip → show the tablet-equivalent; per tablet → show the whole-strip price. */}
-        {stripRow && saleRateUnit === 'STRIP' && item.unitSellingPricePaise != null ? (
-          <div className="muted">{rupees(item.unitSellingPricePaise)} / tablet</div>
-        ) : stripRow && saleRateUnit === 'TABLET' && item.sellingPricePaise != null ? (
-          <div className="muted">{rupees(item.sellingPricePaise)} / strip</div>
-        ) : null}
       </td>
       {visibleColumns.salesTotal ? (
         <td data-label="Sales total (incl. GST)">{salesPaise == null ? '—' : rupees(salesPaise)}</td>
