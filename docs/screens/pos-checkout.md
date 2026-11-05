@@ -215,22 +215,29 @@ field refs); there is no separate "Patient" field or shortcut — the customer n
 what `POST /v1/sales` carries as `patientName`, so a distinct F4/Patient shortcut would have
 nothing new to focus.
 
-**Bill bar** (`.pos-billbar`, full width, below the two-column grid) — **Items** (line count),
-**Qty** (total units), **Subtotal** (the *taxable* value, i.e. Total minus GST plus Discount —
-algebraically derived so the row always reads `Subtotal − Discount + GST = Total`; display-only,
-since prices are GST-inclusive under the hood and `Total` itself is unchanged), **Discount** (line
-discounts + Bill Discount ₹, combined), **Bill Discount ₹** (an editable input — a single lump
-discount applied on top of any per-line Dis%, distributed proportionally across lines by
-`distributeBillDiscount()` so screen totals and the amount actually submitted per line agree),
-**GST** (post-discount CGST+SGST, already included in `Total`), **Total** (what the customer
-pays — computed the same, GST-inclusive way as before this reconciliation was added), a
-**Remark** input (sent as the sale's `notes`),
-and the action **Go & Print Bill (F9)** (same handler as the old "Charge" button — renamed to match
+**Bill bar** (`.pos-billbar`, full width, below the two-column grid) reads left to right like an
+invoice total line: the compact stat chips first — **Items** (line count), **Qty** (total units),
+**Subtotal** (the *taxable* value, i.e. Total minus GST plus Discount — algebraically derived so
+the row always reads `Subtotal − Discount + GST = Total`; display-only, since prices are
+GST-inclusive under the hood and `Total` itself is unchanged), **Discount** (line discounts + Bill
+Discount ₹, combined), **Bill Discount ₹** (an editable input — a single lump discount applied on
+top of any per-line Dis%, distributed proportionally across lines by `distributeBillDiscount()` so
+screen totals and the amount actually submitted per line agree), **GST** (post-discount
+CGST+SGST, already included in `Total`) — then a compact **Remark** input (sent as
+the sale's `notes`; kept small since it's rarely filled in). Each stat is one line (label beside
+the value). The amount chips (Subtotal, Discount, Bill Discount ₹, GST) grow into the free space
+on the row (`flex: 1`, `min-width: max-content`) so a long rupee value stays fully visible when
+many items are on the bill. The trailing group (`.pos-billbar-end`,
+pinned to the right edge via `margin-left: auto`) holding **Total** (what the customer pays —
+computed the same, GST-inclusive way as before this reconciliation was added) immediately before
+the action **Go & Print Bill (F9)** (same handler as the old "Charge" button — renamed to match
 the printed-bill workflow; it still opens the existing Payment Received popup with explicit
 Print/Download, there is no silent auto-print) plus a round **`?`** icon that opens the same Keys
 modal as the toolbar's **Keys** button. **Park Bill** was moved out of this bar to the top toolbar
 (**Hold**, next to New Bill) so the bar's own action stays charge-only, matching the reference
-layout at `docs`-referenced `nexcodpos.in/billing`.
+layout at `docs`-referenced `nexcodpos.in/billing`. Total previously sat inline among the stat
+chips with its own `margin-left: auto`; it was pulled out into the dedicated trailing group so it
+reads as the row's grand total next to the print action, not just another stat tile.
 
 **Keyboard shortcuts** (window `keydown`, ignored while any modal — payment, parked list, guard,
 either camera scanner, Find Invoice, Keys, or a sale detail view — is open, and with Ctrl/Alt/Meta
@@ -394,12 +401,17 @@ pressed one reads "Preparing…") while either request is in flight.
   the remaining height (`flex: 1`) — the old guessed `calc(100vh - 230px)` is gone, it let the
   wrapping bill bar push Total off screen. The cart scrolls in `.pos-cart-scroll`, the right panel
   scrolls only as a fallback with `.pos-payment` pinned at its bottom. The bill bar is one row
-  (`nowrap`): Items/Qty tiles hide below 1280px, the right column narrows to 320px, and below
-  1100px the layout stacks and the bar is `position: sticky; bottom: 0`. Customer fields are a
-  2-column grid (name/address/doctor full width). Not yet verified in a browser at every size.
-- **Cash Received defaults to the exact amount due.** A blank field means "exact": `cashStatus()`
-  is fed `amountDuePaise` (render and `handleCheckout` re-check), the input shows it as a
-  placeholder, so F9 charges without typing. Any typed value overrides and must still cover the bill.
+  (`nowrap`): each chip is label + value on one line, and the amount chips grow so full rupee
+  values stay visible. Items/Qty tiles hide below 1280px, the right column narrows to
+  320px, and below 1100px the layout stacks (`.pos-billbar`/`.pos-billbar-totals` wrap,
+  `.pos-billbar-remark` grows back to full width, `.pos-billbar-end` drops its right-margin and
+  spans full width) and the bar is `position: sticky; bottom: 0`. Customer fields are a 2-column
+  grid (name/address/doctor full width). Not yet verified in a browser at every size.
+- **Cash Received shows the exact amount due as an editable value.** While the cashier has not
+  typed their own tender, the field follows the bill (`cashFollowsBill`). A blank field still means
+  "exact" (`cashStatus()` is fed `amountDuePaise`). Any typed value overrides and must still cover
+  the bill. Focusing the field selects the amount so it can be replaced in one step. `₹100`–`₹1000`
+  stop the follow; **Exact** puts the current due amount back and follows again.
 - **Double-submit guard.** `checkoutInFlight` (ref) ignores a second Charge while one is running.
   `pendingSale` keeps the `clientTransactionId` for an identical bill (same items, method, total,
   doctor, customer id/name/phone/age/address), so a retry after a failure or timeout is replayed by the server's idempotency guard

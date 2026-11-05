@@ -1861,10 +1861,11 @@ button.icon-btn.done:active:not(:disabled) {
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   padding: 8px 12px;
   border-radius: 12px;
   flex-shrink: 0;
+  overflow-x: auto;
 }
 
 .pos-billbar-totals {
@@ -1872,75 +1873,110 @@ button.icon-btn.done:active:not(:disabled) {
   flex-wrap: nowrap;
   align-items: stretch;
   gap: 8px;
-  flex: 0 1 auto;
-  min-width: 0;
+  flex: 1 1 auto;
 }
 
+/* Label and value sit on one line. Amount chips grow into the free space so a
+   long rupee value (many items) stays fully visible instead of being clipped. */
 .pos-billbar-totals > div {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  padding: 4px 10px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: max-content;
+  padding: 6px 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--surface-2, transparent);
 }
 
-.pos-billbar-total {
-  border-color: var(--primary) !important;
+.pos-billbar-count {
+  flex: 0 0 auto;
+}
+
+.pos-billbar-amt {
+  flex: 1 1 auto;
 }
 
 .pos-billbar-label {
-  font-size: 0.68rem;
+  font-size: 0.64rem;
   font-weight: 700;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.03em;
   text-transform: uppercase;
   color: var(--text-2);
+  white-space: nowrap;
 }
 
 .pos-billbar-totals strong {
+  font-size: 0.95rem;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  text-align: right;
+}
+
+/* Trailing group: Total + action buttons, pinned to the far right of the row. */
+.pos-billbar-end {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  margin-left: auto;
 }
 
 .pos-billbar-total {
-  margin-left: auto;
-  padding: 4px 14px !important;
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+  gap: 8px;
+  min-width: max-content;
+  padding: 6px 14px;
+  border: 1px solid var(--primary) !important;
+  border-radius: 8px;
+  background: var(--surface-2, transparent);
 }
 
 .pos-billbar-total strong {
-  font-size: 1.5rem;
+  font-size: 1.4rem;
   line-height: 1.1;
   color: var(--primary);
   white-space: nowrap;
 }
 
 .bill-discount-input {
-  width: 64px;
+  width: 5.25rem;
+  min-width: 5.25rem;
+  flex: 1 1 auto;
   padding: 0;
   border: none;
   background: transparent;
+  font-size: 0.95rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
 }
 
+/* Rarely filled in — stays a fixed compact box so the amount chips keep the
+   free space. Total/Go & Print Bill stay pinned right via .pos-billbar-end. */
 .pos-billbar-remark {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  font-size: 0.68rem;
+  gap: 2px;
+  font-size: 0.64rem;
   font-weight: 700;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.03em;
   text-transform: uppercase;
   color: var(--text-2);
-  flex: 1 1 140px;
-  min-width: 100px;
+  flex: 0 0 150px;
+  width: 150px;
 }
 
 .pos-billbar-remark input {
-  font-size: 0.9rem;
+  font-size: 0.85rem;
   font-weight: 400;
   text-transform: none;
-  height: 38px;
-  padding: 0 12px;
+  height: 32px;
+  padding: 0 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: #fff;
@@ -1960,8 +1996,8 @@ button.icon-btn.done:active:not(:disabled) {
 }
 
 .pos-billbar-actions .checkout {
-  padding: 12px 18px;
-  font-size: 1.05rem;
+  padding: 11px 16px;
+  font-size: 1rem;
   white-space: nowrap;
 }
 
@@ -1970,8 +2006,7 @@ button.icon-btn.done:active:not(:disabled) {
   .pos-grid {
     grid-template-columns: minmax(0, 1fr) 320px;
   }
-  .pos-billbar-totals > div:nth-child(1),
-  .pos-billbar-totals > div:nth-child(2) {
+  .pos-billbar-count {
     display: none;
   }
 }
@@ -1985,6 +2020,15 @@ button.icon-btn.done:active:not(:disabled) {
   }
   .pos-billbar-totals {
     flex-wrap: wrap;
+  }
+  .pos-billbar-remark {
+    flex: 1 1 auto;
+    width: 100%;
+  }
+  .pos-billbar-end {
+    margin-left: 0;
+    width: 100%;
+    justify-content: space-between;
   }
 }
 
@@ -2510,6 +2554,12 @@ button.icon-btn.done:active:not(:disabled) {
   gap: 4px;
   font-size: 0.85rem;
   color: #486581;
+}
+
+.cash-input input {
+  color: var(--text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .cash-short,

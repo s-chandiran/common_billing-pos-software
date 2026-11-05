@@ -130,6 +130,9 @@ export function PosPage({ onOpenShift }: PosPageProps) {
   const userId = getStoredUser()?.id ?? 'anonymous';
   const barcodeRef = useRef<HTMLInputElement>(null);
   const cashRef = useRef<HTMLInputElement>(null);
+  // True until the cashier types their own tender. While true, Cash Received shows the
+  // amount due as a real value (not a placeholder) and follows the bill as items change.
+  const cashFollowsBill = useRef(true);
   const customerNameRef = useRef<HTMLInputElement>(null);
   const customerPhoneRef = useRef<HTMLInputElement>(null);
   const customerAgeRef = useRef<HTMLInputElement>(null);
@@ -523,6 +526,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
     setCustomerAge('');
     setCustomerAddress('');
     setRefillOptIn(false);
+    cashFollowsBill.current = true;
     setCashReceived('');
     setBillDiscountInput('');
     setRemark('');
@@ -576,6 +580,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
     setCustomerPhone(bill.customerPhone);
     setCustomerAge(bill.customerAge);
     setCustomerAddress(bill.customerAddress);
+    cashFollowsBill.current = true;
     setCashReceived('');
     setBillDiscountInput(bill.billDiscountPaise ? (bill.billDiscountPaise / 100).toFixed(2) : '');
     setRemark(bill.remark);
@@ -853,6 +858,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
       setAttachedCustomer(null);
       setStoreCreditInput('');
       setLoyaltyPointsInput('');
+      cashFollowsBill.current = true;
       setCashReceived('');
       setBillDiscountInput('');
       setRemark('');
@@ -968,6 +974,13 @@ export function PosPage({ onOpenShift }: PosPageProps) {
   // Bill-bar "Subtotal" is the value before discount, excl. GST (after any MRP cap), derived so the
   // row always reads Subtotal - Discount + GST = Total. totalPaise is the amount actually charged.
   const subtotalPaise = totalPaise - gstPaise + totalDiscountPaise;
+  const dueRupees = amountDuePaise > 0 ? (amountDuePaise / 100).toFixed(2) : '';
+
+  // Show the amount due in the box. Stop updating it once the cashier types a different tender.
+  useEffect(() => {
+    if (paymentMethod !== 'CASH' || !cashFollowsBill.current) return;
+    setCashReceived(dueRupees);
+  }, [dueRupees, paymentMethod]);
 
   // Handlers close over render-time state, so the single key listener reads the latest through a ref.
   shortcutsRef.current = {
@@ -990,6 +1003,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
         cashRef.current?.focus();
       } else {
         setPaymentMethod('CASH');
+        cashFollowsBill.current = true;
         setCashReceived('');
         setTimeout(() => cashRef.current?.focus(), 0);
       }
@@ -1784,6 +1798,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
                 onClick={() => {
                   setPaymentMethod(method);
                   // A tendered amount belongs to one cash transaction only.
+                  cashFollowsBill.current = true;
                   setCashReceived('');
                 }}
               >
@@ -1800,8 +1815,12 @@ export function PosPage({ onOpenShift }: PosPageProps) {
                   ref={cashRef}
                   inputMode="decimal"
                   value={cashReceived}
-                  onChange={(e) => setCashReceived(e.target.value)}
-                  placeholder={amountDuePaise > 0 ? `${(amountDuePaise / 100).toFixed(2)} (exact)` : '0.00'}
+                  onChange={(e) => {
+                    cashFollowsBill.current = false;
+                    setCashReceived(e.target.value);
+                  }}
+                  onFocus={(e) => e.currentTarget.select()}
+                  placeholder="0.00"
                   disabled={checkoutLoading}
                 />
               </label>
@@ -1811,15 +1830,21 @@ export function PosPage({ onOpenShift }: PosPageProps) {
                     key={amount}
                     type="button"
                     disabled={checkoutLoading}
-                    onClick={() => setCashReceived(String(amount))}
+                    onClick={() => {
+                      cashFollowsBill.current = false;
+                      setCashReceived(String(amount));
+                    }}
                   >
                     ₹{amount}
                   </button>
                 ))}
                 <button
                   type="button"
-                  disabled={checkoutLoading || totalPaise <= 0}
-                  onClick={() => setCashReceived((totalPaise / 100).toFixed(2))}
+                  disabled={checkoutLoading || amountDuePaise <= 0}
+                  onClick={() => {
+                    cashFollowsBill.current = true;
+                    setCashReceived(dueRupees);
+                  }}
                 >
                   Exact
                 </button>
@@ -1844,23 +1869,23 @@ export function PosPage({ onOpenShift }: PosPageProps) {
 
       <div className="panel pos-billbar">
         <div className="pos-billbar-totals">
-          <div>
+          <div className="pos-billbar-count">
             <span className="pos-billbar-label">Items</span>
             <strong>{cart.lines.length}</strong>
           </div>
-          <div>
+          <div className="pos-billbar-count">
             <span className="pos-billbar-label">Qty</span>
             <strong>{cartItemCount(cart)}</strong>
           </div>
-          <div>
+          <div className="pos-billbar-amt">
             <span className="pos-billbar-label">Subtotal</span>
             <strong>{formatPaise(subtotalPaise)}</strong>
           </div>
-          <div>
+          <div className="pos-billbar-amt">
             <span className="pos-billbar-label">Discount</span>
             <strong>-{formatPaise(totalDiscountPaise)}</strong>
           </div>
-          <div>
+          <div className="pos-billbar-amt">
             <label className="pos-billbar-label" htmlFor="bill-discount-input">
               Bill Discount ₹
             </label>
@@ -1874,13 +1899,9 @@ export function PosPage({ onOpenShift }: PosPageProps) {
               disabled={checkoutLoading}
             />
           </div>
-          <div>
+          <div className="pos-billbar-amt">
             <span className="pos-billbar-label">GST</span>
             <strong>{formatPaise(cartCgstPaise + cartSgstPaise)}</strong>
-          </div>
-          <div className="pos-billbar-total">
-            <span className="pos-billbar-label">Total</span>
-            <strong>{formatPaise(totalPaise)}</strong>
           </div>
         </div>
         <label className="pos-billbar-remark">
@@ -1892,24 +1913,30 @@ export function PosPage({ onOpenShift }: PosPageProps) {
             disabled={checkoutLoading}
           />
         </label>
-        <div className="pos-billbar-actions">
-          <button
-            type="button"
-            className="checkout"
-            onClick={() => void handleCheckout()}
-            disabled={cart.lines.length === 0 || checkoutLoading || !cashSatisfied}
-          >
-            {checkoutLoading ? 'Processing…' : 'Go & Print Bill (F9)'}
-          </button>
-          <TooltipButton
-            type="button"
-            className="pos-billbar-help"
-            tooltip="Keyboard shortcuts"
-            aria-label="Keyboard shortcuts"
-            onClick={() => setKeysOpen(true)}
-          >
-            ?
-          </TooltipButton>
+        <div className="pos-billbar-end">
+          <div className="pos-billbar-total">
+            <span className="pos-billbar-label">Total</span>
+            <strong>{formatPaise(totalPaise)}</strong>
+          </div>
+          <div className="pos-billbar-actions">
+            <button
+              type="button"
+              className="checkout"
+              onClick={() => void handleCheckout()}
+              disabled={cart.lines.length === 0 || checkoutLoading || !cashSatisfied}
+            >
+              {checkoutLoading ? 'Processing…' : 'Go & Print Bill (F9)'}
+            </button>
+            <TooltipButton
+              type="button"
+              className="pos-billbar-help"
+              tooltip="Keyboard shortcuts"
+              aria-label="Keyboard shortcuts"
+              onClick={() => setKeysOpen(true)}
+            >
+              ?
+            </TooltipButton>
+          </div>
         </div>
       </div>
     </div>
