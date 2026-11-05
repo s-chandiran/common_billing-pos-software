@@ -235,9 +235,22 @@ export async function enqueueRefillsForShop(
   );
   if (customers.length === 0) return { enqueued: 0, skipped: null };
 
+  const period = refillPeriod(clock.date);
+  // Cheap early exit: once every opted-in customer has this month's row, the per-minute tick must
+  // not rerun the 90-day sales join. Customers without a valid phone are never enqueued, so they
+  // are excluded from the expected count.
+  const expected = customers.filter((c) => normalizePhone(c.phone)).length;
+  const existing = await db.get<{ n: number | string }>(
+    `SELECT COUNT(DISTINCT event_key) AS n FROM notification_outbox
+      WHERE shop_id = ? AND template = ? AND event_key LIKE ?`,
+    shopId,
+    REFILL_TEMPLATE,
+    `refill:%:${period}`,
+  );
+  if (Number(existing?.n ?? 0) >= expected) return { enqueued: 0, skipped: null };
+
   const since = new Date(now.getTime() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString();
   const medicines = await loadMedicinesByCustomer(db, shopId, since);
-  const period = refillPeriod(clock.date);
 
   let enqueued = 0;
   for (const customer of customers) {

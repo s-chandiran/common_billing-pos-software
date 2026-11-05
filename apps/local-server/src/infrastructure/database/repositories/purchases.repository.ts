@@ -536,18 +536,20 @@ async function confirmWithin(
             if (item.matchStatus === 'MATCHED') {
               if (stripToTablet) {
                 await tx.run(
-                  `UPDATE products SET selling_price_paise = ?, units_per_pack = ?, unit_selling_price_paise = ? WHERE id = ?`,
+                  `UPDATE products SET selling_price_paise = ?, units_per_pack = ?, unit_selling_price_paise = ? WHERE id = ? AND shop_id = ?`,
                   item.sellingPricePaise,
                   item.packSize,
                   unitSellingPrice,
                   productId,
+                  shopId,
                 );
               } else {
                 await tx.run(
-                  `UPDATE products SET units_per_pack = ?, unit_selling_price_paise = ? WHERE id = ?`,
+                  `UPDATE products SET units_per_pack = ?, unit_selling_price_paise = ? WHERE id = ? AND shop_id = ?`,
                   item.packSize,
                   unitSellingPrice,
                   productId,
+                  shopId,
                 );
               }
             }
