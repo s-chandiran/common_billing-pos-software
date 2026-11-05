@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
+import { createConnection } from 'mysql2/promise';
 import { buildApp } from './app.js';
 import { assertWriteOffAllowed, isExpiredOn } from './application/stock-write-off.service.js';
 
@@ -105,8 +106,29 @@ describe.skipIf(!dbConfigured)('stock write-off', () => {
       });
       return res.json().data.id as string;
     };
-    expiredBatchId = await mk(`WO-OLD-${tag}`, '2020-01-31');
+    // POST /v1/products/:id/batches refuses a past expiry date (catalog.test.ts "rejects batch
+    // with past expiry date"), so an already-expired batch for this test is created with a valid
+    // future date via the API, then backdated directly in the DB — the write-off service only
+    // ever reads expiry_date, never re-validates it through that schema.
+    expiredBatchId = await mk(`WO-OLD-${tag}`, '2099-01-31');
     liveBatchId = await mk(`WO-NEW-${tag}`, '2099-12-31');
+
+    const { DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME } = process.env;
+    const connection = await createConnection({
+      host: DB_HOST ?? '127.0.0.1',
+      port: Number(DB_PORT ?? 3306),
+      user: DB_USER,
+      password: DB_PASSWORD,
+      database: DB_NAME,
+    });
+    try {
+      await connection.query('UPDATE product_batches SET expiry_date = ? WHERE id = ?', [
+        '2020-01-31',
+        expiredBatchId,
+      ]);
+    } finally {
+      await connection.end();
+    }
   });
 
   afterAll(async () => {
