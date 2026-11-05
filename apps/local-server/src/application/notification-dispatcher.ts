@@ -11,7 +11,12 @@ import {
   type ClaimedRow,
 } from '../infrastructure/database/repositories/outbox.repository.js';
 import { getProvider, notifyMode, shouldSend } from '../infrastructure/notifications/channels/index.js';
-import type { NotificationProvider } from '../infrastructure/notifications/channels/types.js';
+import type {
+  NotificationProvider,
+  WhatsappConfig,
+} from '../infrastructure/notifications/channels/types.js';
+import { templateShopName } from '../infrastructure/notifications/channels/whatsapp-meta-cloud.js';
+import { normalizePhone } from '../infrastructure/notifications/phone.js';
 import { buildInvoicePdf } from '../infrastructure/pdf/invoice-pdf.js';
 import { getGroupResolved, getWhatsappConfig } from './integration-settings.service.js';
 import { getShopSettings } from './settings.service.js';
@@ -97,6 +102,13 @@ async function deliver(deps: DispatcherDeps, row: ClaimedRow): Promise<void> {
     return;
   }
 
+  // The monthly refill reminder has its own policy, template and consent re-check; it never
+  // touches the invoice path below.
+  if (row.template === REFILL_TEMPLATE_KEY) {
+    await deliverRefill(deps, row, config);
+    return;
+  }
+
   // Event-level policy, evaluated HERE rather than at enqueue time: the sale transaction
   // may not read configuration, so the row is always written and the decision to send is
   // taken later. A skipped row therefore still records that the bill happened.
@@ -140,7 +152,7 @@ async function deliver(deps: DispatcherDeps, row: ClaimedRow): Promise<void> {
 
     // Shop-scoped, and deliberately not from the payload: the pharmacy may have been
     // renamed since the bill was rung up, and the message should carry today's name.
-    const shopName = (await getShopSettings(deps.db, row.shop_id))?.name ?? '';
+    const shopName = templateShopName((await getShopSettings(deps.db, row.shop_id))?.name);
 
     const result = await provider.send(
       {
@@ -223,6 +235,137 @@ async function deliver(deps: DispatcherDeps, row: ClaimedRow): Promise<void> {
       return;
     }
 
+    const delaySeconds =
+      BACKOFF_SECONDS[Math.min(row.attempts - 1, BACKOFF_SECONDS.length - 1)] ?? 60;
+    await markRetry(deps.db, row.id, message, new Date(Date.now() + delaySeconds * 1000));
+  }
+}
+
+/** Matches REFILL_TEMPLATE in refill-reminders.service.ts (not imported: that file imports this one). */
+const REFILL_TEMPLATE_KEY = 'refill_reminder';
+
+interface RefillPayload {
+  customerId?: string;
+  customerName?: string;
+  medicines?: string;
+}
+
+/**
+ * Monthly refill reminder. Everything that can change between enqueue and send is re-checked
+ * here: the shop's refill switch, and that the customer is still active, still opted in and
+ * still has the same valid phone. A failed check settles the row as `skipped`, never `failed`.
+ * Body parameters (frozen contract): {{1}} shop name, {{2}} customer name, {{3}} medicines.
+ */
+async function deliverRefill(
+  deps: DispatcherDeps,
+  row: ClaimedRow,
+  config: WhatsappConfig,
+): Promise<void> {
+  const policy = await getGroupResolved(deps.db, row.shop_id, 'notifications');
+  if (policy.refill_enabled !== true) {
+    await markSkipped(deps.db, row.id, 'refill_disabled');
+    return;
+  }
+  if (!config.refill_template_name) {
+    await markSkipped(deps.db, row.id, 'incomplete_config: refill_template_name is required.');
+    return;
+  }
+
+  const payload = JSON.parse(row.payload) as RefillPayload;
+  const customer = payload.customerId
+    ? await deps.db.get<{ name: string; phone: string | null; is_active: number; refill_opt_in: number }>(
+        'SELECT name, phone, is_active, refill_opt_in FROM customers WHERE shop_id = ? AND id = ?',
+        row.shop_id,
+        payload.customerId,
+      )
+    : undefined;
+  if (!customer || Number(customer.is_active) !== 1 || Number(customer.refill_opt_in) !== 1) {
+    await markSkipped(deps.db, row.id, 'not_opted_in');
+    return;
+  }
+  if (normalizePhone(customer.phone) !== row.recipient) {
+    await markSkipped(deps.db, row.id, 'phone_changed_or_invalid');
+    return;
+  }
+
+  // The provider's verify() demands `template_name`; for this message that is the refill one.
+  const refillConfig: WhatsappConfig = { ...config, template_name: config.refill_template_name };
+  const provider = (deps.resolveProvider ?? getProvider)(row.channel, config.provider);
+  const verified = provider.verify(refillConfig);
+  if (!verified.ok) {
+    await markSkipped(deps.db, row.id, `incomplete_config: ${verified.detail ?? 'unknown'}`);
+    return;
+  }
+
+  let sendAccepted = false;
+  try {
+    const shopName = templateShopName((await getShopSettings(deps.db, row.shop_id))?.name);
+    const result = await provider.send(
+      {
+        to: row.recipient,
+        mediaId: null,
+        filename: 'refill-reminder',
+        templateName: config.refill_template_name,
+        bodyParams: [
+          shopName,
+          customer.name || payload.customerName || '',
+          payload.medicines || 'your regular medicines',
+        ],
+      },
+      refillConfig,
+    );
+    sendAccepted = true;
+    await markSent(deps.db, row.id, provider.id, result.providerMessageId);
+    try {
+      await writeAuditLog(deps.db, {
+        shopId: row.shop_id,
+        userId: null,
+        action: 'NOTIFICATION_SENT',
+        entityType: 'customer',
+        entityId: payload.customerId ?? null,
+        metadata: {
+          channel: row.channel,
+          template: row.template,
+          provider: provider.id,
+          outboxId: row.id,
+          attempt: row.attempts,
+          providerMessageId: result.providerMessageId,
+        },
+      });
+    } catch (auditErr) {
+      deps.log.error({ err: auditErr, outboxId: row.id }, 'refill audit write failed after send');
+    }
+  } catch (err) {
+    if (sendAccepted) {
+      deps.log.error({ err, outboxId: row.id }, 'post-send bookkeeping failed; message delivered');
+      return;
+    }
+    const message = String((err as Error).message ?? err).slice(0, 500);
+    const retryable = (err as { retryable?: boolean }).retryable === true;
+    if (!retryable || row.attempts >= MAX_ATTEMPTS) {
+      await markFailed(deps.db, row.id, message);
+      try {
+        await writeAuditLog(deps.db, {
+          shopId: row.shop_id,
+          userId: null,
+          action: 'NOTIFICATION_FAILED',
+          entityType: 'customer',
+          entityId: payload.customerId ?? null,
+          metadata: {
+            channel: row.channel,
+            template: row.template,
+            provider: provider.id,
+            outboxId: row.id,
+            attempt: row.attempts,
+            retryable,
+            error: message,
+          },
+        });
+      } catch (auditErr) {
+        deps.log.error({ err: auditErr, outboxId: row.id }, 'refill audit write failed');
+      }
+      return;
+    }
     const delaySeconds =
       BACKOFF_SECONDS[Math.min(row.attempts - 1, BACKOFF_SECONDS.length - 1)] ?? 60;
     await markRetry(deps.db, row.id, message, new Date(Date.now() + delaySeconds * 1000));

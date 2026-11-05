@@ -389,9 +389,17 @@ pressed one reads "Preparing…") while either request is in flight.
 - **Park and Resume can never create a duplicate sale.** They only repopulate screen state; the sole
   path to a sale is Charge → `handleCheckout`, which keeps the `checkoutInFlight` and `pendingSale`
   guards. Both handlers clear `pendingSale` so a resumed bill starts a fresh idempotency key.
-- **Charge stays on screen.** The grid is viewport-height and the cart table scrolls inside
-  `.pos-cart-scroll`, so the checkout panel (Total, method selector, Charge) is never pushed off
-  screen by a long bill.
+- **Charge stays on screen.** On POS only, `AppShell` adds `.app-shell-pos` / `.app-main-pos`
+  (shell = `100dvh`, main `overflow: hidden`); `.pos-content` is a flex column and `.pos-grid` takes
+  the remaining height (`flex: 1`) — the old guessed `calc(100vh - 230px)` is gone, it let the
+  wrapping bill bar push Total off screen. The cart scrolls in `.pos-cart-scroll`, the right panel
+  scrolls only as a fallback with `.pos-payment` pinned at its bottom. The bill bar is one row
+  (`nowrap`): Items/Qty tiles hide below 1280px, the right column narrows to 320px, and below
+  1100px the layout stacks and the bar is `position: sticky; bottom: 0`. Customer fields are a
+  2-column grid (name/address/doctor full width). Not yet verified in a browser at every size.
+- **Cash Received defaults to the exact amount due.** A blank field means "exact": `cashStatus()`
+  is fed `amountDuePaise` (render and `handleCheckout` re-check), the input shows it as a
+  placeholder, so F9 charges without typing. Any typed value overrides and must still cover the bill.
 - **Double-submit guard.** `checkoutInFlight` (ref) ignores a second Charge while one is running.
   `pendingSale` keeps the `clientTransactionId` for an identical bill (same items, method, total,
   doctor, customer id/name/phone/age/address), so a retry after a failure or timeout is replayed by the server's idempotency guard
@@ -518,3 +526,22 @@ The "Payment received" modal shows "Earned N loyalty points" when the just-compl
 ## Phone-match auto-fill
 
 Typing a phone number in the walk-in **Phone** field that exactly matches an existing customer (normalized the same way as `ensureCustomerRecord()` / the server's `normalizePhone()` — digits and `+` only, so spacing/formatting doesn't block the match) auto-fills Name/Age/Address and attaches that customer, same as picking a row from the name-search dropdown — this is `selectCustomerMatch()` reused, triggered by a 250ms-debounced effect keyed on `customerPhone`. Store credit and loyalty points become available the moment the match attaches. A phone with no match, or a phone shorter than 7 digits, does nothing. As with the name-based match, editing the phone away from the attached customer's stored value detaches them (existing effect); this new effect only *attaches*, it never clears the typed fields itself.
+
+## Refill reminder opt-in checkbox
+Under the customer fields: *Monthly refill reminders on WhatsApp (customer agrees)*. Ticked on a new or typed-in customer → opted in at checkout (`ensureCustomerRecord()` sends `refillOptIn`). Selecting an existing customer pre-fills the box from their stored consent; unticking an attached opted-in customer opts them out. Leaving it blank for an unattached typed-in repeat customer never opts anyone out.
+
+## Combined GST columns in the cart
+The cart table shows one **GST %** (CGST + SGST rate, e.g. 5%) and one **GST Amt** (CGST + SGST) instead of four CGST/SGST columns. It is display only: the amounts come from the same `lineGst()` split as before (CGST rounded, SGST = total − CGST), so GST Amt is the single GST figure the bill uses. The row's hover tooltip still lists CGST and SGST separately, and the printed bill keeps its CGST/SGST columns. `Amount` and the bill total are unchanged.
+
+## Pricing engine (Slice 3)
+
+The cart is priced by the shared engine with the same inputs the server uses
+(`apps/web/src/lib/cart.ts` → `packages/shared-utils/src/pricing.ts`; spec
+`docs/domain/pricing-engine.md`), so the on-screen Total is what `POST /v1/sales` charges:
+whole strips exact, MRP cap first (exact strip MRP when the batch has one), **discounts before
+GST** (Dis%, Dis ₹ and Bill Discount ₹ are now ex-GST amounts for pharmacy products), and GST once
+per line. Bill bar: **Subtotal** = value before discount excl. GST; **Discount** = line + bill
+discounts actually applied (`cartNetDiscountPaise()`); Subtotal − Discount + GST = Total. MRP column
+shows the exact strip MRP. Retail products keep GST-inclusive pricing. Known gap: a line that FEFO
+splits across batches with different prices can still disagree with the preview (the server rejects
+the bill with a payment-total error); same-price splits match exactly.

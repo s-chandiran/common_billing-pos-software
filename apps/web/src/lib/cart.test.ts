@@ -6,8 +6,11 @@ import {
   lineStripRatePaise,
   searchSuggestionPrices,
   cartGstTotals,
+  cartNetDiscountPaise,
+  cartNetGstTotals,
   cartNetTotalPaise,
   cartTotalPaise,
+  lineMrpUnitPaise,
   clearCart,
   createCart,
   distributeBillDiscount,
@@ -293,5 +296,51 @@ describe('line and bill discounts', () => {
 
     cart = updateQuantity(cart, 'batch-b', 0);
     expect(cart.lines.map((line) => line.pinnedBatchId ?? null)).toEqual(['batch-a', null]);
+  });
+});
+
+describe('cart pricing engine parity with the server (docs/domain/pricing-engine.md)', () => {
+  // Same product and numbers as the "pricing engine" block in
+  // packages/domain-core/src/sales/build-sale-commit.test.ts — the preview must equal the charge.
+  const stripMed = {
+    id: 'ph1',
+    name: 'Strip Med',
+    sellingPricePaise: 1238,
+    gstRatePercent: 5,
+    mrpPaise: 2000,
+    unitsPerPack: 10,
+    unitSellingPricePaise: 124,
+    availableQuantity: 1000,
+    catalogBatch: { mrpPackPaise: 20000 },
+  };
+  const tenStrips = () => updateQuantity(addProduct(createCart(), stripMed), 'ph1', 100);
+
+  it('G1: 10 strips of ₹12.38 at 5% preview ₹129.99 (GST once on the line)', () => {
+    const cart = tenStrips();
+    expect(cartNetTotalPaise(cart, 0)).toBe(12999);
+    expect(cartNetGstTotals(cart, 0)).toEqual({ cgstPaise: 310, sgstPaise: 309 });
+  });
+
+  it('takes a ₹20 bill discount before GST — ₹108.99, same as the server', () => {
+    const cart = tenStrips();
+    const [share] = distributeBillDiscount(cart, 2000);
+    expect(share!.totalDiscountPaise).toBe(2000);
+    expect(cartNetTotalPaise(cart, 2000)).toBe(10899);
+    expect(cartNetDiscountPaise(cart, 2000)).toBe(2000);
+  });
+
+  it('caps at the exact strip MRP and shows it as the pack MRP', () => {
+    const cart = addProduct(createCart(), { ...stripMed, mrpPaise: 125, catalogBatch: { mrpPackPaise: 1250 } });
+    expect(cartNetTotalPaise(cart, 0)).toBe(1250);
+    expect(lineMrpUnitPaise(cart.lines[0]!)).toBe(1250);
+  });
+
+  it('keeps Subtotal − Discount + GST = Total on the bill bar', () => {
+    const cart = setLineDiscountPercent(tenStrips(), 'ph1', 10);
+    const total = cartNetTotalPaise(cart, 500);
+    const { cgstPaise, sgstPaise } = cartNetGstTotals(cart, 500);
+    const discount = cartNetDiscountPaise(cart, 500);
+    const subtotal = total - cgstPaise - sgstPaise + discount;
+    expect(subtotal).toBe(12380); // ex-GST value before discount
   });
 });

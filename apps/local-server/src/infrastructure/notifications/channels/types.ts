@@ -7,6 +7,8 @@ export interface WhatsappConfig {
   access_token: string | null;
   template_name: string | null;
   template_lang: string | null;
+  /** Approved template for the monthly refill reminder; null until the pharmacy sets it. */
+  refill_template_name?: string | null;
   attach_pdf: boolean;
   graph_version: string | null;
 }
@@ -23,6 +25,8 @@ export interface WhatsappMessage {
   /** Parameter for the template's first URL button. Meta AUTHENTICATION (one-time-code)
    *  templates require it to repeat the code; invoice templates leave it undefined. */
   urlButtonParam?: string;
+  /** Overrides `config.template_name` for this message (refill reminder). */
+  templateName?: string;
 }
 
 export interface SendResult {

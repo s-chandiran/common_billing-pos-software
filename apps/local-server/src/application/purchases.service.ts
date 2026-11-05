@@ -1,7 +1,7 @@
 import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { DomainError } from '@retail-pos/domain-core';
-import { missingRequiredFields } from '@retail-pos/shared-utils';
+import { missingRequiredFields, saleRateAboveMrp } from '@retail-pos/shared-utils';
 import type { ConfirmPurchaseUploadInput, UpdatePurchaseInvoiceItemsInput } from '@retail-pos/shared-validation';
 import { PurchaseInvoicePdfParser, type ParsedInvoice } from '../infrastructure/pdf/pdf-to-text-parser.js';
 import { extractPdfText } from '../infrastructure/pdf/extract-pdf-text.js';
@@ -53,6 +53,10 @@ export interface PurchaseInvoiceView {
   invoice: PurchaseInvoiceRecord;
   items: PurchaseItemView[];
   matchSummary: { matched: number; unmatched: number; created: number; skipped: number };
+  /** Batches already in stock for the products this invoice matches (or could match), keyed by
+   *  product id — lets Purchase Review flag "batch exists with another expiry" while the reviewer
+   *  edits (docs/domain/batch-integrity.md §2.1). Advisory only: Confirm re-checks in its transaction. */
+  existingBatches: Record<string, Array<{ batchNumber: string; expiryDate: string }>>;
 }
 
 export interface PurchaseInvoiceSummary {
@@ -224,7 +228,27 @@ export class PurchasesService {
       },
       items,
       matchSummary: matchSummary(items),
+      existingBatches: await this.existingBatchesFor(input.shopId, items),
     };
+  }
+
+  /** Existing batches (number + expiry) of every product an invoice row is matched to or could be
+   *  matched to. Shop-scoped in the repository. */
+  private async existingBatchesFor(
+    shopId: string,
+    items: PurchaseItemView[],
+  ): Promise<PurchaseInvoiceView['existingBatches']> {
+    const ids = new Set<string>();
+    for (const item of items) {
+      if (item.productId) ids.add(item.productId);
+      for (const candidate of item.matchCandidates) ids.add(candidate.id);
+    }
+    const rows = await this.repo.listBatchesForProducts(shopId, [...ids]);
+    const byProduct: PurchaseInvoiceView['existingBatches'] = {};
+    for (const row of rows) {
+      (byProduct[row.productId] ??= []).push({ batchNumber: row.batchNumber, expiryDate: row.expiryDate });
+    }
+    return byProduct;
   }
 
   /**
@@ -553,6 +577,7 @@ export class PurchasesService {
       invoice,
       items: views,
       matchSummary: matchSummary(items),
+      existingBatches: await this.existingBatchesFor(shopId, views),
     };
   }
 
@@ -843,11 +868,20 @@ function buildConfirmItems(items: ConfirmSource[]): ConfirmItemInput[] {
       );
     }
 
+    // R4a (docs/domain/pricing-engine.md): a strip sale rate above the strip MRP is rejected.
+    if (saleRateAboveMrp(item.sellingPricePaise, item.mrpPaise)) {
+      throw new DomainError(
+        'VALIDATION_ERROR',
+        `Item ${item.sNo}: sale rate is above MRP. Lower the sale rate or correct the MRP.`,
+      );
+    }
+
     // Strip rows: the sale price that was set is the price of one tablet.
     // Whole-strip price is that tablet price times tablets per strip.
     const tabletPricePaise = stripToTablet ? (item.unitSellingPricePaise ?? item.saleRatePaise) : null;
-    const sellingPricePaise =
-      stripToTablet && tabletPricePaise != null ? tabletPricePaise * item.packSize : item.sellingPricePaise;
+    // Keep the strip price the reviewer saw (exact). Re-multiplying the rounded per-tablet price
+    // turned a ₹13.09 strip into ₹13.10 and made stored/printed totals disagree with the review.
+    const sellingPricePaise = item.sellingPricePaise;
     // sellingPricePaise/tabletPricePaise are ex-GST (docs/domain/gst-on-top-pricing.md) — GST is
     // added and capped at MRP at sale time (addGstCapped()), so there is no ceiling to enforce
     // here: a high ex-GST price simply charges at MRP with a thinner margin.
@@ -876,5 +910,31 @@ function buildConfirmItems(items: ConfirmSource[]): ConfirmItemInput[] {
       barcodeValue: matchStatus === 'NEW' ? item.barcodeValue : null,
     });
   }
+  assertOneExpiryPerBatch(confirmItems);
   return confirmItems;
+}
+
+/**
+ * Batch identity within one invoice (docs/domain/batch-integrity.md §2.1): the same product +
+ * batch number may appear on two lines only with the same expiry. Matched rows are keyed by
+ * product id, new rows by their normalised name (they become one product). The cross-check against
+ * stock already on the shelf runs inside the Confirm transaction (purchases.repository.ts).
+ */
+export function assertOneExpiryPerBatch(
+  items: Array<Pick<ConfirmItemInput, 'sNo' | 'productId' | 'productName' | 'batchNo' | 'expDate'>>,
+): void {
+  const seen = new Map<string, { sNo: number; expDate: string }>();
+  for (const item of items) {
+    const product = item.productId ?? `new:${item.productName.trim().toLowerCase()}`;
+    const key = `${product}|${item.batchNo.trim().toUpperCase()}`;
+    const earlier = seen.get(key);
+    if (earlier && earlier.expDate !== item.expDate) {
+      throw new DomainError(
+        'VALIDATION_ERROR',
+        `Items ${earlier.sNo} and ${item.sNo} (${item.productName}): batch ${item.batchNo} has two expiry dates ` +
+          `(${earlier.expDate} and ${item.expDate}). Correct the batch number or the expiry.`,
+      );
+    }
+    if (!earlier) seen.set(key, { sNo: item.sNo, expDate: item.expDate });
+  }
 }

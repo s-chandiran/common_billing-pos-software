@@ -6,6 +6,9 @@ import {
   updateCustomerSchema,
 } from '@retail-pos/shared-validation';
 import type { DatabaseConnection } from '../infrastructure/database/connection.js';
+import { writeAuditLog } from '../infrastructure/database/audit-log.js';
+import { listRefillCandidates } from '../application/refill-reminders.service.js';
+import { getShopSettings } from '../application/settings.service.js';
 import { isSessionRevoked } from '../infrastructure/database/repositories/auth.repository.js';
 import { MysqlCustomersRepository } from '../infrastructure/database/repositories/customers.repository.js';
 import { SqlTenantRepository } from '../infrastructure/database/repositories/tenant.repository.js';
@@ -53,6 +56,48 @@ export async function registerCustomersRoutes(
         ...(query.includeInactive ? { includeInactive: query.includeInactive } : {}),
       });
       reply.send({ success: true, data: customers, requestId: request.id });
+    },
+  );
+
+  // Manual refill reminders (click-to-chat). Registered BEFORE '/v1/customers/:id' so the static
+  // segment is never captured as an id. Needs only consent + a valid phone: it does not depend on
+  // `refill_enabled` or on Cloud API credentials, because nothing is sent by the server.
+  app.get(
+    '/v1/customers/refill-reminders',
+    { preHandler: [...protectedPreHandlers, authorize(CAN_VIEW)] },
+    async (request, reply) => {
+      const currentShopId = shopId(request);
+      const [items, shop] = await Promise.all([
+        listRefillCandidates(db.db, currentShopId),
+        getShopSettings(db.db, currentShopId),
+      ]);
+      reply.send({
+        success: true,
+        data: { shopName: shop?.name ?? '', items },
+        requestId: request.id,
+      });
+    },
+  );
+
+  // The POS cannot know whether staff pressed Send inside WhatsApp, so this records that the link
+  // was OPENED, never that a message was sent. No phone number or message text is stored.
+  app.post(
+    '/v1/customers/:id/refill-reminders/manual',
+    { preHandler: [...protectedPreHandlers, authorize(CAN_VIEW)] },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const currentShopId = shopId(request);
+      // 404s on a foreign or missing customer.
+      await customersService.getCustomer(currentShopId, id);
+      await writeAuditLog(db.db, {
+        shopId: currentShopId,
+        userId: request.auth?.sub ?? null,
+        action: 'REFILL_REMINDER_MANUAL_OPENED',
+        entityType: 'customer',
+        entityId: id,
+        metadata: { customerId: id },
+      });
+      reply.send({ success: true, data: { recorded: true }, requestId: request.id });
     },
   );
 
@@ -111,6 +156,7 @@ export async function registerCustomersRoutes(
         age: body.age ?? null,
         address: body.address ?? null,
         gender: body.gender ?? null,
+        refillOptIn: body.refillOptIn === true,
       });
       reply.status(201).send({ success: true, data: customer, requestId: request.id });
     },
@@ -130,6 +176,7 @@ export async function registerCustomersRoutes(
       if (body.age !== undefined) patch.age = body.age;
       if (body.address !== undefined) patch.address = body.address;
       if (body.gender !== undefined) patch.gender = body.gender;
+      if (body.refillOptIn !== undefined) patch.refillOptIn = body.refillOptIn;
       if (body.isActive !== undefined) patch.isActive = body.isActive;
 
       const customer = await customersService.updateCustomer(shopId(request), id, patch);

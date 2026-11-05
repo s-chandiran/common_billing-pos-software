@@ -316,7 +316,8 @@ describe('buildSaleCommit', () => {
   it('charges an imported batch (per-tablet price stored as the rounded derivation) by whole strips', () => {
     // Confirm stores unit_selling_price_paise = round(strip / unitsPerPack) = 150 for ₹15.01/strip.
     // The till submits that same 150-based price. Charging tablets × 158 (1.50 × 1.05, rounded) would
-    // over-bill 10 strips by 40 paise; the exact charge is 10 × 1576 = 15760.
+    // over-bill. Whole strips are exact and GST is added ONCE on the line (pricing-engine.md R1/R2):
+    // 10 × 1501 = 15010 + GST halfUp(750.5) = 751 → 15761 (GST per strip used to give 10 × 1576 = 15760).
     const context = baseContext({
       products: new Map([
         [
@@ -357,16 +358,16 @@ describe('buildSaleCommit', () => {
     const commit = buildSaleCommit(
       baseRequest({
         items: [{ productId: 'ph1', quantity: 100, unitPricePaise: 158 }],
-        payments: [{ method: 'CASH', amountPaise: 15760 }],
+        payments: [{ method: 'CASH', amountPaise: 15761 }],
       }),
       context,
       allocateFefo,
       { saleId: 's1', createdAt: '2026-08-30T10:00:00.000Z', nextItemId: () => 'i1' },
     );
-    expect(commit.items[0]?.lineTotalPaise).toBe(15760);
-    expect(commit.totalPaise).toBe(15760);
+    expect(commit.items[0]?.lineTotalPaise).toBe(15761);
+    expect(commit.totalPaise).toBe(15761);
 
-    // 21 tablets = 2 whole strips (2 × 1576) + 1 loose tablet at the per-tablet rate (158).
+    // 21 tablets = 2 whole strips (2 × 1501) + 1 loose tablet (150) = 3152 ex-GST, GST once 158.
     const withLoose = buildSaleCommit(
       baseRequest({
         items: [{ productId: 'ph1', quantity: 21, unitPricePaise: 158 }],
@@ -489,5 +490,99 @@ describe('buildSaleCommit', () => {
     expect(commit.items.map((item) => item.batchId)).toEqual(['b2', 'b1']);
     expect(commit.items[0]?.mrpPaise).toBe(1400);
     expect(commit.items[1]?.mrpPaise).toBe(1200);
+  });
+});
+
+describe('buildSaleCommit — pricing engine (docs/domain/pricing-engine.md)', () => {
+  function stripContext(batches: FefoBatch[]) {
+    return baseContext({
+      products: new Map([
+        [
+          'ph1',
+          {
+            id: 'ph1',
+            name: 'Strip Med',
+            sellingPricePaise: 1238,
+            isPharmacy: true,
+            isActive: true,
+            gstRatePercent: 5,
+            hsnCode: null,
+            packSize: '10 TABLET',
+            unitsPerPack: 10,
+            unitSellingPricePaise: 124,
+          },
+        ],
+      ]),
+      batchesByProduct: new Map([['ph1', batches]]),
+    });
+  }
+  const batch = (id: string, quantity: number, expiryDate: string): FefoBatch => ({
+    id,
+    productId: 'ph1',
+    batchNumber: id,
+    expiryDate,
+    quantity,
+    sellingPricePaise: 1238,
+    mrpPaise: 2000,
+    mrpPackPaise: 20000,
+    unitsPerPack: 10,
+    unitSellingPricePaise: 124,
+  });
+  const ids = () => {
+    let n = 0;
+    return { saleId: 's1', createdAt: '2026-08-30T10:00:00.000Z', nextItemId: () => `i${++n}` };
+  };
+
+  it('G1: ₹12.38/strip × 10 strips at 5% is ₹129.99, CGST 3.10 + SGST 3.09', () => {
+    const commit = buildSaleCommit(
+      baseRequest({ items: [{ productId: 'ph1', quantity: 100 }], payments: [{ method: 'CASH', amountPaise: 12999 }] }),
+      stripContext([batch('b1', 200, '2027-01-01')]),
+      allocateFefo,
+      ids(),
+    );
+    expect(commit.totalPaise).toBe(12999);
+    expect(commit.items[0]).toMatchObject({ cgstPaise: 310, sgstPaise: 309, lineTotalPaise: 12999 });
+  });
+
+  it('takes the line discount before GST (₹20 off ₹123.80 → taxable ₹103.80 + GST ₹5.19)', () => {
+    const commit = buildSaleCommit(
+      baseRequest({
+        items: [{ productId: 'ph1', quantity: 100, discountPaise: 2000 }],
+        payments: [{ method: 'CASH', amountPaise: 10899 }],
+      }),
+      stripContext([batch('b1', 200, '2027-01-01')]),
+      allocateFefo,
+      ids(),
+    );
+    expect(commit.totalPaise).toBe(10899);
+    expect(commit.discountPaise).toBe(2000);
+    expect(commit.taxPaise).toBe(519);
+  });
+
+  it('prices a FEFO split between same-price batches as one line, rows summing exactly', () => {
+    const commit = buildSaleCommit(
+      baseRequest({ items: [{ productId: 'ph1', quantity: 100 }], payments: [{ method: 'CASH', amountPaise: 12999 }] }),
+      stripContext([batch('b1', 15, '2026-12-01'), batch('b2', 200, '2027-01-01')]),
+      allocateFefo,
+      ids(),
+    );
+    expect(commit.items.map((i) => i.quantity)).toEqual([15, 85]);
+    expect(commit.totalPaise).toBe(12999); // same as the cart's single-line preview
+    expect(commit.items.reduce((s, i) => s + i.cgstPaise + i.sgstPaise, 0)).toBe(619);
+    for (const item of commit.items) {
+      expect(item.cgstPaise + item.sgstPaise + (item.lineTotalPaise - item.cgstPaise - item.sgstPaise)).toBe(item.lineTotalPaise);
+    }
+  });
+
+  it('caps the line at the exact strip MRP and never raises a lower price to MRP', () => {
+    const lowMrp = { ...batch('b1', 200, '2027-01-01'), mrpPaise: 125, mrpPackPaise: 1250 };
+    const capped = buildSaleCommit(
+      baseRequest({ items: [{ productId: 'ph1', quantity: 10 }], payments: [{ method: 'CASH', amountPaise: 1250 }] }),
+      stripContext([lowMrp]),
+      allocateFefo,
+      ids(),
+    );
+    expect(capped.totalPaise).toBe(1250);
+    expect(capped.items[0]?.mrpPaise).toBe(1250);
   });
 });

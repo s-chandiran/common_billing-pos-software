@@ -170,9 +170,13 @@ Product {
 ## Purchase Invoice Import — line amounts are derived on edit
 
 On Purchase Review, a line's purchase amounts are **computed from the edited inputs**, not typed:
-`amount = quantity × purchase cost` (cost is the ex-GST per-strip/per-unit rate), `cgst` and `sgst` =
-`round(amount × percent / 100)` each, `total = amount + cgst + sgst`, in integer paise
-(`recalcLineAmounts()`, `apps/web/src/lib/purchase-line.ts`). Triggered by a change to quantity,
+`amount = quantity × purchase cost` (cost is the ex-GST per-strip/per-unit rate), GST computed **once**
+on the amount at the combined rate and then split (CGST takes the odd paisa, SGST the remainder, so
+CGST + SGST equals the invoice's single GST figure), `total = amount + GST`, in integer paise
+(`recalcLineAmounts()` → engine `purchaseLine()` in `packages/shared-utils/src/pricing.ts`; rule R8 in
+`docs/domain/pricing-engine.md`). The Sales total / Profit / Margin preview uses the same engine
+(`priceSaleLine()`): whole strips at the exact strip price, MRP cap on the line, GST once on the line.
+Triggered by a change to quantity,
 purchase cost, CGST % or SGST %; untouched rows keep their parsed invoice amounts. Confirm sends these
 amounts and, for a STRIP + TABLET line, the server prices stock from `amountPaise ÷ (quantity ×
 packSize)`, so stale amounts would import the wrong cost. **Known limitation:** the amounts are
@@ -903,3 +907,86 @@ Full analysis: `docs/domain/customer-loyalty.md`. Earn `floor((total − loyalty
 - *Notifications:* a new request emails `SUBSCRIPTION_NOTIFY_EMAIL` (if set); approve and reject email the pharmacy's contact email. All fire-and-forget after commit; a mail failure never changes a renewal.
 - *Banner:* in the last 7 days an in-app banner shows on every screen; only a user with `subscription.manage` gets the Renew button, and it hides itself when a request is waiting.
 - Known gaps: email only (no WhatsApp); no vendor-portal editor for the notify address or UPI payee (environment variables); reminders go to the pharmacy contact email, not to every admin user.
+
+## Monthly WhatsApp refill reminders
+
+Separate from the bill message above, and independently switchable (`notifications.refill_enabled`, default off).
+
+- **Consent:** only customers with `customers.refill_opt_in = 1` (migration 064) are messaged. Default is off. Staff set it in the Customers add/edit form or the POS Checkout customer box; unticking opts out. Opting out keeps `refill_opt_in_at` as history and stamps `refill_opt_out_at`. There is **no inbound "STOP" webhook**: opt-out is staff-toggled, so tell customers to ask the counter.
+- **Schedule:** `refillDue()` — before the send day: nothing; on the send day: from the send hour; after it: immediately (catch-up after downtime). Send day is 1–28 (default 25), hour 0–23 (default 10), shop-local (`Asia/Kolkata`). Once per calendar month per customer: outbox `event_key = refill:<customerId>:<YYYY-MM>` under the unique key `(event_key, channel, recipient)`. Customers added after the 25th are picked up on the next minute tick of that month.
+- **Medicines:** distinct pharmacy product names with positive net quantity (sold minus returned) from the customer's COMPLETED sales in the last 90 days, first five then "and more"; none → "your regular medicines". It is a reminder estimate from purchase history, never a dosage or prescription statement.
+- **Delivery:** the scheduler only enqueues (live and sandbox). The dispatcher decides: `NOTIFY_MODE` gate, then re-checks refill still enabled, customer still active, still opted in, phone unchanged — otherwise the row settles `skipped`. Retries and failure handling are the same as the bill message.
+- **Template contract (pharmacy creates and gets it approved in Meta; the invoice template is never reused):** body only, no header. `{{1}}` shop name, `{{2}}` customer name, `{{3}}` medicines. Meta bills each business-initiated message and requires opt-in; confirm pricing and policy before production.
+- **Required settings to enable:** WhatsApp enabled, phone number ID, access token, template language, refill template name. `PUT .../notifications` with `refill_enabled: true` is refused (400) until the refill template name is stored.
+- **Record:** `GET /v1/settings/integrations/refill-reminders` returns counts by status and the latest 50 rows (pending / sent / failed / skipped) for the caller's shop.
+- **Not built:** SMS channel (no provider exists in this repo), inbound STOP handling, per-product days' supply.
+
+### Refill reminder rules (frozen)
+- **One reminder per customer per calendar month**, however many times the scheduler runs, whether it restarts, whether several API instances run, and even if the customer's phone number or purchases change mid-month. Enforced by `event_key = refill:<customerId>:<YYYY-MM>`: the outbox unique key covers concurrent duplicate enqueues for the same number, and the scheduler also checks by `event_key` alone before inserting, so a changed phone cannot trigger a second message. If the phone changes after enqueue but before delivery, the dispatcher skips the row (`phone_changed_or_invalid`) and the customer is not re-queued until next month.
+- **Template language:** refill reminders reuse the shop's existing `whatsapp.template_lang`; there is no separate refill language setting. The refill template must be approved in that language.
+- **Medicine list:** at most 5 names and at most 150 characters in total, then "and more"; a single over-long name is cut with an ellipsis.
+- **Timezone:** the schedule is evaluated in `Asia/Kolkata` for every pharmacy (`shopLocalClock()`), never the server's zone.
+- **Monitoring:** the status endpoint returns counts, the latest 50 rows, `configIssues` and `lastRun` (time, outcome, number queued of the last scheduler pass; in memory, per API process, cleared on restart).
+
+### Manual refill reminders (click-to-chat)
+Staff can also remind customers by hand from **Customers → Refill reminders**. This is a separate path from the automatic Cloud API send:
+- **Not the API.** The Cloud API only delivers free text inside a 24-hour customer-initiated window, so the manual path builds a `https://wa.me/<digits>?text=...` link. WhatsApp (web/app) opens with the text pre-filled, from the pharmacy's own account; staff review it and press Send. It avoids Cloud API template charges only: data charges, WhatsApp Business anti-spam rules and customer consent still apply, and it does not bypass the rules for automated messaging. Never describe it as free.
+- **"Opened", never "Sent".** The POS cannot know whether Send was pressed. The row badge says *Opened* and the audit action is `REFILL_REMINDER_MANUAL_OPENED` (metadata: customer id only, never the phone or message text). If the log call fails the row shows *Opened (not logged)*. `window.open()` runs synchronously from the click, before any request, so popup blockers allow it.
+- **Independence from the automatic path:**
+
+| Condition | Automatic | Manual |
+|---|---|---|
+| Shop `refill_enabled` | required | not required |
+| Customer opted in | required | required |
+| Valid phone (E.164, 8–15 digits) | required | required |
+| Approved template | required | not required |
+| Cloud API credentials | required | not required |
+| Runs on the send day | yes | no |
+
+- **Same medicine text** as the automatic send (`listRefillCandidates()`: 90 days, completed, net of returns, distinct, ≤150 characters, fallback "your regular medicines"). Reminder only, never a prescription or dosage recommendation.
+- The list marks customers the automatic run already reached this month ("Auto-sent this month"). Manual opens never touch the outbox, so they cannot affect the once-per-month automatic rule.
+
+### Sale pricing through the pricing engine (pricing-engine Slice 3)
+
+`POST /v1/sales` and the POS cart now price every line with the shared engine
+(`packages/shared-utils/src/pricing.ts`, spec `docs/domain/pricing-engine.md`), in this order:
+
+1. **Ex-GST amount** — whole strips at the exact strip price, loose tablets at strip ÷ tablets (R2).
+   A line charged at a typed tablet price that differs from the derived one stays tablet × quantity.
+2. **MRP cap first** — the line ceiling is built from the batch's exact strip MRP (`mrp_pack_paise`,
+   migration 065) or per-tablet × tablets on older batches; if price + GST would exceed it, the
+   line's list value becomes the ceiling's taxable part (R4). A price under MRP is never raised.
+3. **Discount before GST** — the line's discount (Dis% plus its share of Bill Discount ₹) reduces the
+   ex-GST value (R3). Retail products keep the old order: discount off the GST-inclusive price (R5).
+4. **GST once on the line**, CGST takes the odd paisa, SGST the remainder (R1). ₹12.38 × 10 strips at
+   5% is ₹129.99 (it was ₹130.00 when GST was added per strip).
+
+**FEFO split:** chunks of one line with identical pricing are priced on their combined quantity, and
+the line's discount, taxable value and GST are shared out to the `sale_items` rows by ex-GST weight,
+so the rows always sum to exactly the line the cashier saw. A split across batches with *different*
+prices is still priced per batch and can differ from the cart preview (existing limitation below);
+the payment-total check then rejects the bill.
+
+**Unchanged:** `unitPricePaise` is still the per-tablet GST-inclusive figure the till shows and is
+still validated against the permitted values; it now only selects which ex-GST rate applies.
+`sale_items.unit_price_paise` is a display average (line total ÷ quantity) — the A4 bill's
+"Price/Strip" column prints it as-is (a pre-existing label gap, not a recalculation). Printed bills,
+returns and the GST Summary read stored figures only.
+
+**Deploy web and API together.** The discount meaning changed (now ex-GST for pharmacy) and some
+line totals moved by a paisa, so an old web build talking to the new API (or the reverse) will fail
+the payment-total check on affected bills. On Hostinger the web and API are separate apps: push both
+before pharmacies resume billing.
+
+## Batch integrity — approved rules (Phase 1 implemented)
+
+Approved 2026-11-05 (`docs/domain/batch-integrity.md`). **Phase 1 is implemented:** purchase Confirm refuses (422, whole invoice rolled back) a line whose batch number already exists for that product with a different expiry, checked inside the Confirm transaction with the batch row locked; one invoice may not give one product's batch two expiries; a same product + batch + expiry line only adds stock — the batch keeps its existing prices, MRP and tablets per strip (BI-1), and the product's catalog price is re-synced only when a new batch is created. Purchase Review shows the conflict on Batch No./Exp. Date and blocks Confirm. Phase 3 (write-off: reasons EXPIRED/BROKEN/LEAKED/STORAGE_FAULT/OTHER, `EXPIRED` only for a passed expiry, quantity <= batch stock, idempotent by `clientRequestId`) is approved and being built; Phase 4 supplier returns (Draft -> Sent -> Credit received, stock leaves when Sent, locked after Sent) is approved but not built. POS picker modal still pending.
+
+1. A batch number identifies a batch within a product (`product_batches` unique on shop + product + batch number — already enforced).
+2. Each batch has its own expiry, MRP, purchase price and selling price (already true).
+3. Different expiry dates are never merged into one batch.
+4. The till defaults to FEFO (already true).
+5. Expired stock is never sold (already true).
+6. Every stock reduction is a traceable, atomic stock movement with audit; never negative; never deducted twice for one request.
+
+Purchase import: same product + batch + expiry → add stock; same product + batch + different expiry → block Confirm (server, inside the transaction); same product + new batch → new batch; different product + same batch number → separate batch. Open decisions BI-1 to BI-4 are in `docs/domain/OPEN_QUESTIONS.md`.

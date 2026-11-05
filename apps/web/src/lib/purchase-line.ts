@@ -1,8 +1,30 @@
-import { addGstCapped } from '@retail-pos/shared-utils';
+import {
+  editSaleRate,
+  lineExGstPaise,
+  lineMrpCapPaise,
+  lineProfit,
+  priceLine,
+  purchaseLine,
+  saleRateAboveMrp,
+  unitFromPack,
+  type PricedLine,
+} from '@retail-pos/shared-utils';
 import type { PurchaseInvoiceItemView } from '../api/pos-api.js';
 
-/** Pure money helpers for one Purchase Review line. All values are integer paise.
- *  Nothing here touches React state or the network, so the maths is unit-testable. */
+/** Purchase Review adapters over the shared pricing engine (packages/shared-utils/src/pricing.ts,
+ *  docs/domain/pricing-engine.md). No price maths lives here any more — only the mapping from a
+ *  review row to engine inputs, so this screen, Inventory and POS compute identical paise.
+ *  Nothing here touches React state or the network. */
+
+/** Runs an engine call for a live preview; a half-typed row (bad pack size, discount larger than
+ *  the line, …) shows no figure instead of throwing during render. */
+function preview<T>(compute: () => T): T | null {
+  try {
+    return compute();
+  } catch {
+    return null;
+  }
+}
 
 export function isStripTabletRow(item: { purchaseUnit: string | null; baseUnit: string | null }): boolean {
   return item.purchaseUnit === 'STRIP' && item.baseUnit === 'TABLET';
@@ -21,18 +43,13 @@ export function deriveStripPricing(
   item: Pick<PurchaseInvoiceItemView, 'saleRatePaise' | 'packSize'>,
   rateUnit: SaleRateUnit,
 ): { unitSellingPricePaise: number; sellingPricePaise: number } {
-  // A rate quoted per strip IS the exact strip price — never round it through a per-tablet figure
-  // and multiply back (₹12.38 → round(1238/10)=124 → 1240 silently became ₹12.40, inflating every
-  // total built on it). The per-tablet figure is derived for display only in that case.
-  if (rateUnit === 'STRIP' && item.packSize) {
-    return {
-      unitSellingPricePaise: Math.round(item.saleRatePaise / item.packSize),
-      sellingPricePaise: item.saleRatePaise,
-    };
-  }
-  const tabletPaise = item.saleRatePaise;
-  const stripPaise = item.packSize ? tabletPaise * item.packSize : tabletPaise;
-  return { unitSellingPricePaise: tabletPaise, sellingPricePaise: stripPaise };
+  // A rate quoted per strip IS the exact strip price — never rounded through a per-tablet figure
+  // and multiplied back (₹12.38 used to become ₹12.40). editSaleRate() is the one two-way rule.
+  const unitsPerPack = item.packSize && item.packSize >= 1 ? item.packSize : null;
+  const rate =
+    preview(() => editSaleRate({ unit: unitsPerPack ? rateUnit : 'STRIP', valuePaise: item.saleRatePaise, unitsPerPack })) ??
+    { packExGstPaise: item.saleRatePaise, unitExGstPaise: item.saleRatePaise };
+  return { unitSellingPricePaise: rate.unitExGstPaise, sellingPricePaise: rate.packExGstPaise };
 }
 
 /** Combined GST% for this line — CGST+SGST (intrastate) or IGST (interstate), never both on the
@@ -53,30 +70,42 @@ export function gstFactor(
   return 1 + totalGstRatePercent(item) / 100;
 }
 
-/** What this line would charge the customer at the sale rate on the row — GST added on top of the
- *  row's ex-GST Sale Rate/Tablet Price, capped at MRP (docs/domain/gst-on-top-pricing.md). Never
- *  sent to the API — this screen is a preview; the authoritative sale-time computation lives in
- *  build-sale-commit.ts, independently. Strip rows use `sellingPricePaise` — the whole-strip ex-GST
- *  price `editReviewField()` keeps in sync with Sale Rate/Tablet Price/pack size/the
- *  Sale-Rate-unit toggle — times quantity; other rows use the ex-GST sale rate times quantity. */
-/**
- * Computes GST once on the line's exact total ex-GST amount (`unitPaise * quantity`), never
- * per-unit-then-multiplied — the same rounding-amplification bug fixed elsewhere in this
- * codebase (see the "Fixed rounding-amplification bug" gotchas in .claude/CLAUDE.md for
- * build-sale-commit.ts/cart.ts and reports.repository.ts). Rounding a single strip's GST
- * (`round(unitPaise * (1+rate/100))`) and then multiplying by quantity can differ from the
- * true total by up to `quantity / 2` paise — e.g. strip ₹12.38 at 5% GST: `round(12.38 * 1.05)
- * = ₹13.00`/strip × 10 strips = ₹130.00, vs the exact `round(123.80 * 1.05) = ₹129.99` — this
- * is also the real invoice's own arithmetic (Amount + GST%, once, not per-strip). The MRP cap is
- * applied against the line's total MRP (`mrpPaise * quantity`) to match, so capping behavior is
- * unchanged for a line that would have hit the per-unit cap.
- */
-function lineExactChargedPaise(unitExGstPaise: number, quantity: number, rate: number, mrpPaise: number): number {
-  return addGstCapped(unitExGstPaise * quantity, rate, mrpPaise * quantity).chargedPaise;
-}
+type SaleLineFields = Pick<
+  PurchaseInvoiceItemView,
+  | 'purchaseUnit'
+  | 'baseUnit'
+  | 'packSize'
+  | 'sellingPricePaise'
+  | 'saleRatePaise'
+  | 'quantity'
+  | 'mrpPaise'
+  | 'cgstPercent'
+  | 'sgstPercent'
+> & { igstPercent?: number };
 
-function lineExactTaxablePaise(unitExGstPaise: number, quantity: number, rate: number, mrpPaise: number): number {
-  return addGstCapped(unitExGstPaise * quantity, rate, mrpPaise * quantity).taxableAmountPaise;
+/**
+ * What this line would charge a customer at the row's sale rate, priced by the shared engine:
+ * whole strips at the exact strip price, MRP cap on the line, GST once on the line (R1, R2, R4 in
+ * docs/domain/pricing-engine.md — ₹12.38 × 10 strips at 5% is ₹129.99, the invoice's own figure).
+ * A strip row's quantity is in strips and `sellingPricePaise` is the exact strip price
+ * `editReviewField()` keeps in sync; other rows use the ex-GST sale rate per purchase unit. Never
+ * sent to the API — Confirm stores prices, and the sale itself is priced on the server.
+ */
+export function priceSaleLine(item: SaleLineFields): PricedLine | null {
+  const strip = isStripTabletRow(item);
+  if (strip && (item.packSize == null || item.packSize <= 0 || item.sellingPricePaise == null)) return null;
+  const unitsPerPack = strip ? item.packSize : null;
+  const packExGstPaise = strip ? item.sellingPricePaise! : item.saleRatePaise;
+  const baseQty = strip ? item.quantity * item.packSize! : item.quantity;
+  const igstOnly = (item.igstPercent ?? 0) > 0 && item.cgstPercent + item.sgstPercent === 0;
+  return preview(() =>
+    priceLine({
+      basePaise: lineExGstPaise({ packExGstPaise, unitsPerPack, baseQty }),
+      gstRatePercent: totalGstRatePercent(item),
+      split: igstOnly ? 'IGST' : 'CGST_SGST',
+      mrpCapPaise: lineMrpCapPaise({ packMrpPaise: item.mrpPaise, unitsPerPack, baseQty }),
+    }),
+  );
 }
 
 export function lineSalesPaise(
@@ -93,17 +122,12 @@ export function lineSalesPaise(
     | 'sgstPercent'
   > & { igstPercent?: number },
 ): number | null {
-  const rate = totalGstRatePercent(item);
-  if (isStripTabletRow(item)) {
-    if (item.packSize == null || item.packSize <= 0 || item.sellingPricePaise == null) return null;
-    return lineExactChargedPaise(item.sellingPricePaise, item.quantity, rate, item.mrpPaise);
-  }
-  return lineExactChargedPaise(item.saleRatePaise, item.quantity, rate, item.mrpPaise);
+  return priceSaleLine(item)?.totalPaise ?? null;
 }
 
 /** The ex-GST taxable portion of lineSalesPaise() — what the pharmacy actually keeps before GST is
  *  remitted, the correct basis for comparing against the ex-GST purchase side. Equal to the raw
- *  stored Sale Rate/Tablet Price × quantity, *unless* the MRP cap bound (see addGstCapped()), in
+ *  stored Sale Rate/Tablet Price × quantity, *unless* the MRP cap bound (engine priceLine(), R4), in
  *  which case the taxable portion shrinks along with the charged total. */
 export function lineSalesExGstPaise(
   item: Pick<
@@ -119,12 +143,7 @@ export function lineSalesExGstPaise(
     | 'sgstPercent'
   > & { igstPercent?: number },
 ): number | null {
-  const rate = totalGstRatePercent(item);
-  if (isStripTabletRow(item)) {
-    if (item.packSize == null || item.packSize <= 0 || item.sellingPricePaise == null) return null;
-    return lineExactTaxablePaise(item.sellingPricePaise, item.quantity, rate, item.mrpPaise);
-  }
-  return lineExactTaxablePaise(item.saleRatePaise, item.quantity, rate, item.mrpPaise);
+  return priceSaleLine(item)?.taxablePaise ?? null;
 }
 
 /** Sale proceeds minus the purchase amount, both ex-GST — a true comparison for a GST-registered
@@ -150,7 +169,10 @@ export function lineProfitPaise(
 ): number | null {
   const salesExGst = lineSalesExGstPaise(item);
   if (salesExGst == null) return null;
-  return salesExGst - item.amountPaise;
+  return (
+    preview(() => lineProfit({ salesTaxablePaise: salesExGst, purchaseAmountPaise: item.amountPaise }))?.profitPaise ??
+    null
+  );
 }
 
 export function isUsableBatch(batchNo: string): boolean {
@@ -222,7 +244,9 @@ export function rowFieldIssues(
     // would compare different units and could both miss a real mix-up and warn on a correct row.
     // Resolve both sides to the same per-base-unit figure before comparing.
     const purchaseCostPerBasePaise =
-      strip && item.packSize ? Math.round(item.purchaseCostPaise / item.packSize) : item.purchaseCostPaise;
+      strip && item.packSize
+        ? (preview(() => unitFromPack(item.purchaseCostPaise!, item.packSize!)) ?? item.purchaseCostPaise)
+        : item.purchaseCostPaise;
     const saleRatePerBasePaise = strip
       ? deriveStripPricing(item, saleRateUnit).unitSellingPricePaise
       : item.saleRatePaise;
@@ -237,10 +261,16 @@ export function rowFieldIssues(
     // MRP is per strip on a strip row, so compare the whole-strip price, whichever unit the rate
     // was quoted in. The ex-GST rate itself is never capped any more (docs/domain/gst-on-top-
     // pricing.md) — only the charged (ex-GST + GST) amount is, at sale time — so the warning
-    // checks addGstCapped()'s own cappedAtMrp flag rather than comparing the raw rate to MRP.
+    // checks the engine's cappedAtMrp flag rather than comparing the raw rate to MRP.
     const stripPaise =
       strip && saleRateUnit === 'TABLET' ? item.saleRatePaise * (item.packSize ?? 1) : item.saleRatePaise;
-    if (addGstCapped(stripPaise, totalGstRatePercent(item), item.mrpPaise).cappedAtMrp) {
+    const oneStrip = preview(() =>
+      priceLine({ basePaise: stripPaise, gstRatePercent: totalGstRatePercent(item), mrpCapPaise: item.mrpPaise }),
+    );
+    if (saleRateAboveMrp(stripPaise, item.mrpPaise)) {
+      // R4a: above MRP even before GST — blocks Confirm (rowReady), not just a warning.
+      issues.saleRate = { level: 'error', message: 'Sale rate is above MRP — lower it' };
+    } else if (oneStrip?.cappedAtMrp) {
       issues.saleRate = { level: 'warn', message: 'Above MRP after GST — will be capped at MRP' };
     }
   }
@@ -258,26 +288,77 @@ export interface LineAmounts {
 
 /** Recomputes a line's purchase amounts from the edited inputs only — never from previously
  *  rounded totals. `purchaseCostPaise` is the ex-GST per-strip (or per-unit) rate, so GST is added
- *  exactly once. Disc % / Scheme / Free are record-only and do not enter the maths. A row carries
- *  either CGST+SGST (intrastate) or IGST (interstate), never both — the per-row Tax Type toggle
- *  zeroes out whichever side isn't in use, so adding all three into totalPaise is safe and needs
- *  no branching here. Returns null while no purchase cost has been entered. */
+ *  exactly once on the line and then split (engine purchaseLine(), rule R8): CGST and SGST are no
+ *  longer rounded separately, so they sum to the invoice's single GST figure (₹13.09, not ₹13.10).
+ *  Disc % / Scheme / Free are record-only and do not enter the maths. Returns null while no
+ *  purchase cost has been entered (or the row is half-typed). */
 export function recalcLineAmounts(
   item: Pick<PurchaseInvoiceItemView, 'quantity' | 'purchaseCostPaise' | 'cgstPercent' | 'sgstPercent'> & {
     igstPercent?: number;
   },
 ): LineAmounts | null {
   if (item.purchaseCostPaise == null) return null;
-  const amountPaise = item.quantity * item.purchaseCostPaise;
-  const cgstPaise = Math.round((amountPaise * item.cgstPercent) / 100);
-  const sgstPaise = Math.round((amountPaise * item.sgstPercent) / 100);
-  const igstPaise = Math.round((amountPaise * (item.igstPercent ?? 0)) / 100);
+  const amounts = preview(() =>
+    purchaseLine({
+      ratePaise: item.purchaseCostPaise!,
+      quantity: item.quantity,
+      cgstPercent: item.cgstPercent,
+      sgstPercent: item.sgstPercent,
+      igstPercent: item.igstPercent ?? 0,
+    }),
+  );
+  if (!amounts) return null;
   return {
-    amountPaise,
-    taxablePaise: amountPaise,
-    cgstPaise,
-    sgstPaise,
-    igstPaise,
-    totalPaise: amountPaise + cgstPaise + sgstPaise + igstPaise,
+    amountPaise: amounts.amountPaise,
+    taxablePaise: amounts.taxablePaise,
+    cgstPaise: amounts.cgstPaise,
+    sgstPaise: amounts.sgstPaise,
+    igstPaise: amounts.igstPaise,
+    totalPaise: amounts.totalPaise,
   };
+}
+
+/**
+ * Batch identity on Purchase Review (docs/domain/batch-integrity.md §2.1), advisory — Confirm
+ * re-checks inside its transaction. Returns an error message per conflicting row id:
+ *  - a MATCHED row whose batch number already exists for that product with a different expiry;
+ *  - two rows of this invoice with the same product + batch number but different expiries.
+ * Batch numbers compare trimmed and case-insensitively (the database collation does the same).
+ * Skipped rows are ignored; a NEW row is keyed by its name (it becomes one product).
+ */
+export function batchExpiryConflicts(
+  items: Array<
+    Pick<PurchaseInvoiceItemView, 'id' | 'sNo' | 'productId' | 'productName' | 'matchStatus' | 'batchNo' | 'expDate'>
+  >,
+  existingBatches: Record<string, Array<{ batchNumber: string; expiryDate: string }>>,
+): Map<string, string> {
+  const conflicts = new Map<string, string>();
+  const norm = (value: string) => value.trim().toUpperCase();
+  const firstSeen = new Map<string, { id: string; sNo: number; expDate: string }>();
+  for (const item of items) {
+    if (item.matchStatus === 'SKIPPED' || item.matchStatus === 'UNMATCHED') continue;
+    const batch = norm(item.batchNo);
+    if (!batch) continue;
+    if (item.matchStatus === 'MATCHED' && item.productId) {
+      const inStock = (existingBatches[item.productId] ?? []).find((b) => norm(b.batchNumber) === batch);
+      if (inStock && inStock.expiryDate !== item.expDate) {
+        conflicts.set(
+          item.id,
+          `Batch ${item.batchNo.trim()} is already in stock with expiry ${inStock.expiryDate}. Correct the batch number or the expiry.`,
+        );
+        continue;
+      }
+    }
+    const product = item.matchStatus === 'MATCHED' && item.productId ? item.productId : `new:${item.productName.trim().toLowerCase()}`;
+    const key = `${product}|${batch}`;
+    const earlier = firstSeen.get(key);
+    if (earlier && earlier.expDate !== item.expDate) {
+      const message = `Rows ${earlier.sNo} and ${item.sNo} give batch ${item.batchNo.trim()} two expiry dates.`;
+      conflicts.set(item.id, message);
+      if (!conflicts.has(earlier.id)) conflicts.set(earlier.id, message);
+    } else if (!earlier) {
+      firstSeen.set(key, { id: item.id, sNo: item.sNo, expDate: item.expDate });
+    }
+  }
+  return conflicts;
 }

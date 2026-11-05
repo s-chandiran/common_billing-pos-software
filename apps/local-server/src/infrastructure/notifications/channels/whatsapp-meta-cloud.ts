@@ -33,7 +33,25 @@ import {
  * dependency review, and bump the per-shop setting rather than shipping code when a
  * single pharmacy needs a different version.
  */
-export const DEFAULT_GRAPH_VERSION = 'v21.0';
+export const DEFAULT_GRAPH_VERSION = 'v26.0';
+
+/** Printed as {{1}} when a shop has no name. Meta rejects the whole message when any
+ *  template text parameter is empty, so a blank name must never reach the API. */
+export const FALLBACK_SHOP_NAME = 'Pharmacy';
+
+export function templateShopName(name: string | null | undefined): string {
+  const trimmed = (name ?? '').trim();
+  return trimmed === '' ? FALLBACK_SHOP_NAME : trimmed;
+}
+
+/**
+ * Meta error codes that are throttling or pacing, not a bad request. Meta can return
+ * them with HTTP 400, so the status alone would wrongly mark them permanent.
+ *   130429  Cloud API throughput limit reached
+ *   131056  too many messages to the same recipient in a short time (pair rate limit)
+ *   131048  spam rate limit hit (sending paced down by quality)
+ */
+export const RETRYABLE_META_ERROR_CODES: ReadonlySet<number> = new Set([130429, 131056, 131048]);
 
 /** A hung socket must not hold a claimed outbox row for the full 5-minute stale-reclaim
  *  window. A timeout is retryable — the message may or may not have been accepted, and
@@ -44,13 +62,16 @@ function graphBase(config: WhatsappConfig): string {
   return `https://graph.facebook.com/${config.graph_version ?? DEFAULT_GRAPH_VERSION}`;
 }
 
-/** 5xx and 429 are worth another attempt. Every other non-2xx is a bad template, a bad
- *  number or a revoked token, and will fail identically on every retry. */
-function classify(status: number, body: unknown): Error {
-  const message =
-    (body as { error?: { message?: string } })?.error?.message ??
-    `WhatsApp Cloud API HTTP ${status}`;
-  return status >= 500 || status === 429 ? new RetryableError(message) : new PermanentError(message);
+/** 5xx, 429 and Meta's throttling codes are worth another attempt. Every other non-2xx is
+ *  a bad template, a bad number or a revoked token, and will fail identically on every
+ *  retry. Exported for unit tests. */
+export function classify(status: number, body: unknown): Error {
+  const error = (body as { error?: { message?: string; code?: unknown } })?.error;
+  const message = error?.message ?? `WhatsApp Cloud API HTTP ${status}`;
+  const code = Number(error?.code);
+  const retryable =
+    status >= 500 || status === 429 || (Number.isFinite(code) && RETRYABLE_META_ERROR_CODES.has(code));
+  return retryable ? new RetryableError(message) : new PermanentError(message);
 }
 
 async function graphFetch(url: string, init: RequestInit): Promise<Response> {
@@ -133,7 +154,7 @@ export const whatsappMetaCloud: NotificationProvider = {
         to: message.to,
         type: 'template',
         template: {
-          name: config.template_name,
+          name: message.templateName ?? config.template_name,
           language: { code: config.template_lang ?? 'en' },
           components,
         },

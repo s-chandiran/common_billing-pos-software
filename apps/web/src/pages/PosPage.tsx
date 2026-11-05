@@ -32,9 +32,8 @@ import {
   cartLineKey,
   canSelectStripMode,
   canSwitchToStrip,
-  cartGrossPaise,
   cartItemCount,
-  cartLineDiscountPaise,
+  cartNetDiscountPaise,
   cartNetGstTotals,
   cartNetTotalPaise,
   cartTotalPaise,
@@ -152,6 +151,10 @@ export function PosPage({ onOpenShift }: PosPageProps) {
   const [customerPhone, setCustomerPhone] = useState('');
   const [customerAge, setCustomerAge] = useState('');
   const [customerAddress, setCustomerAddress] = useState('');
+  // Consent to the monthly WhatsApp refill reminder. Ticked = opt in; unticking an attached
+  // customer who was opted in opts them out. A typed-in repeat customer who is not attached
+  // is never opted out by leaving the box blank.
+  const [refillOptIn, setRefillOptIn] = useState(false);
   // Set only when the cashier picks an existing customer from the name-match dropdown — never
   // guessed from typed text, since the balance shown must be a real server read. Cleared the
   // moment the name/phone is edited away from that customer so a stale balance is never relied on.
@@ -473,6 +476,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
     phone: string,
     age: number | null,
     address: string | null,
+    optIn: boolean | null,
   ): Promise<string> {
     // Same normalisation as the server's normalizePhone(), so "98765 43210" finds "9876543210".
     const key = phone.replace(/[^\d+]/g, '');
@@ -481,10 +485,15 @@ export function PosPage({ onOpenShift }: PosPageProps) {
       return matches.find((c) => c.phone === key);
     };
     const writeDetails = async (id: string) => {
-      const patch: { age?: number; address?: string } = {};
+      const patch: { age?: number; address?: string; refillOptIn?: boolean } = {};
       if (age !== null) patch.age = age;
       if (address !== null) patch.address = address;
-      if (patch.age !== undefined || patch.address !== undefined) {
+      if (optIn !== null) patch.refillOptIn = optIn;
+      if (
+        patch.age !== undefined ||
+        patch.address !== undefined ||
+        patch.refillOptIn !== undefined
+      ) {
         await updateCustomer(accessToken, id, patch);
       }
       return id;
@@ -492,7 +501,9 @@ export function PosPage({ onOpenShift }: PosPageProps) {
     const existing = await findExisting();
     if (existing) return writeDetails(existing.id);
     try {
-      return (await createCustomer(accessToken, { name, phone, age, address })).id;
+      return (
+        await createCustomer(accessToken, { name, phone, age, address, refillOptIn: optIn === true })
+      ).id;
     } catch (err) {
       if (err instanceof ApiError && err.code === 'CONFLICT') {
         const raced = await findExisting();
@@ -511,6 +522,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
     setCustomerPhone('');
     setCustomerAge('');
     setCustomerAddress('');
+    setRefillOptIn(false);
     setCashReceived('');
     setBillDiscountInput('');
     setRemark('');
@@ -612,6 +624,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
     setCustomerPhone(customer.phone ?? '');
     setCustomerAge(customer.age != null ? String(customer.age) : '');
     setCustomerAddress(customer.address ?? '');
+    setRefillOptIn(customer.refillOptIn === true);
     setCustomerMatches([]);
     setShowCustomerMatches(false);
     setActiveCustomerIndex(-1);
@@ -716,7 +729,11 @@ export function PosPage({ onOpenShift }: PosPageProps) {
     // Re-check the cash rule here, not only through the disabled button: a keyboard path or a
     // later UI change must not be able to bill a customer who hasn't handed over enough cash.
     if (paymentMethod === 'CASH') {
-      const cash = cashStatus(amountDuePaise, parseRupeesToPaise(cashReceived));
+      // A blank field means "exact amount" (auto); a typed value must still cover the bill.
+      const cash = cashStatus(
+        amountDuePaise,
+        cashReceived.trim() === '' ? amountDuePaise : parseRupeesToPaise(cashReceived),
+      );
       if (cash.kind !== 'ok') {
         setError(
           cash.kind === 'empty'
@@ -758,7 +775,13 @@ export function PosPage({ onOpenShift }: PosPageProps) {
     let customerId: string | undefined;
     if (name && phone) {
       try {
-        customerId = await ensureCustomerRecord(name, phone, age, address);
+        customerId = await ensureCustomerRecord(
+          name,
+          phone,
+          age,
+          address,
+          refillOptIn ? true : attachedCustomer?.refillOptIn ? false : null,
+        );
       } catch (err) {
         setError(err instanceof ApiError ? err.message : 'Could not save the customer');
         setCheckoutLoading(false);
@@ -826,6 +849,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
       setCustomerPhone('');
       setCustomerAge('');
       setCustomerAddress('');
+      setRefillOptIn(false);
       setAttachedCustomer(null);
       setStoreCreditInput('');
       setLoyaltyPointsInput('');
@@ -910,10 +934,9 @@ export function PosPage({ onOpenShift }: PosPageProps) {
   }
 
   const billDiscountPaise = parseRupeesToPaise(billDiscountInput) ?? 0;
-  const grossPaise = cartGrossPaise(cart);
-  const lineDiscountTotalPaise = cartLineDiscountPaise(cart);
   const totalPaise = cartNetTotalPaise(cart, billDiscountPaise);
-  const totalDiscountPaise = grossPaise - totalPaise;
+  // Line + bill discounts actually applied (pharmacy: ex-GST, before GST — pricing-engine.md R3).
+  const totalDiscountPaise = cartNetDiscountPaise(cart, billDiscountPaise);
   // Capped at both the customer's balance and what's left of the bill — never more than either,
   // regardless of what was typed. The server re-checks the balance independently at commit time.
   const storeCreditAvailablePaise = attachedCustomer?.creditBalancePaise ?? 0;
@@ -933,15 +956,17 @@ export function PosPage({ onOpenShift }: PosPageProps) {
   const loyaltyEarnPreview = loyaltyActive
     ? loyaltyPointsPreview(totalPaise - redemption.discountPaise, loyalty?.pointsPer100 ?? 0)
     : 0;
-  const cash = cashStatus(amountDuePaise, parseRupeesToPaise(cashReceived));
+  // Blank = exact amount due (so F9 charges straight away); typing overrides it.
+  const cash = cashStatus(
+    amountDuePaise,
+    cashReceived.trim() === '' ? amountDuePaise : parseRupeesToPaise(cashReceived),
+  );
   const cashSatisfied = paymentMethod !== 'CASH' || cash.kind === 'ok';
-  // Prices are GST-inclusive, so the summary splits the existing (post-discount) total rather
-  // than adding tax on top.
+  // GST per line after both discounts — the same figures the server stores on sale_items.
   const { cgstPaise: cartCgstPaise, sgstPaise: cartSgstPaise } = cartNetGstTotals(cart, billDiscountPaise);
   const gstPaise = cartCgstPaise + cartSgstPaise;
-  // Bill-bar "Subtotal" is displayed as the taxable (excl.-GST) value, derived from the unchanged
-  // (GST-inclusive) Total so the row always reads Subtotal - Discount + GST = Total. This is a
-  // display-only reconciliation — totalPaise, the actual charged/printed amount, is untouched.
+  // Bill-bar "Subtotal" is the value before discount, excl. GST (after any MRP cap), derived so the
+  // row always reads Subtotal - Discount + GST = Total. totalPaise is the amount actually charged.
   const subtotalPaise = totalPaise - gstPaise + totalDiscountPaise;
 
   // Handlers close over render-time state, so the single key listener reads the latest through a ref.
@@ -1272,7 +1297,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
                   onKeyDown={handleBarcodeKeyDown}
                   onFocus={handleBarcodeFocus}
                   onBlur={handleBarcodeBlur}
-                  placeholder="🔍 Scan barcode or type medicine name"
+                  placeholder="🔍 Type batch no or medicine name, or scan barcode"
                   aria-label="Scan barcode or search medicine"
                   autoFocus
                 />
@@ -1392,10 +1417,8 @@ export function PosPage({ onOpenShift }: PosPageProps) {
                       <th className="num">MRP</th>
                       <th className="num">Dis%</th>
                       <th className="num">Dis ₹</th>
-                      <th className="num">CGST %</th>
-                      <th className="num">CGST Amt</th>
-                      <th className="num">SGST %</th>
-                      <th className="num">SGST Amt</th>
+                      <th className="num">GST %</th>
+                      <th className="num">GST Amt</th>
                       <th className="num">Amount</th>
                       <th />
                     </tr>
@@ -1550,10 +1573,8 @@ export function PosPage({ onOpenShift }: PosPageProps) {
                               }}
                             />
                           </td>
-                          <td className="num" data-label="CGST %">{gst.cgstRatePercent}%</td>
-                          <td className="num" data-label="CGST Amt">{formatPaise(gst.cgstPaise)}</td>
-                          <td className="num" data-label="SGST %">{gst.sgstRatePercent}%</td>
-                          <td className="num" data-label="SGST Amt">{formatPaise(gst.sgstPaise)}</td>
+                          <td className="num" data-label="GST %">{gst.cgstRatePercent + gst.sgstRatePercent}%</td>
+                          <td className="num" data-label="GST Amt">{formatPaise(gst.cgstPaise + gst.sgstPaise)}</td>
                           <td className="num line-amount" data-label="Amount">{formatPaise(lineTotalPaise(line))}</td>
                           <td data-label="Remove">
                             <TooltipButton
@@ -1650,6 +1671,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
               ref={customerAddressRef}
               value={customerAddress}
               onChange={(e) => setCustomerAddress(e.target.value)}
+              className="pos-field-wide"
               placeholder="Address"
               aria-label="Customer address"
               maxLength={500}
@@ -1658,9 +1680,19 @@ export function PosPage({ onOpenShift }: PosPageProps) {
               ref={doctorNameRef}
               value={doctorName}
               onChange={(e) => setDoctorName(e.target.value)}
+              className="pos-field-wide"
               placeholder="Prescribing doctor — Dr. Name"
               aria-label="Prescribing doctor"
             />
+            <label className="settings-toggle">
+              <input
+                type="checkbox"
+                checked={refillOptIn}
+                onChange={(e) => setRefillOptIn(e.target.checked)}
+                aria-label="Customer agrees to monthly refill reminders on WhatsApp"
+              />
+              Refill reminders on WhatsApp (customer agrees)
+            </label>
           </div>
 
           {attachedCustomer && attachedCustomer.creditBalancePaise > 0 ? (
@@ -1739,6 +1771,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
             </div>
           ) : null}
 
+          <div className="pos-payment">
           <h3 className="pos-section-title">Payment</h3>
           <div className="pay-modes" role="group" aria-label="Payment method">
             {PAYMENT_METHODS.map(({ method, label }) => (
@@ -1768,7 +1801,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
                   inputMode="decimal"
                   value={cashReceived}
                   onChange={(e) => setCashReceived(e.target.value)}
-                  placeholder="0.00"
+                  placeholder={amountDuePaise > 0 ? `${(amountDuePaise / 100).toFixed(2)} (exact)` : '0.00'}
                   disabled={checkoutLoading}
                 />
               </label>
@@ -1796,7 +1829,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
               ) : null}
               {cash.kind === 'ok' ? (
                 <p className="cash-change">
-                  <span>Change Due</span>
+                  <span>Remaining Balance</span>
                   <strong>{formatPaise(cash.changePaise)}</strong>
                 </p>
               ) : null}
@@ -1805,6 +1838,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
               ) : null}
             </div>
           ) : null}
+          </div>
         </aside>
       </div>
 

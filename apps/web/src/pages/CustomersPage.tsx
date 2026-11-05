@@ -11,6 +11,7 @@ import {
 import { ApiError } from '../api/client.js';
 import { getAccessToken, userHasPermission } from '../lib/session.js';
 import { CustomerHistoryModal } from '../components/CustomerHistoryModal.js';
+import { RefillReminderModal } from '../components/RefillReminderModal.js';
 import { IconEye, IconPencil } from '../components/ActionIcons.js';
 import { TooltipButton } from '../components/TooltipButton.js';
 
@@ -25,6 +26,7 @@ interface CustomerFormState {
   age: string;
   address: string;
   gender: GenderCode | '';
+  refillOptIn: boolean;
 }
 
 const EMPTY_FORM: CustomerFormState = {
@@ -34,6 +36,7 @@ const EMPTY_FORM: CustomerFormState = {
   age: '',
   address: '',
   gender: '',
+  refillOptIn: false,
 };
 
 function toInput(form: CustomerFormState): CustomerInput {
@@ -45,6 +48,7 @@ function toInput(form: CustomerFormState): CustomerInput {
     age: age ? Number(age) : null,
     address: form.address.trim() || null,
     gender: form.gender || null,
+    refillOptIn: form.refillOptIn,
   };
 }
 
@@ -56,6 +60,7 @@ function formFrom(customer: Customer): CustomerFormState {
     age: customer.age != null ? String(customer.age) : '',
     address: customer.address ?? '',
     gender: customer.gender ?? '',
+    refillOptIn: customer.refillOptIn === true,
   };
 }
 
@@ -70,6 +75,7 @@ export function CustomersPage() {
   const canViewHistory = userHasPermission('sales.view');
   const showActions = canWrite || canViewHistory;
   const [historyTarget, setHistoryTarget] = useState<Customer | null>(null);
+  const [refillOpen, setRefillOpen] = useState(false);
 
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [search, setSearch] = useState('');
@@ -205,13 +211,16 @@ export function CustomersPage() {
           <h2>Customers</h2>
           <p className="muted">Your customer directory — search, add and keep contact details current.</p>
         </div>
-        {canWrite ? (
-          <div className="header-actions">
+        <div className="header-actions">
+          <button type="button" className="ghost" onClick={() => setRefillOpen(true)}>
+            Refill reminders
+          </button>
+          {canWrite ? (
             <button type="button" onClick={openAdd} disabled={saving}>
               Add customer
             </button>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
       </div>
 
       {canWrite ? null : <p className="muted">Your role can view customers but cannot add or edit them.</p>}
@@ -417,6 +426,15 @@ export function CustomersPage() {
                   />
                 </label>
               </div>
+              <label className="settings-toggle">
+                <input
+                  type="checkbox"
+                  checked={form.refillOptIn}
+                  onChange={(e) => setForm({ ...form, refillOptIn: e.target.checked })}
+                  disabled={saving}
+                />
+                Send monthly refill reminders on WhatsApp (customer has agreed)
+              </label>
               <label>
                 Email
                 <input
@@ -446,6 +464,8 @@ export function CustomersPage() {
       {historyTarget ? (
         <CustomerHistoryModal customer={historyTarget} onClose={() => setHistoryTarget(null)} />
       ) : null}
+
+      {refillOpen ? <RefillReminderModal onClose={() => setRefillOpen(false)} /> : null}
     </div>
   );
 }

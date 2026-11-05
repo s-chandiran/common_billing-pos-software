@@ -17,7 +17,7 @@ function config(overrides: Partial<WhatsappConfig> = {}): WhatsappConfig {
     template_name: 'invoice_generated',
     template_lang: 'en',
     attach_pdf: true,
-    graph_version: 'v21.0',
+    graph_version: 'v26.0',
     ...overrides,
   };
 }
@@ -171,5 +171,24 @@ describe('whatsappMetaCloud.verify', () => {
     expect(whatsappMetaCloud.verify(config({ template_name: null })).detail).toMatch(
       /template_name/,
     );
+  });
+});
+
+describe('whatsapp classify + shop-name fallback', () => {
+  it('retries Meta throttling codes even when Meta returns HTTP 400', async () => {
+    const { classify } = await import('./infrastructure/notifications/channels/whatsapp-meta-cloud.js');
+    for (const code of [130429, 131056, 131048]) {
+      expect((classify(400, { error: { code, message: 'x' } }) as { retryable?: boolean }).retryable).toBe(true);
+    }
+    expect((classify(400, { error: { code: 132001, message: 'x' } }) as { retryable?: boolean }).retryable).not.toBe(true);
+    expect((classify(503, {}) as { retryable?: boolean }).retryable).toBe(true);
+  });
+
+  it('never sends a blank shop name as {{1}}', async () => {
+    const { templateShopName } = await import('./infrastructure/notifications/channels/whatsapp-meta-cloud.js');
+    expect(templateShopName('')).toBe('Pharmacy');
+    expect(templateShopName('   ')).toBe('Pharmacy');
+    expect(templateShopName(null)).toBe('Pharmacy');
+    expect(templateShopName(' Banu Pharmacy ')).toBe('Banu Pharmacy');
   });
 });

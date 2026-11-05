@@ -358,6 +358,11 @@ export async function searchProducts(
   return { products: data, matchMode: meta?.matchMode ?? 'PREFIX' };
 }
 
+/** POS batch picker: sellable batches of one product (FEFO order), each already pinned to its batch. */
+export function listSellableBatches(token: string, productId: string) {
+  return apiRequest<ProductSearchResult[]>(`/v1/products/${productId}/sellable-batches`, { token });
+}
+
 export async function searchByBarcode(token: string, barcode: string) {
   const { products } = await searchProducts(token, { barcode });
   return products;
@@ -598,8 +603,64 @@ export interface WhatsappSettingsPatch {
   access_token?: string | null;
   template_name?: string | null;
   template_lang?: string | null;
+  refill_template_name?: string | null;
   attach_pdf?: boolean;
   graph_version?: string | null;
+}
+
+/** `notifications` group. Bill message (on_sale_completed / min_total_paise) and monthly
+ *  refill reminder are independent. Send day is 1-28; hour is shop-local. */
+export interface NotificationsSettingsPatch {
+  on_sale_completed?: boolean;
+  min_total_paise?: number;
+  refill_enabled?: boolean;
+  refill_send_day?: number;
+  refill_send_hour?: number;
+}
+
+export interface RefillReminderStatus {
+  counts: Record<'pending' | 'sending' | 'sent' | 'failed' | 'skipped', number>;
+  recent: Array<{
+    id: number;
+    status: string;
+    recipient: string;
+    customerName: string;
+    period: string;
+    lastError: string | null;
+    createdAt: string;
+    sentAt: string | null;
+  }>;
+  configIssues: string[];
+  lastRun: { at: string; outcome: string; enqueued: number } | null;
+}
+
+export interface RefillCandidate {
+  id: string;
+  name: string;
+  /** E.164, validated by the server. */
+  phone: string;
+  medicines: string;
+  autoSentThisMonth: boolean;
+}
+
+/** Opted-in customers for the manual click-to-chat reminder. Shop-scoped; no Cloud API needed. */
+export function listRefillCandidates(token: string) {
+  return apiRequest<{ shopName: string; items: RefillCandidate[] }>('/v1/customers/refill-reminders', {
+    token,
+  });
+}
+
+/** Records that the WhatsApp link was OPENED. The POS cannot know whether staff pressed Send. */
+export function logManualRefillOpened(token: string, customerId: string) {
+  return apiRequest<{ recorded: boolean }>(`/v1/customers/${customerId}/refill-reminders/manual`, {
+    method: 'POST',
+    token,
+    body: JSON.stringify({}),
+  });
+}
+
+export function getRefillReminderStatus(token: string) {
+  return apiRequest<RefillReminderStatus>('/v1/settings/integrations/refill-reminders', { token });
 }
 
 export interface WhatsappTestResult {
@@ -618,7 +679,11 @@ export function getIntegrationSettings(token: string, group: IntegrationGroup) {
 export function updateIntegrationSettings(
   token: string,
   group: IntegrationGroup,
-  patch: WhatsappSettingsPatch | EmailSettingsPatch | Record<string, unknown>,
+  patch:
+    | WhatsappSettingsPatch
+    | EmailSettingsPatch
+    | NotificationsSettingsPatch
+    | Record<string, unknown>,
 ) {
   return apiRequest<IntegrationSetting[]>(`/v1/settings/integrations/${group}`, {
     method: 'PUT',
@@ -689,9 +754,13 @@ export interface CatalogProduct {
    * in-stock, unexpired batch. Checkout does not read this.
    */
   catalogBatch?: {
+    /** The batch this catalog row summarises (earliest-expiring sellable batch). */
+    batchNumber?: string;
     expiryDate: string;
     /** Per tablet. */
     mrpPaise: number;
+    /** Exact strip MRP (migration 065); null on older batches — fall back and mark as estimate. */
+    mrpPackPaise?: number | null;
     unitsPerPack: number | null;
     /** Whole-strip ex-GST selling price. */
     sellingPricePaise: number;
@@ -854,6 +923,13 @@ export interface ProductBatch {
   unitsPerPack: number | null;
   /** Per-tablet selling price for this batch. Null when strip pricing is not set. */
   unitSellingPricePaise: number | null;
+  /** Exact ex-GST amount of the purchase line this batch came from (null for older/topped-up batches). */
+  originalAmountPaise: number | null;
+  originalBaseQuantity: number | null;
+  /** Exact whole-pack (strip) MRP and purchase rate as invoiced (migration 065). Null on older
+   *  batches or after a purchase-price edit — show the per-tablet × units fallback as an estimate. */
+  mrpPackPaise: number | null;
+  purchasePricePackPaise: number | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -866,6 +942,8 @@ export interface UpdateBatchInput {
   purchasePricePaise?: number;
   sellingPricePaise?: number;
   mrpPaise?: number;
+  /** Exact strip MRP; when sent the server derives mrpPaise (per tablet) from it. */
+  mrpPackPaise?: number;
   unitsPerPack?: number | null;
   unitSellingPricePaise?: number | null;
 }
@@ -1023,6 +1101,10 @@ export interface Customer {
   address: string | null;
   gender: GenderCode | null;
   isActive: boolean;
+  /** Consent to the monthly WhatsApp refill reminder. Default false. */
+  refillOptIn: boolean;
+  refillOptInAt: string | null;
+  refillOptOutAt: string | null;
   /** Running store-credit balance owed to the customer. Never negative. */
   creditBalancePaise: number;
   /** Running loyalty-point balance. Never negative. */
@@ -1040,6 +1122,7 @@ export interface CustomerInput {
   age?: number | null;
   address?: string | null;
   gender?: GenderCode | null;
+  refillOptIn?: boolean;
 }
 
 export function listCustomers(token: string, params: { q?: string; limit?: number } = {}) {
@@ -1228,6 +1311,9 @@ export interface PurchaseInvoiceView {
   };
   items: PurchaseInvoiceItemView[];
   matchSummary: PurchaseImportUploadResult['matchSummary'];
+  /** Batches already in stock (number + expiry) for the products this invoice matches or could
+   *  match, keyed by product id. Drives the "batch exists with another expiry" warning. */
+  existingBatches?: Record<string, Array<{ batchNumber: string; expiryDate: string }>>;
 }
 
 export interface PurchaseConfirmSummary {
@@ -1706,5 +1792,35 @@ export function cancelRenewalRequest(token: string, requestId: string) {
     method: 'POST',
     token,
     body: JSON.stringify({}),
+  });
+}
+
+export type WriteOffReason = 'EXPIRED' | 'BROKEN' | 'LEAKED' | 'STORAGE_FAULT' | 'OTHER';
+
+export interface WriteOffInput {
+  quantity: number;
+  reasonCode: WriteOffReason;
+  notes?: string | null;
+  /** One per opened form: a repeat deducts nothing more (server idempotency key). */
+  clientRequestId: string;
+}
+
+export interface WriteOffRecord {
+  id: string;
+  productId: string;
+  productName: string;
+  batchId: string;
+  batchNumber: string;
+  quantity: number;
+  reasonCode: WriteOffReason;
+  notes: string | null;
+  createdAt: string;
+}
+
+export function writeOffBatch(token: string, batchId: string, input: WriteOffInput) {
+  return apiRequest<WriteOffRecord>(`/v1/inventory/batches/${batchId}/write-off`, {
+    method: 'POST',
+    token,
+    body: JSON.stringify(input),
   });
 }

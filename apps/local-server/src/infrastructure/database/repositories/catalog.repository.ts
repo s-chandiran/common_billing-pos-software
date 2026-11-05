@@ -52,6 +52,7 @@ type LabelBatchPinRow = {
   selling_price_paise: number | string;
   units_per_pack: number | null;
   unit_selling_price_paise: number | string | null;
+  mrp_pack_paise: number | string | null;
   quantity: number | string;
 };
 
@@ -80,6 +81,10 @@ type BatchRow = {
   quantity: number;
   units_per_pack: number | null;
   unit_selling_price_paise: number | null;
+  original_amount_paise: number | string | null;
+  original_base_quantity: number | string | null;
+  mrp_pack_paise: number | string | null;
+  purchase_price_pack_paise: number | string | null;
   created_at: string;
   updated_at: string;
 };
@@ -435,7 +440,7 @@ export class SqliteCatalogRepository implements CatalogRepository {
       // that is not a label code still resolves the product and leaves FEFO to pick the batch.
       const labelBatch = await this.db.get<LabelBatchPinRow>(
         `SELECT b.id, b.product_id, b.batch_number, b.expiry_date, b.mrp_paise,
-                b.selling_price_paise, b.units_per_pack, b.unit_selling_price_paise, b.quantity
+                b.selling_price_paise, b.units_per_pack, b.unit_selling_price_paise, b.mrp_pack_paise, b.quantity
          FROM product_batches b
          JOIN products p ON p.id = b.product_id AND p.shop_id = b.shop_id
          WHERE b.shop_id = ? AND p.is_active = 1 AND b.label_barcode = ?
@@ -473,10 +478,19 @@ export class SqliteCatalogRepository implements CatalogRepository {
 
     const pattern = buildNameLikePattern(query.q ?? '', query.match ?? 'PREFIX');
     const rows = await this.db.all<ProductRow>(
-      `SELECT * FROM products
-       WHERE shop_id = ? AND is_active = 1 AND name LIKE ? ESCAPE '\\\\'
-       ORDER BY name LIMIT ?`,
+      `SELECT * FROM products p
+       WHERE p.shop_id = ? AND p.is_active = 1
+         AND (
+           p.name LIKE ? ESCAPE '\\\\'
+           OR EXISTS (
+             SELECT 1 FROM product_batches b
+             WHERE b.product_id = p.id AND b.shop_id = p.shop_id
+               AND b.batch_number LIKE ? ESCAPE '\\\\'
+           )
+         )
+       ORDER BY p.name LIMIT ?`,
       shopId,
+      pattern,
       pattern,
       limit,
     );
@@ -589,6 +603,7 @@ export class SqliteCatalogRepository implements CatalogRepository {
         | 'mrpPaise'
         | 'unitsPerPack'
         | 'unitSellingPricePaise'
+        | 'mrpPackPaise'
       >
     >,
     updatedAt: string,
@@ -606,16 +621,31 @@ export class SqliteCatalogRepository implements CatalogRepository {
     // recordStockMovement (see incrementBatchQuantity), so product_batches, stock_movements
     // and inventory_balances stay in sync.
     try {
+      const nextPurchasePrice = patch.purchasePricePaise ?? existing.purchase_price_paise;
+      // original_amount_paise/original_base_quantity (migration 054) describe the purchase line
+      // at its ORIGINAL price. Editing the purchase price makes them stale, and a stale "exact"
+      // figure is worse than the rounded estimate, so a price change clears both. MySQL evaluates
+      // SET assignments left to right, so these must stay BEFORE `purchase_price_paise = ?`.
+      // purchase_price_pack_paise (migration 065) is the exact strip rate as invoiced; a manual
+      // per-tablet price change makes it stale too, so it is cleared the same way.
       await db.run(
-        `UPDATE product_batches SET batch_number = ?, expiry_date = ?, purchase_price_paise = ?,
-           selling_price_paise = ?, mrp_paise = ?, units_per_pack = ?, unit_selling_price_paise = ?,
-           updated_at = ?
+        `UPDATE product_batches SET
+           original_amount_paise = IF(? <> purchase_price_paise, NULL, original_amount_paise),
+           original_base_quantity = IF(? <> purchase_price_paise, NULL, original_base_quantity),
+           purchase_price_pack_paise = IF(? <> purchase_price_paise, NULL, purchase_price_pack_paise),
+           batch_number = ?, expiry_date = ?, purchase_price_paise = ?,
+           selling_price_paise = ?, mrp_paise = ?, mrp_pack_paise = ?, units_per_pack = ?,
+           unit_selling_price_paise = ?, updated_at = ?
          WHERE id = ? AND shop_id = ? AND product_id = ?`,
+        nextPurchasePrice,
+        nextPurchasePrice,
+        nextPurchasePrice,
         patch.batchNumber ?? existing.batch_number,
         patch.expiryDate ?? existing.expiry_date,
-        patch.purchasePricePaise ?? existing.purchase_price_paise,
+        nextPurchasePrice,
         patch.sellingPricePaise ?? existing.selling_price_paise,
         patch.mrpPaise ?? existing.mrp_paise,
+        patch.mrpPackPaise !== undefined ? patch.mrpPackPaise : existing.mrp_pack_paise,
         patch.unitsPerPack !== undefined ? patch.unitsPerPack : existing.units_per_pack,
         patch.unitSellingPricePaise !== undefined
           ? patch.unitSellingPricePaise
@@ -677,6 +707,35 @@ export class SqliteCatalogRepository implements CatalogRepository {
     });
   }
 
+  /**
+   * POS batch picker (docs/domain/batch-integrity.md, Phase 2): every sellable batch of one product
+   * — not expired, quantity > 0 — earliest expiry first (FEFO order), each returned as the product
+   * pinned to that batch, exactly like a shelf-sticker scan (`pinProductToBatch()`), so the till
+   * adds it with `pinnedBatchId` and `POST /v1/sales` re-validates that batch. Shop-scoped.
+   */
+  async listSellableBatchProducts(shopId: string, productId: string): Promise<Product[]> {
+    const row = await this.db.get<ProductRow>(
+      'SELECT * FROM products WHERE shop_id = ? AND id = ? AND is_active = 1',
+      shopId,
+      productId,
+    );
+    if (!row) return [];
+    const today = new Date().toISOString().slice(0, 10);
+    const batches = await this.db.all<LabelBatchPinRow>(
+      `SELECT id, product_id, batch_number, expiry_date, mrp_paise, selling_price_paise, units_per_pack,
+              unit_selling_price_paise, mrp_pack_paise, quantity
+       FROM product_batches
+       WHERE shop_id = ? AND product_id = ? AND quantity > 0 AND expiry_date >= ?
+       ORDER BY expiry_date ASC, created_at ASC, id ASC`,
+      shopId,
+      productId,
+      today,
+    );
+    if (batches.length === 0) return [];
+    const product = await this.hydrateProduct(row);
+    return Promise.all(batches.map((batch) => this.pinProductToBatch(product, batch)));
+  }
+
   async listBatches(productId: string): Promise<ProductBatch[]> {
     const rows = await this.db.all<BatchRow>(
       'SELECT * FROM product_batches WHERE product_id = ? ORDER BY expiry_date',
@@ -735,10 +794,11 @@ export class SqliteCatalogRepository implements CatalogRepository {
         selling_price_paise: number | string;
         units_per_pack: number | null;
         unit_selling_price_paise: number | string | null;
+        mrp_pack_paise: number | string | null;
         quantity: number | string;
       }>(
         `SELECT batch_number, expiry_date, mrp_paise, selling_price_paise, units_per_pack,
-                unit_selling_price_paise, quantity
+                unit_selling_price_paise, mrp_pack_paise, quantity
          FROM product_batches
          WHERE shop_id = ? AND product_id = ? AND quantity > 0 AND expiry_date >= ?
          ORDER BY expiry_date ASC LIMIT 1`,
@@ -964,15 +1024,19 @@ export class SqliteCatalogRepository implements CatalogRepository {
 }
 
 function toCatalogBatch(batch: {
+  batch_number: string;
   expiry_date: string;
   mrp_paise: number | string;
   selling_price_paise: number | string;
   units_per_pack: number | null;
+  mrp_pack_paise?: number | string | null;
   quantity: number | string;
 }): CatalogStockBatch {
   return {
+    batchNumber: batch.batch_number,
     expiryDate: batch.expiry_date,
     mrpPaise: Number(batch.mrp_paise),
+    mrpPackPaise: batch.mrp_pack_paise == null ? null : Number(batch.mrp_pack_paise),
     unitsPerPack: batch.units_per_pack == null ? null : Math.trunc(Number(batch.units_per_pack)),
     sellingPricePaise: Number(batch.selling_price_paise),
     quantity: Math.trunc(Number(batch.quantity)),
@@ -1003,6 +1067,11 @@ function mapBatch(row: BatchRow): ProductBatch {
     quantity: row.quantity,
     unitsPerPack: row.units_per_pack ?? null,
     unitSellingPricePaise: row.unit_selling_price_paise ?? null,
+    // BIGINT can arrive from mysql2 as a string; NULL stays NULL.
+    originalAmountPaise: row.original_amount_paise == null ? null : Number(row.original_amount_paise),
+    originalBaseQuantity: row.original_base_quantity == null ? null : Number(row.original_base_quantity),
+    mrpPackPaise: row.mrp_pack_paise == null ? null : Number(row.mrp_pack_paise),
+    purchasePricePackPaise: row.purchase_price_pack_paise == null ? null : Number(row.purchase_price_pack_paise),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };

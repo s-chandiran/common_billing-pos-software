@@ -163,7 +163,7 @@ returns the resolved terminal as `terminal: { id, name } | null`.
 | PATCH | `/v1/products/:id` | `products.update` | Partial update (`updateProductSchema` = `createProductSchema.partial()`) — only `name`, `sku`, `categoryId`, `sellingPricePaise`, `gstRatePercent` are currently wired to the repository patch |
 | GET | `/v1/products/:productId/batches` | `products.view` | List batches for a product |
 | POST | `/v1/products/:productId/batches` | `products.create` | See `createBatchSchema` below. `201` |
-| PATCH | `/v1/products/:productId/batches/:batchId` | `products.update` | Partial update of a batch's descriptive/pricing fields (`updateBatchSchema`): `batchNumber`, `expiryDate`, `purchasePricePaise`, `sellingPricePaise`, `mrpPaise`, `unitsPerPack`, `unitSellingPricePaise`. `sellingPricePaise` is validated against `mrpPaise` (resolving against the existing stored value when only one is sent) — `422 VALIDATION_ERROR` if it would exceed MRP. **Never accepts `quantity`** — correct a batch's quantity via `POST /v1/inventory/adjustments` instead, so the change is audit-tracked through `recordStockMovement` |
+| PATCH | `/v1/products/:productId/batches/:batchId` | `products.update` | Partial update of a batch's descriptive/pricing fields (`updateBatchSchema`): `batchNumber`, `expiryDate`, `purchasePricePaise`, `sellingPricePaise`, `mrpPaise`, `mrpPackPaise`, `unitsPerPack`, `unitSellingPricePaise`. `mrpPackPaise` (exact strip MRP, migration 065) wins over `mrpPaise`: the server stores it and derives the per-tablet `mrp_paise`; a `mrpPaise`-only edit clears the stored strip MRP; a `unitsPerPack`-only change re-derives `mrp_paise` from the stored strip MRP. `unitSellingPricePaise` is always derived server-side as strip ÷ units. A changed `purchasePricePaise` clears `purchase_price_pack_paise` and the 054 original-amount columns. No MRP ceiling is enforced here (ex-GST price; GST is capped at MRP at sale time). Response `ProductBatch` includes `mrpPackPaise` / `purchasePricePackPaise` (null on older batches). **Never accepts `quantity`** — correct a batch's quantity via `POST /v1/inventory/adjustments` instead, so the change is audit-tracked through `recordStockMovement` |
 
 `createProductSchema`:
 
@@ -271,6 +271,8 @@ The check only considers **active** customers, and an update never collides with
 | GET | `/v1/inventory/products/:productId/movements` | `inventory.view` | Movement history for a product. `404 NOT_FOUND` if the product is not in the caller's shop |
 | POST | `/v1/inventory/opening-stock` | `inventory.adjust` | `openingStockSchema`. `201`. One opening stock per product — second attempt returns `409 CONFLICT` |
 | POST | `/v1/inventory/adjustments` | `inventory.adjust` | `adjustmentSchema`. `201`. `OUT` direction rejects if result would be negative (`422 INSUFFICIENT_STOCK`) |
+| POST | `/v1/inventory/batches/:batchId/write-off` | `inventory.adjust` | Expiry/damage write-off (`writeOffSchema`: `quantity`, `reasonCode` `EXPIRED\|BROKEN\|LEAKED\|STORAGE_FAULT\|OTHER`, `notes?`, `clientRequestId`). One transaction: batch row locked `FOR UPDATE` (shop-scoped, foreign id `404`), `EXPIRED` only when the batch expiry is before the shop-local day, `OTHER` needs a note, quantity <= batch stock (`INSUFFICIENT_STOCK`); movement type `EXPIRED` (reason EXPIRED) or `DAMAGE`, `reference_type STOCK_WRITE_OFF`. The batch row is kept. `201` with the record; a repeated `clientRequestId` answers `200` with the first record and deducts nothing (`409` if that id was used for another batch) |
+| GET | `/v1/inventory/write-offs` | `inventory.view` | Shop-scoped, paginated (`page`, `pageSize` <= 100), optional `batchId` / `productId`; `meta: { page, pageSize, total }` |
 | GET | `/v1/inventory/products/:productId/reconcile` | `inventory.view` | Ledger vs. projection reconciliation for a product. `404 NOT_FOUND` if the product is not in the caller's shop |
 
 `openingStockSchema`: `{ productId: uuid, quantity: int > 0, batchId?: uuid|null, notes?: string|null }`
@@ -338,7 +340,7 @@ Rows are ordered `created_at DESC, id DESC` and every clause is anchored on `sho
     productId: string,           // uuid
     quantity: number,            // integer, > 0
     unitPricePaise?: number,     // integer, >= 0 — the web POS sends this only for products with strip/tablet pricing set (quantity is always the base tablet count regardless). Server re-resolves permitted prices from the FEFO-allocated batch/product at commit time and rejects any value that isn't one of them — see BUSINESS_RULES.md § Strip/tablet pricing.
-    discountPaise?: number,      // integer, >= 0
+    discountPaise?: number,      // integer, >= 0 — pharmacy: EX-GST discount, taken before GST (pricing-engine.md R3); retail: off the GST-inclusive price. The POS sends line Dis% + its share of the bill discount combined. Must not exceed the line's value after the MRP cap (422).
     batchId?: string,            // uuid — pin this line to one batch (a shelf sticker). Omitted lines stay on FEFO. See docs/screens/barcode-labels.md
   }],                             // min 1 item
   payments: [{ method: 'CASH'|'CARD'|'UPI', amountPaise: number }],  // min 1
@@ -746,3 +748,18 @@ Routes live in `routes/subscription.routes.ts`. **They are not behind the licenc
 
 ### Renewal-only login
 `POST /v1/auth/login` (both the email and the Pharmacy Code body): when the password is correct, the licence is **expired** (not revoked/missing/invalid) and the user holds `subscription.manage`, the response is `{ renewalOnly: true, renewalToken, expiresInSeconds: 1800, user, tenant, shop, license?, message }` instead of a session: no `accessToken`, no `refreshToken`, no `sessions` row. The token is signed with a key derived from the JWT secret but different from the access-token key, so every other route answers `401`. Users without the permission get the usual `403 LICENSE_EXPIRED`. An expired licence is only acted on after the password is verified. Audit action `RENEWAL_ONLY_SESSION_ISSUED`.
+
+### Refill reminders
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/v1/settings/integrations/refill-reminders` | SUPER_ADMIN + `settings.integrations`. `{ counts: {pending,sending,sent,failed,skipped}, recent: [...50], configIssues: string[] }`, caller's shop only. |
+
+`POST /v1/customers` and `PATCH /v1/customers/:id` accept `refillOptIn` (boolean); customer responses include `refillOptIn`, `refillOptInAt`, `refillOptOutAt`. Group `notifications` accepts `refill_enabled`, `refill_send_day` (1–28), `refill_send_hour` (0–23); group `whatsapp` accepts `refill_template_name`. Enabling refill without a stored refill template name is `400`.
+
+### Manual refill reminders
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/v1/customers/refill-reminders` | `customers.view`. `{ shopName, items: [{ id, name, phone (E.164), medicines, autoSentThisMonth }] }` — active, opted-in customers with a valid phone, caller's shop only. Registered before `/v1/customers/:id`. Needs no Cloud API configuration. |
+| POST | `/v1/customers/:id/refill-reminders/manual` | `customers.view`. Writes audit `REFILL_REMINDER_MANUAL_OPENED` (customer id only). `404` for a missing or other pharmacy's customer. |
+
+> **Batch integrity (Phase 1):** `POST /v1/purchases/import/confirm` and `POST /v1/purchases/import/:id/confirm` return `422 VALIDATION_ERROR` when a line's batch number already exists for the product with a different expiry, or when two lines give one product's batch two expiries. The upload / get-invoice view includes `existingBatches: Record<productId, { batchNumber, expiryDate }[]>`. A same-batch, same-expiry line adds stock without changing the batch's prices.

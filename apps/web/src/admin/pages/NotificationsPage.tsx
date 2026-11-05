@@ -84,7 +84,7 @@ const CONNECTION_FIELDS: Record<Channel, ConnectionField[]> = {
     { key: 'welcome_template', label: 'Welcome template name (optional)', kind: 'text' },
     { key: 'otp_button', label: 'OTP template has a copy-code button', kind: 'bool' },
     { key: 'template_lang', label: 'Template language (optional)', kind: 'text', placeholder: 'en' },
-    { key: 'graph_version', label: 'Graph API version (optional)', kind: 'text', placeholder: 'v21.0' },
+    { key: 'graph_version', label: 'Graph API version (optional)', kind: 'text', placeholder: 'v26.0' },
   ],
 };
 

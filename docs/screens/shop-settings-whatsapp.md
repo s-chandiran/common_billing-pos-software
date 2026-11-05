@@ -61,7 +61,7 @@ attempt to smuggle one in returns `400` rather than being ignored.
 | Access token | `whatsapp.access_token` | **Secret.** Encrypted at rest, never returned |
 | Template name | `whatsapp.template_name` | Must be approved in Meta |
 | Template language | `whatsapp.template_lang` | Default `en` |
-| Graph API version | `whatsapp.graph_version` | Default `v21.0`; configuration so a Meta deprecation is an ops action, not a release |
+| Graph API version | `whatsapp.graph_version` | Default `v26.0` (Meta, Jul 2026); configuration so a Meta deprecation is an ops action, not a release. A shop that saved an older value keeps it until edited |
 
 ### How the secret behaves
 
@@ -132,3 +132,14 @@ attempt to smuggle one in returns `400` rather than being ignored.
   `skipped: below_min_total:<n>`. The consequence worth knowing: turning notifications off does
   not stop rows being written, it stops them being sent. There is **no UI for this group yet**; it
   is reachable only through `PUT /v1/settings/integrations/notifications`.
+
+## Bill message settings and monthly refill reminders (added)
+The tab now also edits the `notifications` group (previously API-only): *Send a message for every completed bill* (`on_sale_completed`, default on) and *Minimum bill amount* (`min_total_paise`, shown in ₹). It loads the stored values, so saving without edits does not change invoice delivery.
+
+**Monthly refill reminders:** toggle, *Refill template name* (WhatsApp group), send day (1–28, default 25) and send-from hour (India time, default 10). Save writes the WhatsApp group first, then notifications, because the server refuses to enable refill without a stored template name. Below the form: a red banner listing missing configuration (`configIssues`), status counts, and the latest 50 reminders (month, customer, phone, status, note). Rules: `docs/BUSINESS_RULES.md` § Monthly WhatsApp refill reminders. Known gaps: no SMS, no inbound STOP handling, status list is not paginated.
+
+## Client onboarding checklist and delivery semantics
+- Ask the pharmacy for: **Phone Number ID** (not the phone number, not the WABA ID), a **permanent System User access token** (never the 24-hour temporary token), the **approved invoice template name** and its exact **language code** (`en` / `en_US` / `en_GB`), and optionally the refill template name.
+- Invoice template: UTILITY, Document header (only while Attach PDF is on), body with exactly three **numbered** variables `{{1}}` shop, `{{2}}` invoice no., `{{3}}` total (sent as `₹450.00`). Named variables and buttons are not supported.
+- Templates only — no plain-text/24h-window sending, no inbound or delivery webhook (future enhancement). `sent` in `notification_outbox` means Meta **accepted** the message, not that it was delivered.
+- Meta throttling codes 130429/131056/131048 are retried even when returned as HTTP 400. A blank shop name is sent as `Pharmacy`, because Meta rejects an empty template parameter.

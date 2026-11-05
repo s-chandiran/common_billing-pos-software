@@ -306,7 +306,7 @@ export function AppShell({ view, onNavigate, onLogout, shopName, children }: App
   }
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell${view === 'pos' ? ' app-shell-pos' : ''}`}>
       <header className="app-topbar">
         <button
           type="button"
@@ -385,7 +385,7 @@ export function AppShell({ view, onNavigate, onLogout, shopName, children }: App
         </div>
       </header>
 
-      <main className="app-main">{children}</main>
+      <main className={`app-main${view === 'pos' ? ' app-main-pos' : ''}`}>{children}</main>
     </div>
   );
 }

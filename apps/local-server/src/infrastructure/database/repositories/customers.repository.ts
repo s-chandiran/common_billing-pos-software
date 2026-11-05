@@ -18,6 +18,9 @@ type CustomerRow = {
   address: string | null;
   gender: GenderCode | null;
   is_active: number;
+  refill_opt_in: number;
+  refill_opt_in_at: string | null;
+  refill_opt_out_at: string | null;
   credit_balance_paise: number | string;
   loyalty_points: number | string;
   loyalty_earned_net_raw: number | string;
@@ -58,6 +61,9 @@ function mapCustomer(row: CustomerRow): Customer {
     address: row.address,
     gender: row.gender,
     isActive: row.is_active === 1,
+    refillOptIn: Number(row.refill_opt_in) === 1,
+    refillOptInAt: row.refill_opt_in_at ?? null,
+    refillOptOutAt: row.refill_opt_out_at ?? null,
     // MySQL returns BIGINT as a string (see the "Testing on Windows / MySQL" gotcha) — Number()
     // it here, once, so every caller sees a real number.
     creditBalancePaise: Number(row.credit_balance_paise),
@@ -192,8 +198,9 @@ export class MysqlCustomersRepository implements CustomersRepository {
     input: CreateCustomerInput & { id: string; createdAt: string; updatedAt: string },
   ): Promise<Customer> {
     await this.db.run(
-      `INSERT INTO customers (id, shop_id, name, phone, email, age, address, gender, is_active, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      `INSERT INTO customers (id, shop_id, name, phone, email, age, address, gender, is_active,
+                              refill_opt_in, refill_opt_in_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
       input.id,
       input.shopId,
       input.name,
@@ -202,6 +209,8 @@ export class MysqlCustomersRepository implements CustomersRepository {
       input.age ?? null,
       input.address ?? null,
       input.gender ?? null,
+      input.refillOptIn ? 1 : 0,
+      input.refillOptIn ? input.createdAt : null,
       input.createdAt,
       input.updatedAt,
     );
@@ -287,6 +296,20 @@ export class MysqlCustomersRepository implements CustomersRepository {
     if (patch.isActive !== undefined) {
       sets.push('is_active = ?');
       params.push(patch.isActive ? 1 : 0);
+    }
+    // Timestamps change only when the flag actually flips. MySQL evaluates SET assignments
+    // left to right, so the timestamp expressions must come BEFORE `refill_opt_in = ?`.
+    // Opting out keeps the previous opt-in timestamp as history.
+    if (patch.refillOptIn === true) {
+      sets.push(
+        'refill_opt_in_at = IF(refill_opt_in = 0, ?, refill_opt_in_at)',
+        'refill_opt_out_at = IF(refill_opt_in = 0, NULL, refill_opt_out_at)',
+        'refill_opt_in = 1',
+      );
+      params.push(updatedAt);
+    } else if (patch.refillOptIn === false) {
+      sets.push('refill_opt_out_at = IF(refill_opt_in = 1, ?, refill_opt_out_at)', 'refill_opt_in = 0');
+      params.push(updatedAt);
     }
 
     // An empty patch still refreshes updated_at rather than silently no-opping,

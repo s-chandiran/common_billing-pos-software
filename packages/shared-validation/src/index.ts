@@ -337,6 +337,8 @@ export const createCustomerSchema = z.object({
   age: z.number().int().min(0).max(150).optional().nullable(),
   address: z.string().max(500).optional().nullable(),
   gender: genderCodeSchema.optional().nullable(),
+  /** Consent to the monthly WhatsApp refill reminder (migration 064). Default off. */
+  refillOptIn: z.boolean().optional(),
 });
 
 export type CreateCustomerBody = z.infer<typeof createCustomerSchema>;
@@ -393,6 +395,9 @@ export const updateBatchSchema = z.object({
   purchasePricePaise: paiseSchema.optional(),
   sellingPricePaise: paiseSchema.optional(),
   mrpPaise: paiseSchema.optional(),
+  /** Exact whole-pack (strip) MRP (migration 065). When sent, the server derives the per-tablet
+   *  mrpPaise from it, so any mrpPaise in the same body is ignored. */
+  mrpPackPaise: paiseSchema.optional(),
   unitsPerPack: z.number().int().positive().optional().nullable(),
   unitSellingPricePaise: paiseSchema.optional().nullable(),
 });
@@ -411,6 +416,23 @@ export const adjustmentSchema = z.object({
   batchId: uuidSchema.optional().nullable(),
   notes: z.string().max(500).optional().nullable(),
 });
+
+/** Reason codes for a stock write-off (docs/domain/batch-integrity.md section 10.1). */
+export const WRITE_OFF_REASON_CODES = ['EXPIRED', 'BROKEN', 'LEAKED', 'STORAGE_FAULT', 'OTHER'] as const;
+
+/** Body of POST /v1/inventory/batches/:batchId/write-off. */
+export const writeOffSchema = z
+  .object({
+    quantity: z.number().int().positive(),
+    reasonCode: z.enum(WRITE_OFF_REASON_CODES),
+    notes: z.string().trim().max(500).optional().nullable(),
+    clientRequestId: z.string().trim().min(8).max(64),
+  })
+  .superRefine((v, ctx) => {
+    if (v.reasonCode === 'OTHER' && !v.notes) {
+      ctx.addIssue({ code: 'custom', path: ['notes'], message: 'A note is required for reason OTHER' });
+    }
+  });
 
 /** Body of POST /v1/products/label-batches. Assigns a shelf code only to these batches. */
 export const assignLabelBarcodesSchema = z.object({
@@ -657,12 +679,13 @@ export const whatsappSettingsPatchSchema = z
     access_token: z.string().min(1).max(1024).optional().nullable(),
     template_name: z.string().max(120).optional().nullable(),
     template_lang: z.string().max(12).optional().nullable(),
+    refill_template_name: z.string().max(120).optional().nullable(),
     attach_pdf: z.boolean().optional(),
-    // e.g. "v21.0" — Meta's Graph version, kept configurable so a deprecation is an
+    // e.g. "v26.0" — Meta's Graph version, kept configurable so a deprecation is an
     // ops action rather than a code release.
     graph_version: z
       .string()
-      .regex(/^v\d+\.\d+$/, 'Graph version must look like v21.0')
+      .regex(/^v\d+\.\d+$/, 'Graph version must look like v26.0')
       .optional()
       .nullable(),
   })
@@ -672,6 +695,10 @@ export const notificationsSettingsPatchSchema = z
   .object({
     on_sale_completed: z.boolean().optional(),
     min_total_paise: z.number().int().min(0).max(100_000_000).optional(),
+    refill_enabled: z.boolean().optional(),
+    // 1-28 so the day exists in every month.
+    refill_send_day: z.number().int().min(1).max(28).optional(),
+    refill_send_hour: z.number().int().min(0).max(23).optional(),
   })
   .strict();
 

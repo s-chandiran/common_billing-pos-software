@@ -259,13 +259,19 @@ live-computed placeholder until the reviewer edits it (**Edit**, with the Tablet
 
 **Purchase total (incl. GST)** is **recalculated live** whenever Quantity, Purchase Rate, CGST % or
 SGST % change (`recalcLineAmounts()` in `apps/web/src/lib/purchase-line.ts`):
-`amount = quantity × purchaseCost` (Purchase Rate is the ex-GST per-strip rate), `cgst`/`sgst` =
-`round(amount × %)` each, `total = amount + cgst + sgst`, all in integer paise from the edited
-inputs — never from previously rounded totals. It writes
+`amount = quantity × purchaseCost` (Purchase Rate is the ex-GST per-strip rate), GST once on the
+amount at the combined rate, then split with the odd paisa to CGST and the remainder to SGST,
+`total = amount + GST`, all in integer paise from the edited inputs — never from previously rounded
+totals (shared engine `purchaseLine()`, `packages/shared-utils/src/pricing.ts`; see
+`docs/domain/pricing-engine.md`). It writes
 `amountPaise/taxablePaise/cgstPaise/sgstPaise/totalPaise`, which Confirm sends and the server
 prices stock from (`amountPaise ÷ tablets`), so an edited row imports the edited cost. Rows the
-reviewer never touches keep their parsed invoice amounts. Because each tax line rounds half-up on
-its own, an edited row can differ from the printed invoice by 1 paisa (e.g. 442.5 → 443). Disc % /
+reviewer never touches keep their parsed invoice amounts. Because GST is rounded once, an edited row
+now matches the printed invoice (30 × ₹5.90 at 2.5% + 2.5% → ₹185.85, CGST 4.43 + SGST 4.42; it used
+to be ₹185.86). **Sales total / Profit / Margin** come from the same engine (`priceSaleLine()` in
+`purchase-line.ts`), so this screen, Inventory and POS will compute identical paise once Slices 2
+and 3 land. On Confirm, each batch also stores the exact strip MRP and purchase rate
+(`mrp_pack_paise`, `purchase_price_pack_paise`, migration 065). Disc % /
 Scheme / Free stay record-only. **This is the one column on the screen that is deliberately
 GST-inclusive** — it's what's actually owed to the supplier on that line — so don't expect it to
 equal Purchase Rate × Quantity exactly; the gap is the GST.
@@ -516,3 +522,23 @@ future change recomputes them.
 - Pagination is fixed at 10 rows with no page-size control.
 - Scheme/Sch %/Disc %/Free Qty are recorded but never computed into pricing — see "Manual line
   entry" above.
+
+## Shared sale-rate editor and the above-MRP block
+
+Purchase Import Review (each row's **Sale Rate** cell) and Inventory → **Edit product** (each batch)
+use one component, `apps/web/src/components/SaleRateEditor.tsx`: one ₹ box, a **per strip / per
+tablet** switch (only when tablets per strip > 1), the other unit's price under it, and **Customer
+pays ₹X / strip incl. GST** (one strip priced like the till: GST once, capped at the strip MRP).
+The strip price is the stored figure; typing per tablet sets strip = tablet × tablets per strip
+(engine `editSaleRate`), so switching the unit never changes the price. Prices are excluding GST.
+
+**A strip sale rate above the strip MRP is rejected** (`saleRateAboveMrp()`, rule R4a in
+`docs/domain/pricing-engine.md`): the editor shows a red "Sale rate is above MRP" line, Purchase
+Review blocks Confirm for that row (`rowReady()` + an error hint), Edit product refuses to save, and
+the server rejects it with `422 VALIDATION_ERROR` on purchase confirm (`buildConfirmItems()`) and on
+`PATCH /v1/products/:id/batches/:batchId` (only when the save touches price, MRP or pack size). A rate
+under MRP whose GST pushes it over is still allowed and is charged at MRP (amber "capped at MRP").
+
+## Batch / expiry conflict (batch integrity Phase 1)
+
+The review view now carries `existingBatches` (batch number + expiry of every product a row is matched to or could be matched to, shop-scoped). `batchExpiryConflicts()` (`apps/web/src/lib/purchase-line.ts`) flags a row red on **Batch No.** and **Exp. Date** when (a) its matched product already has that batch number in stock with a different expiry, or (b) two rows of this invoice give the same product + batch two expiries. Batch numbers compare trimmed and case-insensitively. Flagged rows sort to the top and block Confirm until the batch number or expiry is corrected. This is advisory: Confirm re-checks on the server inside its transaction and refuses with a message naming the line, the batch and the stock expiry. A line with the same batch **and** expiry only adds stock; the batch's existing prices are kept (BI-1). If the Batch No. / Exp. Date columns are hidden, the row is still blocked and sorted first but the message is not visible — re-show the columns.
