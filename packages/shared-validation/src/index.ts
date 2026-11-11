@@ -250,6 +250,9 @@ export const createSaleSchema = z.object({
   /** Loyalty points to redeem. Only the point count travels: the rupee value is derived on the
    *  server from the shop's point value. Requires `customerId`. docs/domain/customer-loyalty.md. */
   loyaltyPointsRedeemed: z.number().int().nonnegative().max(1_000_000).optional(),
+  /** Makes this sale an add-on bill of a completed sale from the same shop and shop-local day.
+   *  Verified server-side inside the sale transaction. docs/domain/sale-add-on-bill.md. */
+  parentSaleId: uuidSchema.optional(),
   notes: z.string().max(500).optional(),
   doctorName: z.string().max(200).optional().nullable(),
   patientName: z.string().max(200).optional().nullable(),
@@ -445,7 +448,8 @@ export const productSearchSchema = z.object({
   q: z.string().min(1).max(200).optional(),
   // 255 to match phone-scan.routes.ts's scanBodySchema.code — the Phone Scanner relays a code
   // this long, and the desktop's own re-resolution must not reject what the phone accepted.
-  barcode: z.string().min(1).max(255).optional(),
+  // 512, not 255: a scanned product-QR link is ~375 chars (docs/screens/pos-checkout.md).
+  barcode: z.string().min(1).max(512).optional(),
   limit: z.coerce.number().int().positive().max(100).optional(),
 });
 
@@ -808,6 +812,20 @@ export const createShopUserSchema = z.object({
 });
 
 export type CreateShopUserInput = z.infer<typeof createShopUserSchema>;
+
+/** Edit a staff user. Every field is optional; at least one is required. `email: null` removes the email. */
+export const updateShopUserSchema = z
+  .object({
+    displayName: z.string().trim().min(1).max(255).optional(),
+    username: z.string().trim().min(1).max(100).optional(),
+    email: z.string().trim().email().max(255).nullable().optional(),
+    roleId: z.string().min(1).optional(),
+  })
+  .refine((value) => Object.values(value).some((field) => field !== undefined), {
+    message: 'Nothing to update',
+  });
+
+export type UpdateShopUserInput = z.infer<typeof updateShopUserSchema>;
 
 export const resetShopUserPasswordSchema = z.object({
   newPassword: newPasswordSchema,

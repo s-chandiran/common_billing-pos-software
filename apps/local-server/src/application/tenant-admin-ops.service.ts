@@ -3,10 +3,10 @@ import type { Pool } from 'mysql2/promise';
 import { hashPassword } from '../infrastructure/auth/password.js';
 import { AppError } from '../shared/errors/app-error.js';
 import type { DbClient } from '../infrastructure/database/connection.js';
-import { runInTransaction, isDuplicateKeyError } from '../infrastructure/database/connection.js';
+import { runInTransaction } from '../infrastructure/database/connection.js';
 import { assertTenantExists } from './tenant-admin.service.js';
 import { ASSIGNABLE_SHOP_ROLE_IDS } from './assignable-roles.js';
-import { includedUserSeats, usedSeatCountForTenant } from './user-seats.service.js';
+import { duplicateUserError, includedUserSeats, usedSeatCountForTenant } from './user-seats.service.js';
 
 export interface TenantUserSummary {
   id: string;
@@ -150,10 +150,7 @@ export async function createTenantUser(
         now,
       );
     } catch (err) {
-      if (isDuplicateKeyError(err)) {
-        throw AppError.conflict('Username already exists in this pharmacy shop');
-      }
-      throw err;
+      throw duplicateUserError(err) ?? err;
     }
 
     const role = await tx.get<{ name: string }>('SELECT name FROM roles WHERE id = ?', input.roleId);

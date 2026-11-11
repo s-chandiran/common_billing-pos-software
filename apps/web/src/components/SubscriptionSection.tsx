@@ -172,23 +172,23 @@ export function SubscriptionSection() {
             <table className="table-card-mobile">
               <thead>
                 <tr>
-                  <th>Date</th>
+                  <th className="col-center">Date</th>
                   <th>Plan</th>
-                  <th>Amount</th>
+                  <th className="col-num">Amount</th>
                   <th>Reference</th>
-                  <th>Status</th>
+                  <th className="col-center">Status</th>
                 </tr>
               </thead>
               <tbody>
                 {data.history.map((r) => (
                   <tr key={r.id}>
-                    <td data-label="Date">{new Date(r.createdAt).toLocaleDateString()}</td>
+                    <td className="col-center" data-label="Date">{new Date(r.createdAt).toLocaleDateString()}</td>
                     <td data-label="Plan">{r.planCode}</td>
-                    <td data-label="Amount">{rupees(r.amountPaise)}</td>
+                    <td className="col-num" data-label="Amount">{rupees(r.amountPaise)}</td>
                     <td data-label="Reference">
                       <code>{r.paymentReference}</code>
                     </td>
-                    <td data-label="Status">
+                    <td className="col-center" data-label="Status">
                       {r.status}
                       {r.rejectReason ? <div className="settings-section-hint">{r.rejectReason}</div> : null}
                     </td>

@@ -6,6 +6,11 @@ import type { ConfirmPurchaseUploadInput, UpdatePurchaseInvoiceItemsInput } from
 import { PurchaseInvoicePdfParser, type ParsedInvoice } from '../infrastructure/pdf/pdf-to-text-parser.js';
 import { extractPdfText } from '../infrastructure/pdf/extract-pdf-text.js';
 import { fillHeaderFromOcr } from '../infrastructure/pdf/ocr-header.js';
+import {
+  compareQrWithParsed,
+  parseEInvoiceQr,
+  type EInvoiceQr,
+} from '../infrastructure/invoice-file/einvoice-qr.js';
 import { detectInvoiceFormat } from '../infrastructure/invoice-file/detect-invoice-format.js';
 import { parseCsvInvoice } from '../infrastructure/invoice-file/csv-invoice-parser.js';
 import { parseXlsxInvoice } from '../infrastructure/invoice-file/xlsx-invoice-parser.js';
@@ -57,6 +62,9 @@ export interface PurchaseInvoiceView {
    *  product id — lets Purchase Review flag "batch exists with another expiry" while the reviewer
    *  edits (docs/domain/batch-integrity.md §2.1). Advisory only: Confirm re-checks in its transaction. */
   existingBatches: Record<string, Array<{ batchNumber: string; expiryDate: string }>>;
+  /** True when a GST e-invoice QR was read and merged. Unverified (signature not checked); mismatches
+   *  are already in `invoice.validationWarnings`. Absent on saved drafts. */
+  qrRead?: boolean;
 }
 
 export interface PurchaseInvoiceSummary {
@@ -120,16 +128,19 @@ export class PurchasesService {
     fileName: string;
     mimeType: string;
     buffer: Buffer;
+    /** Raw QR text the browser decoded from the PDF. Advisory only. */
+    qrText?: string | null;
   }): Promise<PurchaseInvoiceView> {
-    const parsed = await this.readInvoiceFile(input);
-    const supplierName = parsed.supplierName.trim();
-    const billNo = parsed.billNo.trim();
-    if (parsed.items.length === 0) {
+    const fileParsed = await this.readInvoiceFile(input);
+    if (fileParsed.items.length === 0) {
       throw new DomainError(
         'VALIDATION_ERROR',
-        parsed.validationWarnings.join(' ') || 'Invoice could not be parsed',
+        fileParsed.validationWarnings.join(' ') || 'Invoice could not be parsed',
       );
     }
+    const { parsed, qr } = await this.applyInvoiceQr(input.shopId, fileParsed, input.qrText);
+    const supplierName = parsed.supplierName.trim();
+    const billNo = parsed.billNo.trim();
 
     if (billNo && supplierName) {
       const existing = await this.repo.findBySupplierAndBill(input.shopId, supplierName, billNo);
@@ -137,6 +148,17 @@ export class PurchasesService {
         throw new DomainError(
           'CONFLICT',
           `Invoice ${billNo} was already imported on ${formatImportedOn(existing.createdAt)}.`,
+        );
+      }
+    }
+    // The QR gives a trustworthy supplier GSTIN, so also catch a re-import whose printed
+    // supplier name differs (docs/domain/purchase-qr-import.md rule 4 — supplements, never replaces).
+    if (qr) {
+      const byGst = await this.repo.findBySupplierGstAndBill(input.shopId, qr.sellerGstin, qr.billNo);
+      if (byGst) {
+        throw new DomainError(
+          'CONFLICT',
+          `Invoice ${qr.billNo} was already imported on ${formatImportedOn(byGst.createdAt)}.`,
         );
       }
     }
@@ -229,6 +251,59 @@ export class PurchasesService {
       items,
       matchSummary: matchSummary(items),
       existingBatches: await this.existingBatchesFor(input.shopId, items),
+      qrRead: qr !== null,
+    };
+  }
+
+  /**
+   * Merges the invoice QR into the parsed header: blanks only, mismatches become warnings.
+   * Never throws — a bad or missing QR leaves the import exactly as it was.
+   */
+  private async applyInvoiceQr(
+    shopId: string,
+    parsed: ParsedInvoice,
+    qrText: string | null | undefined,
+  ): Promise<{ parsed: ParsedInvoice; qr: EInvoiceQr | null }> {
+    const qr = parseEInvoiceQr(qrText);
+    if (!qr) return { parsed, qr: null };
+    let shopGstin: string | null = null;
+    try {
+      shopGstin = await this.repo.getShopGstin(shopId);
+    } catch {
+      shopGstin = null;
+    }
+    const { fill, warnings } = compareQrWithParsed(
+      qr,
+      {
+        billNo: parsed.billNo,
+        billDate: parsed.billDate,
+        supplierGst: parsed.supplierGst,
+        buyerGst: parsed.buyerGst,
+        grandTotalPaise: parsed.grandTotalPaise,
+        itemCount: parsed.items.length,
+      },
+      shopGstin,
+    );
+    const filledBill = fill.billNo !== undefined;
+    const filledDate = fill.billDate !== undefined;
+    return {
+      qr,
+      parsed: {
+        ...parsed,
+        billNo: fill.billNo ?? parsed.billNo,
+        billDate: fill.billDate ?? parsed.billDate,
+        supplierGst: fill.supplierGst ?? parsed.supplierGst,
+        buyerGst: fill.buyerGst ?? parsed.buyerGst,
+        grandTotalPaise: fill.grandTotalPaise ?? parsed.grandTotalPaise,
+        validationWarnings: [
+          ...parsed.validationWarnings.filter((warning) => {
+            if (filledBill && warning.startsWith('Invoice bill number')) return false;
+            if (filledDate && warning.startsWith('Invoice bill date')) return false;
+            return true;
+          }),
+          ...warnings,
+        ],
+      },
     };
   }
 

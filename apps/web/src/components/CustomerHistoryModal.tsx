@@ -80,17 +80,17 @@ function StoreCreditSection({ customer }: { customer: Customer }) {
                 <table className="dashboard-table table-card-mobile">
                   <thead>
                     <tr>
-                      <th>Date</th>
+                      <th className="col-center">Date</th>
                       <th>Type</th>
-                      <th>Amount</th>
+                      <th className="col-num">Amount</th>
                     </tr>
                   </thead>
                   <tbody>
                     {ledger.items.map((entry) => (
                       <tr key={entry.id}>
-                        <td data-label="Date">{new Date(entry.createdAt).toLocaleString()}</td>
+                        <td className="col-center" data-label="Date">{new Date(entry.createdAt).toLocaleString()}</td>
                         <td data-label="Type">{CREDIT_DIRECTION_LABELS[entry.direction]}</td>
-                        <td data-label="Amount">
+                        <td className="col-num" data-label="Amount">
                           {entry.direction === 'EARNED' ? '+' : '-'}
                           {formatPaise(entry.amountPaise)}
                         </td>
@@ -192,24 +192,24 @@ function LoyaltySection({ customer }: { customer: Customer }) {
                 <table className="dashboard-table table-card-mobile">
                   <thead>
                     <tr>
-                      <th>Date</th>
+                      <th className="col-center">Date</th>
                       <th>Type</th>
                       <th>Bill No.</th>
-                      <th>Points</th>
-                      <th>Balance</th>
+                      <th className="col-num">Points</th>
+                      <th className="col-num">Balance</th>
                     </tr>
                   </thead>
                   <tbody>
                     {ledger.items.map((entry) => (
                       <tr key={entry.id}>
-                        <td data-label="Date">{new Date(entry.createdAt).toLocaleString()}</td>
+                        <td className="col-center" data-label="Date">{new Date(entry.createdAt).toLocaleString()}</td>
                         <td data-label="Type">{LOYALTY_ENTRY_LABELS[entry.entryType]}</td>
                         <td data-label="Bill No.">{entry.invoiceNumber ?? '—'}</td>
-                        <td data-label="Points">
+                        <td className="col-num" data-label="Points">
                           {entry.pointsChange > 0 ? '+' : ''}
                           {entry.pointsChange}
                         </td>
-                        <td data-label="Balance">{entry.balanceAfter}</td>
+                        <td className="col-num" data-label="Balance">{entry.balanceAfter}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -332,12 +332,12 @@ export function CustomerHistoryModal({ customer, onClose }: CustomerHistoryModal
                   <thead>
                     <tr>
                       <th>Bill No.</th>
-                      <th>Date</th>
-                      <th>Items</th>
+                      <th className="col-center">Date</th>
+                      <th className="col-num">Items</th>
                       <th>Payment</th>
-                      <th>Total</th>
-                      <th>Status</th>
-                      <th>Actions</th>
+                      <th className="col-num">Total</th>
+                      <th className="col-center">Status</th>
+                      <th className="col-center">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -348,12 +348,12 @@ export function CustomerHistoryModal({ customer, onClose }: CustomerHistoryModal
                             {sale.invoiceNumber}
                           </button>
                         </td>
-                        <td data-label="Date">{new Date(sale.createdAt).toLocaleString()}</td>
-                        <td data-label="Items">{sale.itemCount}</td>
+                        <td className="col-center" data-label="Date">{new Date(sale.createdAt).toLocaleString()}</td>
+                        <td className="col-num" data-label="Items">{sale.itemCount}</td>
                         <td data-label="Payment">{sale.paymentMethods.join(', ') || '—'}</td>
-                        <td data-label="Total">{formatPaise(sale.totalPaise)}</td>
-                        <td data-label="Status">{STATUS_LABELS[sale.status] ?? sale.status}</td>
-                        <td data-label="Actions">
+                        <td className="col-num" data-label="Total">{formatPaise(sale.totalPaise)}</td>
+                        <td className="col-center" data-label="Status">{STATUS_LABELS[sale.status] ?? sale.status}</td>
+                        <td className="col-center" data-label="Actions">
                           <TooltipButton
                             type="button"
                             className="ghost icon-btn view"

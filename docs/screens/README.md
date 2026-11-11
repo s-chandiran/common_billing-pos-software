@@ -33,7 +33,7 @@ shown only with `reports.view`. A group the user has no permission for is omitte
 permitted screen renders as that screen's own button (no one-item menu). The group button stays
 highlighted while any of its screens is open, including Purchase review. Click opens a menu; Escape,
 a click outside, or picking an item closes it, and only one menu is open at a time. POS Checkout is
-shown to every signed-in user. **Shift** (`shift`) is not in this bar. The POS Checkout button that
+shown only to users with `sales.create`. **Shift** (`shift`) is not in this bar. The POS Checkout button that
 opened it is hidden for now; Back on that screen still returns to checkout. The mobile hamburger list below stays flat (every permitted screen,
 not grouped). Theme colours are CSS variables on `:root` in `styles.css` (`--primary` teal
 `#0f766e`, etc.).
@@ -111,6 +111,16 @@ per-screen doc.
   and needs a manual sign-in.
 - **Money is integer paise** end to end; `formatPaise` / `toPaise` from `@retail-pos/shared-utils`
   do the display conversion.
+
+## Grid column alignment (pharmacy screens)
+
+Every table on the pharmacy screens follows one rule, set by two shared classes at the end of `styles.css` (desktop widths only — below 900px the card layouts own alignment):
+
+- **Text** (names, batch, supplier, payment, phone): left — the default, no class.
+- **Money, quantities, percentages, points** (and the totals under them): right — `col-num` (tabular figures, no wrap).
+- **Dates/times, status badges, S No and action buttons**: center — `col-center` (an action cell's `.row-actions` row is centred too).
+
+Put the class on the `<th>` **and** every `<td>` of the column. The POS cart keeps its own older `.num` class, which means the same thing. Do not add inline `style={{ textAlign }}` to cells, and do not align by column number (`nth-child`) — the Products catalog used to, which broke as soon as a column moved. The vendor admin portal is not converted yet. Known gap: the GST rate column on GST Summary stays left because its footer cell is the "Total (N bills)" label.
 
 ## Buttons (shared by the POS and the vendor portal)
 

@@ -182,6 +182,27 @@ state is convenience only. Raising the entitlement (buying an additional seat) i
 `PATCH /v1/admin/tenants/:id/user-seats`, exposed on the vendor portal's Tenant Detail → Users tab
 — there is no self-service way to purchase a seat from this screen.
 
+**Email and how staff sign in.** The Create user form has an optional **Email**: blank is omitted from the
+payload (never `""`), and a filled one lets the user sign in on the main screen with Email + Password
+(`users.email` is unique across every pharmacy). A user without an email signs in with "Sign in with Pharmacy
+Code instead" (Pharmacy Code + Username + Password). The tab shows a two-row "How your staff sign in" table
+and this pharmacy's **Pharmacy Code** with a Copy button (from the session via `getStoredTenant()`, no new
+endpoint). The code only identifies the pharmacy — it is not a secret or a credential. Duplicates are named
+precisely by `duplicateUserError()` (`user-seats.service.ts`, also used by the vendor create-user path):
+"This email address is already registered." vs "This username is already in use."; any other error keeps its
+own message. **Edit, Deactivate, Re-activate.** Each staff row (never the admin row, never your own) has **Edit**
+(display name, username, email, role — Cashier / Inventory Manager only), **Deactivate** and, once inactive,
+**Re-activate**. "Delete" is deliberately a *deactivation*: bills, audit history and reports keep pointing at
+the user, so nothing is erased. Deactivating ends every live session, blocks sign-in (login and token refresh
+already refuse inactive users) and frees the seat; re-activating takes a seat again and is refused with
+`409 USER_SEAT_LIMIT_REACHED` when none is free. Changing a username, email or role also ends the user's
+sessions (so the new details/access apply at once); a display-name change does not. Calls (`users.manage`, the
+caller's own shop only): `PATCH /v1/users/:userId`, `POST /v1/users/:userId/deactivate`,
+`POST /v1/users/:userId/reactivate`. The pharmacy admin account and the caller themself are refused (`409`),
+as is any role outside `ASSIGNABLE_SHOP_ROLE_IDS` (`400`). Audited as `USER_UPDATED` (field names only, never
+values), `USER_DEACTIVATED`, `USER_REACTIVATED`. Known gaps: no permanent delete; the list shows only this
+shop's users; an admin cannot edit their own account here.
+
 **Force logout** (every row except the signed-in user's own, including other SUPER_ADMIN rows) —
 the recovery when a user gets `409 ALREADY_LOGGED_IN` because their till crashed or their tab was
 closed without Log out. A browser confirm, then `POST /v1/users/:id/force-logout` (`users.manage`,

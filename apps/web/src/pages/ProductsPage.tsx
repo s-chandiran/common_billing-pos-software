@@ -939,20 +939,20 @@ export function ProductsPage() {
               <thead>
                 <tr>
                   <th aria-label="Expand" />
-                  <th>S No</th>
+                  <th className="col-center">S No</th>
                   <th>Name</th>
                   <th>HSN</th>
                   <th>Pack</th>
                   <th>Batch No.</th>
-                  <th>Exp. Date</th>
-                  <th>MRP (Pack)</th>
-                  <th>Selling price (excl. GST)</th>
-                  <th>Strip Qty</th>
-                  <th>Quantity</th>
-                  <th>Remaining</th>
-                  <th>GST %</th>
-                  <th>GST Amount</th>
-                  <th>Actions</th>
+                  <th className="col-center">Exp. Date</th>
+                  <th className="col-num">MRP (Pack)</th>
+                  <th className="col-num">Selling price (excl. GST)</th>
+                  <th className="col-num">Strip Qty</th>
+                  <th className="col-num">Quantity</th>
+                  <th className="col-num">Remaining</th>
+                  <th className="col-num">GST %</th>
+                  <th className="col-num">GST Amount</th>
+                  <th className="col-center">Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -975,7 +975,7 @@ export function ProductsPage() {
                             {expanded ? '▾' : '▸'}
                           </TooltipButton>
                         </td>
-                        <td data-label="S No">{(page - 1) * CATALOG_PAGE_SIZE + index + 1}</td>
+                        <td className="col-center" data-label="S No">{(page - 1) * CATALOG_PAGE_SIZE + index + 1}</td>
                         <td data-label="Name">{product.name}</td>
                         <td data-label="HSN">{product.hsnCode ?? '—'}</td>
                         <td data-label="Pack">{catalogPackLabel(product.packSize, stock?.unitsPerPack)}</td>
@@ -984,22 +984,22 @@ export function ProductsPage() {
                          *  Exp. Date sit together so staff can identify the stock. The expanded grid
                          *  explains the individual batches. */}
                         <td data-label="Batch No.">{stock?.batchNumber ?? '—'}</td>
-                        <td data-label="Exp. Date">{stock?.expiryDate ?? '—'}</td>
-                        <td data-label="MRP (Pack)">
+                        <td className="col-center" data-label="Exp. Date">{stock?.expiryDate ?? '—'}</td>
+                        <td className="col-num" data-label="MRP (Pack)">
                           {stock ? packMoney(batchPackMrp(stock)) : '—'}
                         </td>
-                        <td data-label="Selling price (excl. GST)">
+                        <td className="col-num" data-label="Selling price (excl. GST)">
                           {stock
                             ? money(stock.sellingPricePaise)
                             : !product.isPharmacy
                               ? money(product.sellingPricePaise)
                               : '—'}
                         </td>
-                        <td data-label="Strip Qty">{stock ? stripQuantityLabel(stock) : '—'}</td>
-                        <td data-label="Quantity">{product.totalReceivedQuantity ?? '—'}</td>
-                        <td data-label="Remaining">{product.availableQuantity ?? '—'}</td>
-                        <td data-label="GST %">{product.gstRatePercent != null ? `${product.gstRatePercent}%` : '—'}</td>
-                        <td data-label="GST Amount">
+                        <td className="col-num" data-label="Strip Qty">{stock ? stripQuantityLabel(stock) : '—'}</td>
+                        <td className="col-num" data-label="Quantity">{product.totalReceivedQuantity ?? '—'}</td>
+                        <td className="col-num" data-label="Remaining">{product.availableQuantity ?? '—'}</td>
+                        <td className="col-num" data-label="GST %">{product.gstRatePercent != null ? `${product.gstRatePercent}%` : '—'}</td>
+                        <td className="col-num" data-label="GST Amount">
                           {(() => {
                             // Pharmacy: GST on the strip selling price (excl. GST). Retail: the GST
                             // contained in the GST-inclusive price. See catalogGstAmountPaise().
@@ -1011,7 +1011,7 @@ export function ProductsPage() {
                             return gst == null ? '—' : money(gst);
                           })()}
                         </td>
-                        <td data-label="Actions">
+                        <td className="col-center" data-label="Actions">
                           <div className="row-actions">
                             {barcode ? (
                               <TooltipButton
@@ -1431,24 +1431,24 @@ function BatchAccordion({
         <tr>
           {multi ? (
             <>
-              <th>S No</th>
+              <th className="col-center">S No</th>
               <th>Batch No.</th>
-              <th>Exp. Date</th>
-              <th>MRP (Pack)</th>
-              <th>Selling price (excl. GST)</th>
-              <th>Quantity</th>
-              <th>Strip Qty</th>
+              <th className="col-center">Exp. Date</th>
+              <th className="col-num">MRP (Pack)</th>
+              <th className="col-num">Selling price (excl. GST)</th>
+              <th className="col-num">Quantity</th>
+              <th className="col-num">Strip Qty</th>
             </>
           ) : null}
           <th>Barcode</th>
-          <th>Purchase price (Pack)</th>
-          <th>Amount</th>
-          <th>Taxable Amount</th>
-          <th>Purchase GST</th>
-          <th>Purchase total (incl. GST)</th>
-          <th>Sales total (excl. GST)</th>
-          <th>Profit (Sales total − Amount)</th>
-          {onWriteOff ? <th>Write off</th> : null}
+          <th className="col-num">Purchase price (Pack)</th>
+          <th className="col-num">Amount</th>
+          <th className="col-num">Taxable Amount</th>
+          <th className="col-num">Purchase GST</th>
+          <th className="col-num">Purchase total (incl. GST)</th>
+          <th className="col-num">Sales total (excl. GST)</th>
+          <th className="col-num">Profit (Sales total − Amount)</th>
+          {onWriteOff ? <th className="col-center">Write off</th> : null}
         </tr>
       </thead>
       <tbody>
@@ -1469,34 +1469,34 @@ function BatchAccordion({
             <tr key={batch.id} className={expired ? 'batch-row-expired' : undefined}>
               {multi ? (
                 <>
-                  <td data-label="S No">{index + 1}</td>
+                  <td className="col-center" data-label="S No">{index + 1}</td>
                   <td data-label="Batch No.">{batch.batchNumber}</td>
-                  <td data-label="Exp. Date">
+                  <td className="col-center" data-label="Exp. Date">
                     {batch.expiryDate}
                     {expired ? <span className="batch-expired-tag">Expired</span> : null}
                   </td>
-                  <td data-label="MRP (Pack)">{packMoney(batchPackMrp(batch))}</td>
-                  <td data-label="Selling price (excl. GST)">{money(batch.sellingPricePaise)}</td>
-                  <td data-label="Quantity">{batch.quantity}</td>
-                  <td data-label="Strip Qty">{stripQuantityLabel(batch)}</td>
+                  <td className="col-num" data-label="MRP (Pack)">{packMoney(batchPackMrp(batch))}</td>
+                  <td className="col-num" data-label="Selling price (excl. GST)">{money(batch.sellingPricePaise)}</td>
+                  <td className="col-num" data-label="Quantity">{batch.quantity}</td>
+                  <td className="col-num" data-label="Strip Qty">{stripQuantityLabel(batch)}</td>
                 </>
               ) : null}
               <td data-label="Barcode">{barcode ?? '—'}</td>
-              <td data-label="Purchase price (Pack)">{packMoney(batchPackPurchase(batch))}</td>
-              <td data-label="Amount">{money(line.amountPaise)}</td>
-              <td data-label="Taxable Amount">{money(line.taxablePaise)}</td>
-              <td data-label="Purchase GST">{money(line.gstPaise)}</td>
-              <td data-label="Purchase total (incl. GST)">{money(line.totalPaise)}</td>
+              <td className="col-num" data-label="Purchase price (Pack)">{packMoney(batchPackPurchase(batch))}</td>
+              <td className="col-num" data-label="Amount">{money(line.amountPaise)}</td>
+              <td className="col-num" data-label="Taxable Amount">{money(line.taxablePaise)}</td>
+              <td className="col-num" data-label="Purchase GST">{money(line.gstPaise)}</td>
+              <td className="col-num" data-label="Purchase total (incl. GST)">{money(line.totalPaise)}</td>
               {/* Same ex-GST figure Profit is calculated from, so Amount, Sales total and
                   Profit reconcile on screen. Blank until a sale rate has been set. */}
-              <td data-label="Sales total (excl. GST)">
+              <td className="col-num" data-label="Sales total (excl. GST)">
                 {batch.sellingPricePaise > 0 ? money(profit.salesExGstPaise) : '—'}
               </td>
-              <td data-label="Profit (Sales total − Amount)">
+              <td className="col-num" data-label="Profit (Sales total − Amount)">
                 {batch.sellingPricePaise > 0 ? moneySigned(profit.profitPaise) : '—'}
               </td>
               {onWriteOff ? (
-                <td data-label="Write off">
+                <td className="col-center" data-label="Write off">
                   <button
                     type="button"
                     className={expired ? 'danger' : 'ghost'}

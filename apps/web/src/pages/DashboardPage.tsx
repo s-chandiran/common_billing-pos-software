@@ -199,7 +199,9 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
   // Each action is hidden when the user lacks the permission its screen needs,
   // matching the sidebar gates in AppShell.
   const actions: { key: string; label: string; view: AppView; primary?: boolean }[] = [
-    { key: 'sale', label: '+ New Sale', view: 'pos', primary: true },
+    ...(userHasPermission('sales.create')
+      ? [{ key: 'sale', label: '+ New Sale', view: 'pos' as AppView, primary: true }]
+      : []),
     ...(userHasPermission('purchases.create')
       ? [{ key: 'import', label: 'Import Invoice', view: 'purchases' as AppView }]
       : []),
@@ -444,17 +446,17 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
                 <thead>
                   <tr>
                     <th>Product</th>
-                    <th>Stock</th>
-                    <th>Status</th>
-                    {userHasPermission('purchases.create') ? <th /> : null}
+                    <th className="col-num">Stock</th>
+                    <th className="col-center">Status</th>
+                    {userHasPermission('purchases.create') ? <th className="col-center" /> : null}
                   </tr>
                 </thead>
                 <tbody>
                   {analytics.lowStockItems.map((item) => (
                     <tr key={item.productId}>
                       <td>{item.name}</td>
-                      <td>{item.quantity}</td>
-                      <td>
+                      <td className="col-num">{item.quantity}</td>
+                      <td className="col-center">
                         <span
                           className={`badge ${item.status === 'CRITICAL' ? 'badge-danger' : 'badge-warning'}`}
                         >
@@ -462,7 +464,7 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
                         </span>
                       </td>
                       {userHasPermission('purchases.create') ? (
-                        <td>
+                        <td className="col-center">
                           {/* Navigation only — this does not create a purchase order. */}
                           <button
                             type="button"
@@ -499,8 +501,8 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
                   <tr>
                     <th>Product</th>
                     <th>Batch</th>
-                    <th>Expiry</th>
-                    <th>Qty</th>
+                    <th className="col-center">Expiry</th>
+                    <th className="col-num">Qty</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -508,12 +510,12 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
                     <tr key={`${item.productId}-${item.batchNumber}-${item.expiryDate}`}>
                       <td>{item.name}</td>
                       <td>{item.batchNumber}</td>
-                      <td>
+                      <td className="col-center">
                         <span className={`badge badge-${expiryTone(item)}`}>
                           {expiryLabel(item.daysLeft)}
                         </span>
                       </td>
-                      <td>{item.quantity}</td>
+                      <td className="col-num">{item.quantity}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -536,10 +538,12 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
               <thead>
                 <tr>
                   <th>Invoice #</th>
-                  <th>Date</th>
+                  <th>Customer</th>
+                  <th>Phone</th>
+                  <th className="col-center">Date</th>
                   <th>Payment</th>
-                  <th>Total</th>
-                  <th>Actions</th>
+                  <th className="col-num">Total</th>
+                  <th className="col-center">Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -554,10 +558,12 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
                         sale.invoiceNumber
                       )}
                     </td>
-                    <td>{new Date(sale.createdAt).toLocaleString()}</td>
+                    <td>{sale.customerName ?? <span className="muted">Walk-in</span>}</td>
+                    <td>{sale.customerPhone ?? '—'}</td>
+                    <td className="col-center">{new Date(sale.createdAt).toLocaleString()}</td>
                     <td>{sale.paymentMethod ?? '—'}</td>
-                    <td>{formatPaise(sale.totalPaise)}</td>
-                    <td data-label="Actions">
+                    <td className="col-num">{formatPaise(sale.totalPaise)}</td>
+                    <td className="col-center" data-label="Actions">
                       {userHasPermission('sales.view') ? (
                         <TooltipButton
                           type="button"

@@ -193,13 +193,13 @@ export function BarcodeLabelsPage() {
           <table className="dashboard-table table-card-mobile">
             <thead>
               <tr>
-                <th />
+                <th className="col-center" />
                 <th>Product</th>
                 <th>Batch</th>
-                <th>Expiry</th>
-                <th>MRP</th>
-                <th>Stock packs</th>
-                <th>Labels</th>
+                <th className="col-center">Expiry</th>
+                <th className="col-num">MRP</th>
+                <th className="col-num">Stock packs</th>
+                <th className="col-num">Labels</th>
               </tr>
             </thead>
             <tbody>
@@ -207,7 +207,7 @@ export function BarcodeLabelsPage() {
                 const packs = stockPackCount(row.quantity, row.unitsPerPack);
                 return (
                   <tr key={row.batchId}>
-                    <td data-label="Select">
+                    <td className="col-center" data-label="Select">
                       <input
                         type="checkbox"
                         checked={row.labels > 0}
@@ -217,10 +217,10 @@ export function BarcodeLabelsPage() {
                     </td>
                     <td data-label="Product">{row.productName}</td>
                     <td data-label="Batch">{row.batchNumber}</td>
-                    <td data-label="Expiry">{formatLabelExpiry(row.expiryDate)}</td>
-                    <td data-label="MRP">{formatPaise(packMrpPaise(row.mrpPaise, row.unitsPerPack))}</td>
-                    <td data-label="Stock packs">{packs}</td>
-                    <td data-label="Labels">
+                    <td className="col-center" data-label="Expiry">{formatLabelExpiry(row.expiryDate)}</td>
+                    <td className="col-num" data-label="MRP">{formatPaise(packMrpPaise(row.mrpPaise, row.unitsPerPack))}</td>
+                    <td className="col-num" data-label="Stock packs">{packs}</td>
+                    <td className="col-num" data-label="Labels">
                       <input
                         className="label-count-input"
                         type="number"

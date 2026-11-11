@@ -110,33 +110,33 @@ export function GstSummaryPage() {
               <thead>
                 <tr>
                   <th>GST rate</th>
-                  <th style={{ textAlign: 'right' }}>Taxable value</th>
-                  <th style={{ textAlign: 'right' }}>CGST</th>
-                  <th style={{ textAlign: 'right' }}>SGST</th>
-                  <th style={{ textAlign: 'right' }}>Total tax</th>
-                  <th style={{ textAlign: 'right' }}>Invoice value</th>
+                  <th className="col-num">Taxable value</th>
+                  <th className="col-num">CGST</th>
+                  <th className="col-num">SGST</th>
+                  <th className="col-num">Total tax</th>
+                  <th className="col-num">Invoice value</th>
                 </tr>
               </thead>
               <tbody>
                 {report.slabs.map((slab) => (
                   <tr key={slab.ratePercent}>
                     <td data-label="GST rate">{slab.ratePercent}%</td>
-                    <td style={{ textAlign: 'right' }} data-label="Taxable value">{money(slab.taxableValuePaise)}</td>
-                    <td style={{ textAlign: 'right' }} data-label="CGST">{money(slab.cgstPaise)}</td>
-                    <td style={{ textAlign: 'right' }} data-label="SGST">{money(slab.sgstPaise)}</td>
-                    <td style={{ textAlign: 'right' }} data-label="Total tax">{money(slab.totalTaxPaise)}</td>
-                    <td style={{ textAlign: 'right' }} data-label="Invoice value">{money(slab.grossPaise)}</td>
+                    <td className="col-num" data-label="Taxable value">{money(slab.taxableValuePaise)}</td>
+                    <td className="col-num" data-label="CGST">{money(slab.cgstPaise)}</td>
+                    <td className="col-num" data-label="SGST">{money(slab.sgstPaise)}</td>
+                    <td className="col-num" data-label="Total tax">{money(slab.totalTaxPaise)}</td>
+                    <td className="col-num" data-label="Invoice value">{money(slab.grossPaise)}</td>
                   </tr>
                 ))}
               </tbody>
               <tfoot>
                 <tr>
                   <th data-label="Total">Total ({report.totals.billCount} bills)</th>
-                  <th style={{ textAlign: 'right' }} data-label="Taxable value">{money(report.totals.taxableValuePaise)}</th>
-                  <th style={{ textAlign: 'right' }} data-label="CGST">{money(report.totals.cgstPaise)}</th>
-                  <th style={{ textAlign: 'right' }} data-label="SGST">{money(report.totals.sgstPaise)}</th>
-                  <th style={{ textAlign: 'right' }} data-label="Total tax">{money(report.totals.totalTaxPaise)}</th>
-                  <th style={{ textAlign: 'right' }} data-label="Invoice value">{money(report.totals.grossPaise)}</th>
+                  <th className="col-num" data-label="Taxable value">{money(report.totals.taxableValuePaise)}</th>
+                  <th className="col-num" data-label="CGST">{money(report.totals.cgstPaise)}</th>
+                  <th className="col-num" data-label="SGST">{money(report.totals.sgstPaise)}</th>
+                  <th className="col-num" data-label="Total tax">{money(report.totals.totalTaxPaise)}</th>
+                  <th className="col-num" data-label="Invoice value">{money(report.totals.grossPaise)}</th>
                 </tr>
               </tfoot>
             </table>

@@ -213,6 +213,9 @@ describe.skipIf(!dbConfigured)('reports vertical slice', () => {
     // A sale settled with one tender reports that tender, never SPLIT.
     const sale = data.recentSales[0];
     expect(sale.paymentMethod).toBe('CASH');
+    // Customer columns carry the bill's own snapshot; both keys always present (null = walk-in).
+    expect(sale).toHaveProperty('customerName');
+    expect(sale).toHaveProperty('customerPhone');
   });
 
   it('days selects the trend window and defaults to 14', async () => {

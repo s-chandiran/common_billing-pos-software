@@ -63,6 +63,10 @@ export interface CreateSaleRequest {
    *  `payments + storeCredit + this = total`. */
   loyaltyDiscountPaise?: Paise;
   customerId?: string | null;
+  /** Add-on bill: the completed sale this one adds items to. The repository verifies it
+   *  (same shop, COMPLETED, same shop-local day, same customer) under a row lock and links
+   *  the new sale to that sale's root. docs/domain/sale-add-on-bill.md. */
+  parentSaleId?: string | null;
   notes?: string | null;
   doctorName?: string | null;
   patientName?: string | null;
@@ -160,6 +164,8 @@ export interface SaleResult {
   loyaltyPointsRedeemed: number;
   loyaltyDiscountPaise: Paise;
   loyaltyPointsEarned: number;
+  /** Root sale this add-on bill is linked to; null for an ordinary sale. */
+  parentSaleId?: string | null;
   items: Array<{
     id: string;
     productId: string;

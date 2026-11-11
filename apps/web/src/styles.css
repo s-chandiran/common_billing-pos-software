@@ -1302,31 +1302,13 @@ textarea {
   justify-content: flex-end;
 }
 
-/* Desktop alignment: text left, money right, expand/S No/Actions centred.
-   Scoped so the <900px card layout (label/value rows) is untouched. */
+/* Desktop: column alignment comes from the shared col-num / col-center classes on
+   each cell (see "Grid column alignment" at the end of this file). Only the expand
+   toggle column is centred here, since it has no label. */
 @media (min-width: 901px) {
   .catalog-table > thead > tr > th:nth-child(1),
-  .catalog-table > tbody > tr > td:nth-child(1),
-  .catalog-table > thead > tr > th:nth-child(2),
-  .catalog-table > tbody > tr > td:nth-child(2),
-  .catalog-table > thead > tr > th:nth-child(15),
-  .catalog-table > tbody > tr > td:nth-child(15) {
+  .catalog-table > tbody > tr > td:nth-child(1) {
     text-align: center;
-  }
-  .catalog-table > tbody > tr > td:nth-child(15) .row-actions {
-    justify-content: center;
-  }
-  .catalog-table > thead > tr > th:nth-child(n+3):nth-child(-n+7),
-  .catalog-table > tbody > tr > td:nth-child(n+3):nth-child(-n+7) {
-    text-align: left;
-  }
-  .catalog-table > thead > tr > th:nth-child(8),
-  .catalog-table > tbody > tr > td:nth-child(8),
-  .catalog-table > thead > tr > th:nth-child(9),
-  .catalog-table > tbody > tr > td:nth-child(9),
-  .catalog-table > thead > tr > th:nth-child(14),
-  .catalog-table > tbody > tr > td:nth-child(14) {
-    text-align: right;
   }
   .catalog-table > thead > tr > th:nth-child(7),
   .catalog-table > tbody > tr > td:nth-child(7) {
@@ -1822,6 +1804,19 @@ button.icon-btn.done:active:not(:disabled) {
 .status {
   margin: 0;
   color: #0f766e;
+}
+
+/* Add-on bill banner on POS Checkout (docs/domain/sale-add-on-bill.md). */
+.pos-addon-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border: 1px solid var(--primary);
+  border-radius: 6px;
+  background: var(--primary-tint);
 }
 
 .pos-header {
@@ -4554,4 +4549,32 @@ select {
   font-size: 0.8rem;
   color: #b91c1c;
   font-weight: 600;
+}
+
+/* ---------------------------------------------------------------------------
+   Grid column alignment — one convention for every pharmacy-screen table:
+   text left (the default, no class), money and quantities right (`col-num`),
+   dates/times and action buttons centered (`col-center`). Put the class on the
+   <th> AND every <td> of the column so header and values line up.
+   Desktop widths only: below 900px the card layouts (`.table-card-mobile`,
+   `.sales-table`, `.admin-table`) own alignment (label left / value right).
+   --------------------------------------------------------------------------- */
+@media (min-width: 901px) {
+  table th.col-num,
+  table td.col-num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  table th.col-center,
+  table td.col-center {
+    text-align: center;
+  }
+
+  /* Action cells hold a row of icon buttons; center the row, not just inline text. */
+  table td.col-center > .row-actions,
+  table td.col-center > .table-actions {
+    justify-content: center;
+  }
 }

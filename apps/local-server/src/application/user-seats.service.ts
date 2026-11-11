@@ -160,6 +160,22 @@ export async function getTenantUserSeats(db: DbClient, tenantId: string): Promis
   return overviewForTenant(db, tenantId);
 }
 
+/**
+ * Names which unique key a failed `INSERT INTO users` hit. `users.email` is unique across every pharmacy
+ * (`uq_users_email`) and the username only within a shop (`uq_users_shop_username`), so they need different
+ * messages — reporting every duplicate as a taken username told people to change the wrong field.
+ * Returns null for any other error so unrelated failures are never relabelled.
+ */
+export function duplicateUserError(err: unknown): AppError | null {
+  if (isDuplicateKeyError(err, 'uq_users_email')) {
+    return AppError.conflict('This email address is already registered.');
+  }
+  if (isDuplicateKeyError(err, 'uq_users_shop_username')) {
+    return AppError.conflict('This username is already in use.');
+  }
+  return null;
+}
+
 export interface CreateShopUserInput {
   username: string;
   displayName: string;
@@ -210,10 +226,7 @@ export async function createShopUser(
         now,
       );
     } catch (err) {
-      if (isDuplicateKeyError(err)) {
-        throw AppError.conflict('Username already exists in this pharmacy shop');
-      }
-      throw err;
+      throw duplicateUserError(err) ?? err;
     }
 
     const role = await tx.get<{ name: string }>('SELECT name FROM roles WHERE id = ?', input.roleId);
@@ -299,6 +312,189 @@ export async function forceLogoutShopUser(
       metadata: { revokedSessions: live.length, at: now },
     });
     return { revokedSessions: live.length };
+  });
+  for (const id of revokedIds) forgetSessionTouch(id);
+  return result;
+}
+
+export interface UpdateShopUserInput {
+  displayName?: string | undefined;
+  username?: string | undefined;
+  /** `null` removes the email; `undefined` leaves it alone. */
+  email?: string | null | undefined;
+  roleId?: string | undefined;
+}
+
+interface LockedUser {
+  id: string;
+  username: string;
+  display_name: string;
+  email: string | null;
+  role_id: string;
+  is_active: number;
+}
+
+/** Locks a user of THIS shop and refuses the pharmacy admin account: editing or deactivating it here could
+ *  lock the whole pharmacy out, and `role-super-admin` is never handed out through these screens. */
+async function lockManagedUser(db: DbClient, shopId: string, userId: string): Promise<LockedUser> {
+  const user = await db.get<LockedUser>(
+    `SELECT id, username, display_name, email, role_id, is_active
+     FROM users WHERE id = ? AND shop_id = ? FOR UPDATE`,
+    userId,
+    shopId,
+  );
+  if (!user) throw AppError.notFound('User not found for this shop');
+  if (!ASSIGNABLE_SHOP_ROLE_IDS.has(user.role_id)) {
+    throw AppError.conflict('The pharmacy admin account cannot be changed from this screen.');
+  }
+  return user;
+}
+
+async function revokeUserSessions(db: DbClient, userId: string, now: string): Promise<string[]> {
+  const live = await db.all<{ id: string }>('SELECT id FROM sessions WHERE user_id = ? AND revoked_at IS NULL', userId);
+  await db.run('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL', now, userId);
+  return live.map((s) => s.id);
+}
+
+async function readUserView(db: DbClient, shopId: string, userId: string): Promise<ShopUserView> {
+  const row = await db.get<UserRow>(
+    `SELECT ${USER_COLUMNS} FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = ? AND u.shop_id = ?`,
+    userId,
+    shopId,
+  );
+  if (!row) throw AppError.notFound('User not found for this shop');
+  return toView(row);
+}
+
+/**
+ * Edits a staff user of the caller's own shop: display name, username, email, role (Cashier / Inventory
+ * Manager only). Changing the username, email or role also ends the user's live sessions, so the new login
+ * details and access apply immediately; a display-name change does not. The change and its audit row commit
+ * together. Taken usernames/emails are reported by `duplicateUserError`.
+ */
+export async function updateShopUser(
+  pool: Pool,
+  shopId: string,
+  actorUserId: string,
+  targetUserId: string,
+  input: UpdateShopUserInput,
+): Promise<{ user: ShopUserView; sessionsEnded: number }> {
+  if (input.roleId !== undefined && !ASSIGNABLE_SHOP_ROLE_IDS.has(input.roleId)) {
+    throw AppError.validation('Role not assignable via this endpoint');
+  }
+  if (actorUserId === targetUserId) {
+    throw AppError.conflict('You cannot edit your own account from this screen.');
+  }
+  const revokedIds: string[] = [];
+  const result = await runInTransaction(pool, async (db) => {
+    const current = await lockManagedUser(db, shopId, targetUserId);
+    const sets: string[] = [];
+    const values: unknown[] = [];
+    const changed: string[] = [];
+    let needsSignOut = false;
+
+    if (input.displayName !== undefined && input.displayName !== current.display_name) {
+      sets.push('display_name = ?');
+      values.push(input.displayName);
+      changed.push('displayName');
+    }
+    if (input.username !== undefined && input.username !== current.username) {
+      sets.push('username = ?');
+      values.push(input.username);
+      changed.push('username');
+      needsSignOut = true;
+    }
+    if (input.email !== undefined && (input.email ?? null) !== current.email) {
+      sets.push('email = ?');
+      values.push(input.email ?? null);
+      changed.push('email');
+      needsSignOut = true;
+    }
+    if (input.roleId !== undefined && input.roleId !== current.role_id) {
+      sets.push('role_id = ?');
+      values.push(input.roleId);
+      changed.push('role');
+      needsSignOut = true;
+    }
+
+    if (sets.length > 0) {
+      const now = new Date().toISOString();
+      try {
+        await db.run(
+          `UPDATE users SET ${sets.join(', ')}, updated_at = ? WHERE id = ? AND shop_id = ?`,
+          ...values,
+          now,
+          targetUserId,
+          shopId,
+        );
+      } catch (err) {
+        throw duplicateUserError(err) ?? err;
+      }
+      if (needsSignOut) revokedIds.push(...(await revokeUserSessions(db, targetUserId, now)));
+      await writeAuditLog(db, {
+        shopId,
+        userId: actorUserId,
+        action: 'USER_UPDATED',
+        entityType: 'user',
+        entityId: targetUserId,
+        // Field names only — never the new email/username/password values.
+        metadata: { fields: changed, sessionsEnded: revokedIds.length, at: now },
+      });
+    }
+    return { user: await readUserView(db, shopId, targetUserId), sessionsEnded: revokedIds.length };
+  });
+  for (const id of revokedIds) forgetSessionTouch(id);
+  return result;
+}
+
+/**
+ * Deactivates (active=false) or reactivates a staff user of the caller's own shop. Nothing is erased —
+ * bills, audit history and reports keep pointing at the user. Deactivating ends every live session and frees
+ * the seat; reactivating takes a seat again and is refused when none is free. Idempotent. The pharmacy admin
+ * and the caller themselves can never be deactivated here.
+ */
+export async function setShopUserActive(
+  pool: Pool,
+  shopId: string,
+  actorUserId: string,
+  targetUserId: string,
+  active: boolean,
+): Promise<{ user: ShopUserView; sessionsEnded: number }> {
+  if (actorUserId === targetUserId) {
+    throw AppError.conflict('You cannot deactivate your own account.');
+  }
+  const revokedIds: string[] = [];
+  const result = await runInTransaction(pool, async (db) => {
+    // Same lock order as createShopUser (tenant, then user) so a reactivate cannot race a create past the limit.
+    const tenantId = await tenantIdForShop(db, shopId);
+    const { extra } = await lockTenant(db, tenantId);
+    const current = await lockManagedUser(db, shopId, targetUserId);
+    const isActive = current.is_active === 1;
+
+    if (active !== isActive) {
+      const now = new Date().toISOString();
+      if (active) {
+        const total = (await includedUserSeats(db, tenantId)) + extra;
+        if ((await usedSeatCountForTenant(db, tenantId)) >= total) throw userSeatLimitError(total);
+      }
+      await db.run(
+        'UPDATE users SET is_active = ?, updated_at = ? WHERE id = ? AND shop_id = ?',
+        active ? 1 : 0,
+        now,
+        targetUserId,
+        shopId,
+      );
+      if (!active) revokedIds.push(...(await revokeUserSessions(db, targetUserId, now)));
+      await writeAuditLog(db, {
+        shopId,
+        userId: actorUserId,
+        action: active ? 'USER_REACTIVATED' : 'USER_DEACTIVATED',
+        entityType: 'user',
+        entityId: targetUserId,
+        metadata: { sessionsEnded: revokedIds.length, at: now },
+      });
+    }
+    return { user: await readUserView(db, shopId, targetUserId), sessionsEnded: revokedIds.length };
   });
   for (const id of revokedIds) forgetSessionTouch(id);
   return result;

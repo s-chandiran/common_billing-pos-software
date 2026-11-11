@@ -22,7 +22,9 @@ import {
 
 const sessionIdParamSchema = z.object({ id: z.string().min(1) });
 const tokenQuerySchema = z.object({ t: z.string().min(1) });
-const scanBodySchema = z.object({ code: z.string().trim().min(1).max(255) });
+// 512 to match productSearchSchema.barcode: a product-QR link is ~375 chars; recordScan compacts it
+// to <= 255 before it is stored.
+const scanBodySchema = z.object({ code: z.string().trim().min(1).max(512) });
 const eventsQuerySchema = z.object({ afterId: z.coerce.number().int().min(0).default(0) });
 
 /** Same "phone opens a QR" origin rule as qr.routes.ts's qrBaseUrl() — PUBLIC_BASE_URL

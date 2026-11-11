@@ -156,6 +156,38 @@ export interface TokenSigner {
    *  fakes that never expire a licence need not implement them. */
   signRenewalToken?(payload: RenewalTokenPayload): string;
   verifyRenewalToken?(token: string): RenewalTokenPayload | null;
+  /** Admin-login MFA challenge tokens: a third key, so neither verifyAccessToken() nor
+   *  verifyRenewalToken() can ever accept one. Optional for the same reason as above. */
+  signMfaToken?(payload: MfaTokenPayload): string;
+  verifyMfaToken?(token: string): MfaTokenPayload | null;
+}
+
+/** Identifies one admin-login second-factor challenge. `jti` is the challenge row's id. */
+export interface MfaTokenPayload {
+  sub: string;
+  tenantId: string;
+  jti: string;
+}
+
+/** Returned instead of a LoginResult when the password is right but the account must still
+ *  prove control of its email (vendor portal). No session row and no refresh token exist yet. */
+export interface AdminMfaRequiredResult {
+  mfaRequired: true;
+  mfaToken: string;
+  expiresInSeconds: number;
+  maskedEmail: string;
+}
+
+/** The second-factor policy for vendor-portal accounts. Implemented in the server package
+ *  (it needs the database and a mailer); domain-core only decides WHO is gated and WHEN. */
+export interface AdminMfaPolicy {
+  /** Emergency switch (ADMIN_OTP_DISABLED). When true the factor is skipped, and onBypassed()
+   *  must leave an audit trail. */
+  disabled: boolean;
+  /** Creates the challenge for `user` and returns the token. Throws when the account cannot
+   *  receive a code (no email), so no token is ever issued for it. */
+  startChallenge(user: AuthUser, tenant: { id: string; code: string }): Promise<AdminMfaRequiredResult>;
+  onBypassed?(user: AuthUser): Promise<void>;
 }
 
 /** What a renewal-only session can do is decided by the one route group that accepts it

@@ -3,6 +3,8 @@ import { DomainError } from '../errors/domain-error.js';
 import { evaluateLicense } from '../licensing/license-policy.js';
 import type {
   AccessTokenPayload,
+  AdminMfaPolicy,
+  AdminMfaRequiredResult,
   AuthUser,
   LicenseSummary,
   LoginResult,
@@ -25,6 +27,17 @@ export const RENEWAL_ONLY_TTL_SECONDS = 30 * 60;
 /** Permission that lets a pharmacy user request a renewal, and so the only one who is let in
  *  with a renewal-only session when the licence has expired. */
 export const SUBSCRIPTION_PERMISSION = 'subscription.manage';
+/** The literal permission that opens /v1/admin/* (see authorizeExact). */
+export const ADMIN_PORTAL_PERMISSION = 'tenant.manage';
+
+/** Who must pass the email second factor: anyone who can reach the vendor portal. Fail-secure on
+ *  purpose — the SYSTEM tenant OR the literal `tenant.manage` permission, so an account that holds
+ *  the permission in some other tenant is gated too rather than slipping past. The `'*'` wildcard
+ *  is deliberately NOT counted (a pharmacy SUPER_ADMIN is not a vendor operator; authorizeExact()
+ *  ignores `'*'` for the same reason). */
+export function isAdminMfaGated(user: Pick<AuthUser, 'permissions'>, tenant: Pick<TenantRecord, 'isSystemTenant'>): boolean {
+  return tenant.isSystemTenant || user.permissions.includes(ADMIN_PORTAL_PERMISSION);
+}
 
 type ResolvedTenant = TenantRecord & {
   licenseWarning?: { daysRemaining: number; message: string };
@@ -48,6 +61,9 @@ export interface AuthServiceDeps {
    *  config. When true, resolveActiveTenant() skips evaluateLicense() entirely, the same
    *  way it already does for the SYSTEM tenant. */
   licenseEnforcementDisabled?: boolean;
+  /** Second factor for vendor-portal accounts. When a gated account logs in and this is absent,
+   *  login FAILS CLOSED rather than issuing a password-only session. */
+  adminMfa?: AdminMfaPolicy;
 }
 
 interface LoginInput {
@@ -79,9 +95,13 @@ export class AuthService {
       deps.generateRefreshToken ?? (() => randomBytes(REFRESH_TOKEN_BYTES).toString('hex'));
   }
 
-  login(input: LoginInput & { allowRenewalOnly: true }): Promise<LoginResult | RenewalOnlyLoginResult>;
+  login(
+    input: LoginInput & { allowRenewalOnly: true },
+  ): Promise<LoginResult | RenewalOnlyLoginResult | AdminMfaRequiredResult>;
   login(input: LoginInput): Promise<LoginResult>;
-  async login(input: LoginInput & { allowRenewalOnly?: boolean }): Promise<LoginResult | RenewalOnlyLoginResult> {
+  async login(
+    input: LoginInput & { allowRenewalOnly?: boolean },
+  ): Promise<LoginResult | RenewalOnlyLoginResult | AdminMfaRequiredResult> {
     const invalidMessage = 'Invalid pharmacy code, username, or password';
     const tenant = await this.resolveActiveTenant(input.tenantCode, {
       byId: false,
@@ -101,18 +121,28 @@ export class AuthService {
       throw new DomainError('UNAUTHORIZED', invalidMessage);
     }
 
-    return this.finishLogin(user, tenant, input.password, input.verifyPassword, invalidMessage, input.burnPasswordCheck);
+    return this.finishLogin(
+      user,
+      tenant,
+      input.password,
+      input.verifyPassword,
+      invalidMessage,
+      input.burnPasswordCheck,
+      input.allowRenewalOnly === true,
+    );
   }
 
   /** Email-first login for self-signed-up pharmacy owners: `users.email` is globally
    *  unique (migration 027), so the matched row's own shop/tenant resolves the pharmacy
    *  instead of a separately-typed Pharmacy Code. `input.email` must already be
    *  normalized (trimmed/lowercased) by the caller, matching how it was stored at signup. */
-  loginWithEmail(input: EmailLoginInput & { allowRenewalOnly: true }): Promise<LoginResult | RenewalOnlyLoginResult>;
+  loginWithEmail(
+    input: EmailLoginInput & { allowRenewalOnly: true },
+  ): Promise<LoginResult | RenewalOnlyLoginResult | AdminMfaRequiredResult>;
   loginWithEmail(input: EmailLoginInput): Promise<LoginResult>;
   async loginWithEmail(
     input: EmailLoginInput & { allowRenewalOnly?: boolean },
-  ): Promise<LoginResult | RenewalOnlyLoginResult> {
+  ): Promise<LoginResult | RenewalOnlyLoginResult | AdminMfaRequiredResult> {
     const invalidMessage = 'Invalid email or password';
     const user = await this.deps.userRepo.findByEmailGlobal(input.email);
     if (!user || !user.isActive) {
@@ -132,7 +162,15 @@ export class AuthService {
       },
     );
 
-    return this.finishLogin(user, tenant, input.password, input.verifyPassword, invalidMessage, input.burnPasswordCheck);
+    return this.finishLogin(
+      user,
+      tenant,
+      input.password,
+      input.verifyPassword,
+      invalidMessage,
+      input.burnPasswordCheck,
+      input.allowRenewalOnly === true,
+    );
   }
 
   /** Shared tail of login()/loginWithEmail(): real password verification, terminal lookup,
@@ -145,7 +183,8 @@ export class AuthService {
     verifyPassword: (password: string, hash: string) => Promise<boolean>,
     invalidMessage: string,
     burnPasswordCheck?: (password: string) => Promise<void>,
-  ): Promise<LoginResult | RenewalOnlyLoginResult> {
+    allowMfaChallenge = false,
+  ): Promise<LoginResult | RenewalOnlyLoginResult | AdminMfaRequiredResult> {
     const passwordHash = await this.deps.userRepo.getPasswordHash(user.id);
     if (!passwordHash) {
       await burnPasswordCheck?.(password);
@@ -164,14 +203,47 @@ export class AuthService {
       return this.issueRenewalOnly(user, tenant);
     }
 
-    // Terminal identity is derived from the user's own shop. Taking it from
-    // the caller (or a shared constant) stamps every tenant's sales with the
-    // one terminal that constant happens to name.
-    const terminal = await this.deps.terminalRepo.findDefaultTerminalForShop(user.shopId);
+    // Second factor for vendor-portal accounts. The password alone must never yield a session:
+    // the challenge result carries no session row and no refresh token, and the only way on is
+    // completeAdminMfaLogin() after the emailed code is verified.
+    if (isAdminMfaGated(user, tenant)) {
+      const mfa = this.deps.adminMfa;
+      if (!mfa) {
+        // Fail closed: a deployment that forgot to wire the policy must not silently
+        // downgrade the vendor portal to password-only.
+        throw new DomainError('FORBIDDEN', 'Vendor portal sign-in is not available on this server.');
+      }
+      if (mfa.disabled) {
+        await mfa.onBypassed?.(user);
+      } else {
+        if (!allowMfaChallenge) {
+          throw new DomainError('FORBIDDEN', 'This account requires a second sign-in step.');
+        }
+        return mfa.startChallenge(user, { id: tenant.id, code: tenant.tenantCode });
+      }
+    }
 
-    // One account, one active login (enforced inside createSessionForUser). The vendor
-    // (SYSTEM) tenant is exempt: vendor operators share one portal login.
+    return this.openSession(user, tenant);
+  }
+
+  /** Terminal identity is derived from the user's own shop. Taking it from the caller (or a
+   *  shared constant) stamps every tenant's sales with the one terminal that constant happens
+   *  to name. One account, one active login (enforced inside createSessionForUser); the vendor
+   *  (SYSTEM) tenant is exempt: vendor operators share one portal login. */
+  private async openSession(user: AuthUser, tenant: ResolvedTenant): Promise<LoginResult> {
+    const terminal = await this.deps.terminalRepo.findDefaultTerminalForShop(user.shopId);
     return this.createSessionForUser(user, tenant, terminal, !tenant.isSystemTenant);
+  }
+
+  /** Final step of the vendor-portal login. MUST only be called after the emailed code for
+   *  `userId` has been verified and consumed (admin-otp.service.ts); it re-reads the user and
+   *  tenant so a deactivated account or disabled tenant is refused even with a valid code. */
+  async completeAdminMfaLogin(userId: string): Promise<LoginResult> {
+    const user = await this.deps.userRepo.findById(userId);
+    if (!user || !user.isActive) throw new DomainError('UNAUTHORIZED', 'Sign-in failed. Please start again.');
+    const tenant = await this.resolveActiveTenant(user.tenantId, { byId: true });
+    if (!isAdminMfaGated(user, tenant)) throw new DomainError('UNAUTHORIZED', 'Sign-in failed. Please start again.');
+    return this.openSession(user, tenant);
   }
 
   async refresh(refreshToken: string): Promise<RefreshResult> {

@@ -275,6 +275,18 @@ describe.skipIf(!hasDb)('tenant isolation', () => {
       expect(res.statusCode).toBe(404);
     });
 
+    it('add an add-on bill to an A sale from B till', async () => {
+      const res = await inject('POST', '/v1/sales', b, {
+        clientTransactionId: randomUUID(),
+        parentSaleId: a.saleId,
+        items: [{ productId: b.productId, quantity: 1 }],
+        payments: [{ method: 'CASH', amountPaise: 1000 }],
+      });
+      expect(res.statusCode).toBe(404);
+      const own = await inject('GET', `/v1/sales/${a.saleId}`, a);
+      expect(own.json().data.addOns).toEqual([]);
+    });
+
     it('reset A user password and revoke A terminal', async () => {
       const reset = await inject('POST', `/v1/users/${a.userId}/reset-password`, b, { newPassword: 'hijacked-pw-12345' });
       expect(reset.statusCode).toBe(404);

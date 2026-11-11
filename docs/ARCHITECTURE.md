@@ -494,6 +494,18 @@ gitignored (see `.env.example`). `apps/local-server/.env` is a separate file, us
 | `HOST` | `127.0.0.1` (single machine) or `0.0.0.0` (LAN server) | Defaults to `0.0.0.0` — LAN-reachable |
 | `LOG_LEVEL` | `info` | Defaults to `info` |
 
+### Vendor portal second factor — go-live and recovery
+
+The vendor portal (`/admin.html`, `/v1/admin/*`) needs the password **and** a 6-digit code emailed to the account's `users.email` (migration `068`; flow in `docs/API.md` § Auth). Before relying on it:
+
+1. **Set an email on every vendor account** (the seeded `vendor-admin` has none, and an account without one cannot sign in): `npm run set:vendor-email -- <username> <email>` (dry run), then `--apply` after confirming the mailbox owner. No API or UI edits a vendor user's email, on purpose.
+2. **Mail must actually deliver:** `NOTIFY_MODE=live`, the email channel enabled + live in the vendor portal's Notifications page, SMTP saved. A closed gate or SMTP failure means **no code and no login** (production never logs the code).
+3. **Emergency recovery** if mail is down and nobody can sign in: set `ADMIN_OTP_DISABLED=true` **and** `ADMIN_OTP_DISABLED_REASON=<why>` in the API environment and redeploy (boot refuses the flag without a reason). While it is set every boot logs a `CRITICAL` line and every vendor login writes an `ADMIN_MFA_BYPASSED` audit row. Fix mail, then **remove both variables and redeploy**. It is not exposed in any UI.
+4. **Go-live checklist:** `ADMIN_OTP_DISABLED` is unset in production; `vendor123` has been rotated (separate, mandatory — this factor does not replace it).
+5. **Revoke existing vendor sessions when this ships.** Sessions and refresh tokens issued before the factor existed stay valid for up to 7 days and `refresh()` has no MFA check, so a refresh token stolen earlier would keep working. Run once at deploy: `UPDATE sessions SET revoked_at = <now ISO> WHERE revoked_at IS NULL AND user_id IN (SELECT u.id FROM users u JOIN shops s ON s.id = u.shop_id JOIN tenants t ON t.id = s.tenant_id WHERE t.is_system_tenant = 1)`.
+6. Dev code logging needs the explicit opt-in `ADMIN_OTP_LOG_CODES=true` (and is ignored when `NODE_ENV=production`). Never set it on a deployed host: with mail down it would write the plaintext code to the log.
+7. Known limit: someone holding only the vendor password can exhaust the 5-codes-per-hour send cap and keep the real administrator from receiving a code (and mail them codes). This is the accepted cost of the guess brake; alert on `ADMIN_OTP_SENT` volume. The per-IP rate limits and `LoginFailureLimiter` are per process; the per-user code limits are database-backed and hold across instances.
+
 ### Seeded accounts: fresh vs. existing deployment
 
 The seed creates two built-in accounts — `admin` (the default pharmacy's SUPER_ADMIN) and

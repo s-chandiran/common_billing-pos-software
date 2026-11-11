@@ -1,5 +1,6 @@
 import { generateEan13, validatePaise } from '@retail-pos/shared-utils';
 import { DomainError } from '../errors/domain-error.js';
+import { parseProductQrUrl } from './product-qr-url.js';
 import type {
   CatalogRepository,
   Category,
@@ -114,6 +115,13 @@ export class CatalogService {
     const limit = query.limit ?? 50;
 
     if (query.barcode) {
+      // Our own printed product QR encodes a URL; resolve it by product id (shop-scoped).
+      const qrProductId = parseProductQrUrl(query.barcode);
+      if (qrProductId) {
+        const product = await this.deps.catalogRepo.findProduct(shopId, qrProductId);
+        // findProduct also returns deactivated products; a barcode scan never does, so neither may a QR.
+        return { products: product?.isActive ? [product] : [], matchMode: 'BARCODE' };
+      }
       const products = await this.deps.catalogRepo.searchProducts(shopId, {
         barcode: query.barcode,
         limit,

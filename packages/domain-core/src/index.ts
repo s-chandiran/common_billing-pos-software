@@ -1,9 +1,19 @@
 export type { RepositoryPort, UnitOfWork } from './ports/unit-of-work.js';
 export { DomainError } from './errors/domain-error.js';
-export { AuthService, hasPermission, normalizeTenantCode } from './auth/auth.service.js';
+export {
+  ADMIN_PORTAL_PERMISSION,
+  AuthService,
+  hasPermission,
+  isAdminMfaGated,
+  normalizeTenantCode,
+} from './auth/auth.service.js';
 export { CatalogService } from './catalog/catalog.service.js';
+export { compactProductQrCode, parseProductQrUrl } from './catalog/product-qr-url.js';
 export type {
   AccessTokenPayload,
+  AdminMfaPolicy,
+  AdminMfaRequiredResult,
+  MfaTokenPayload,
   AuthUnitOfWork,
   AuthUser,
   CreatePasswordResetTokenInput,

@@ -139,6 +139,10 @@ Each row for a `COMPLETED` bill gets two extra action buttons, each gated on its
 and a "Partially returned" note next to the status line when `hasReturns` is true on a still-
 `COMPLETED` bill.
 
+## Add-on bills
+
+An add-on bill row shows "Add-on to INV-…" under its invoice number (`parentInvoiceNumber`). The bill detail modal (`SaleDetailModal`, shared with Dashboard Recent Sales, Customers → History and POS Find invoice) shows the parent link or the list of add-on bills, and a **+ Add items** button when `addOnEligible` (server-computed: `COMPLETED` and created today, shop-local) and the user holds `sales.create`. Clicking it dispatches `pos:start-add-on` (`lib/add-on-bill.ts`); `App.tsx` switches to POS Checkout. Nothing on this screen edits the original bill. See `docs/domain/sale-add-on-bill.md`.
+
 ## Known gaps
 
 - **A reprinted VOID/CANCELLED bill carries no "cancelled" marking** on the receipt or PDF.

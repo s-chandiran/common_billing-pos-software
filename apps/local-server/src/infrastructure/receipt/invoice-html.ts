@@ -94,6 +94,9 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
 
   const metaRows = [
     `<tr class="patientdetails">${cell('Bill No.', bill.invoiceNumber)}${cell('Order Date', formatDateTime(bill.createdAt))}</tr>`,
+    ...(bill.parentInvoiceNumber
+      ? [`<tr class="patientdetails"><th>Add-on to Bill</th><td colspan="3">${esc(bill.parentInvoiceNumber)}</td></tr>`]
+      : []),
     ...(showPatientBlock
       ? [
           `<tr class="patientdetails">${cell('Patient Name', patient.name ?? '-')}${cell('Patient Contact Number', patient.phone ?? '-')}</tr>`,

@@ -172,6 +172,9 @@ export function AppShell({ view, onNavigate, onLogout, shopName, children }: App
   // receipt routes. It used to reuse `reports.view`, which hid the screen from
   // a CASHIER even though the API would have served them their own bills.
   const canViewSales = userHasPermission('sales.view');
+  // POS Checkout is hidden for accounts that cannot sell (e.g. INVENTORY_MANAGER),
+  // matching the server's `sales.create` gate on POST /v1/sales.
+  const canSell = userHasPermission('sales.create');
   const brandName = shopName?.trim() || FALLBACK_BRAND;
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [openMenu, setOpenMenu] = useState<string | null>(null);
@@ -323,7 +326,7 @@ export function AppShell({ view, onNavigate, onLogout, shopName, children }: App
       {mobileNavOpen ? (
         <nav className="mobile-menu">
           {canViewReports ? navBtn('dashboard', <IconGrid />, 'Dashboard') : null}
-          {navBtn('pos', <IconPOS />, 'POS Checkout')}
+          {canSell ? navBtn('pos', <IconPOS />, 'POS Checkout') : null}
           {canViewSales ? navBtn('sales', <IconReceipt />, 'Sales') : null}
           {canViewReports ? navBtn('gst-summary', <IconReceipt />, 'GST Summary') : null}
           {canViewInventory ? navBtn('inventory', <IconBox />, 'Inventory') : null}
@@ -354,7 +357,7 @@ export function AppShell({ view, onNavigate, onLogout, shopName, children }: App
 
         <nav className="app-topnav-nav" ref={topNavRef}>
           {canViewReports ? topNavBtn('dashboard', <IconGrid />, 'Dashboard') : null}
-          {topNavBtn('pos', <IconPOS />, 'POS Checkout')}
+          {canSell ? topNavBtn('pos', <IconPOS />, 'POS Checkout') : null}
           {topNavMenu('sales', 'Sales', <IconReceipt />, [
             { view: 'sales', icon: <IconReceipt />, label: 'Sales', visible: canViewSales },
             { view: 'gst-summary', icon: <IconReceipt />, label: 'GST Summary', visible: canViewReports },

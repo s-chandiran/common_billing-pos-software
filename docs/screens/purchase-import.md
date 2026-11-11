@@ -30,7 +30,13 @@ rule for CSV/Excel are in `docs/BUSINESS_RULES.md` § Purchase Invoice Import �
 `POST /v1/purchases/import/upload` (multipart, field `file`) → `uploadPurchaseInvoice()`
 ([pos-api.ts](../../apps/web/src/api/pos-api.ts)).
 
-Returns a `PurchaseInvoiceView` (`invoice`, `items`, `matchSummary`). The page keeps that view
+For a PDF, `readInvoiceQr()` (`lib/invoice-qr.ts`, lazy-loads `pdfjs-dist` + zxing, 8 s cap, never throws)
+first looks for a GST e-invoice QR on pages 1–2 and sends its text as an extra `qr` field; no QR or any
+failure uploads the file alone. Review then shows an "Invoice QR read (unverified)" note and any
+mismatches as warnings. Gaps: scanned/photo PDFs with an image-only QR may not decode; QR is not read from
+CSV/Excel; no QR-from-image picker.
+
+Returns a `PurchaseInvoiceView` (`invoice`, `items`, `matchSummary`, `qrRead`). The page keeps that view
 and the original `File` in memory and opens Review import. Nothing is written to the database
 or to `PURCHASE_INVOICE_DIR`.
 

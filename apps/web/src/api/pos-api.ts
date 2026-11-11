@@ -209,6 +209,9 @@ export interface DashboardRecentSale {
   invoiceNumber: string;
   totalPaise: number;
   createdAt: string;
+  /** The bill's patient name / phone snapshot; null for a walk-in. */
+  customerName: string | null;
+  customerPhone: string | null;
   /** `'SPLIT'` for a bill settled with mixed tenders, `null` when unpaid. */
   paymentMethod: string | null;
 }
@@ -466,6 +469,8 @@ export function createSale(
     storeCreditAppliedPaise?: number;
     /** Points to redeem; the server derives the rupee value. Requires customerId. */
     loyaltyPointsRedeemed?: number;
+    /** Add-on bill: the completed bill this sale adds items to (docs/domain/sale-add-on-bill.md). */
+    parentSaleId?: string;
     doctorName?: string;
     customerId?: string;
     patientName?: string;
@@ -837,6 +842,10 @@ export interface SaleDetail {
   /** Null for a walk-in sale. Store credit as a refund method is only offered when set. */
   customerId: string | null;
   patientName: string | null;
+  /** Returned by findSaleWithItems; used to pre-fill an add-on bill's customer. */
+  patientPhone: string | null;
+  patientAge: number | null;
+  patientAddress: string | null;
   doctorName: string | null;
   items: Array<{
     saleItemId: string;
@@ -859,6 +868,13 @@ export interface SaleDetail {
   /** True once any line on this sale has a return. Gates the Void button — void is refused
    *  server-side once this is true (see the voidSaleAtomic guard). */
   hasReturns: boolean;
+  /** Root bill this one is an add-on to; null for an ordinary bill. */
+  parentSale: { id: string; invoiceNumber: string } | null;
+  /** Add-on bills linked to this one (only a root bill has any). */
+  addOns: Array<{ id: string; invoiceNumber: string; totalPaise: number; status: string; createdAt: string }>;
+  /** Server-computed: COMPLETED and created on today's shop-local day. Gates "+ Add items";
+   *  the sale transaction re-checks it. */
+  addOnEligible: boolean;
 }
 
 export function getSale(token: string, saleId: string) {
@@ -1057,6 +1073,8 @@ export interface SaleListItem {
   doctorName: string | null;
   itemCount: number;
   paymentMethods: string[];
+  /** Root bill's invoice number when this row is an add-on bill. */
+  parentInvoiceNumber: string | null;
 }
 
 export interface SaleListResult {
@@ -1295,6 +1313,8 @@ export interface PurchaseInvoiceItemView {
 }
 
 export interface PurchaseInvoiceView {
+  /** True when a GST e-invoice QR was read and merged (unverified; differences are in validationWarnings). */
+  qrRead?: boolean;
   invoice: {
     id: string;
     billNo: string;
@@ -1371,8 +1391,15 @@ export interface PurchaseInvoiceListResult {
   total: number;
 }
 
-export function uploadPurchaseInvoice(token: string, file: File) {
-  return apiUpload<PurchaseInvoiceView>('/v1/purchases/import/upload', token, file);
+/** `qrText` is the raw invoice QR the browser decoded (advisory — see lib/invoice-qr.ts). */
+export function uploadPurchaseInvoice(token: string, file: File, qrText?: string | null) {
+  return apiUpload<PurchaseInvoiceView>(
+    '/v1/purchases/import/upload',
+    token,
+    file,
+    'file',
+    qrText ? { qr: qrText } : undefined,
+  );
 }
 
 export type PurchaseSampleFormat = 'pdf' | 'csv' | 'xlsx';
@@ -1731,6 +1758,34 @@ export function createUser(
 }
 
 /** Ends every live session of a user in the caller's shop — recovery for 409 ALREADY_LOGGED_IN. */
+export interface UserChangeResult {
+  user: ShopUser;
+  /** Live sessions that were ended by the change (username/email/role edits and deactivation). */
+  sessionsEnded: number;
+}
+
+/** Edit a staff user. Only the fields present are changed; `email: null` removes the email. */
+export function updateUser(
+  token: string,
+  userId: string,
+  input: { displayName?: string; username?: string; email?: string | null; roleId?: string },
+) {
+  return apiRequest<UserChangeResult>(`/v1/users/${userId}`, {
+    method: 'PATCH',
+    token,
+    body: JSON.stringify(input),
+  });
+}
+
+/** "Delete": the user keeps their history but can no longer sign in, and their seat is freed. */
+export function deactivateUser(token: string, userId: string) {
+  return apiRequest<UserChangeResult>(`/v1/users/${userId}/deactivate`, { method: 'POST', token });
+}
+
+export function reactivateUser(token: string, userId: string) {
+  return apiRequest<UserChangeResult>(`/v1/users/${userId}/reactivate`, { method: 'POST', token });
+}
+
 export function forceLogoutUser(token: string, userId: string) {
   return apiRequest<{ revokedSessions: number }>(`/v1/users/${userId}/force-logout`, {
     method: 'POST',

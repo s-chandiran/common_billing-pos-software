@@ -41,6 +41,9 @@ export interface InvoicePdfPatient {
 export interface InvoicePdfBill {
   invoiceNumber: string;
   createdAt: string;
+  /** Root bill this one is an add-on to (docs/domain/sale-add-on-bill.md, BR-AO-011).
+   *  All three renderers print it as one "Add-on to Bill" line when present. */
+  parentInvoiceNumber?: string | null;
 }
 
 export interface InvoicePdfItem {
@@ -203,6 +206,16 @@ function buildMetaGrid(bill: InvoicePdfBill, patient: InvoicePdfPatient, totals:
 
   const rows = [
     [...cell('Bill No.', bill.invoiceNumber), ...cell('Order Date', formatDateTime(bill.createdAt))],
+    ...(bill.parentInvoiceNumber
+      ? [
+          [
+            { text: 'Add-on to Bill', style: 'metaLabel' },
+            { text: bill.parentInvoiceNumber, style: 'metaValue', colSpan: 3 },
+            {},
+            {},
+          ],
+        ]
+      : []),
     ...(showPatientBlock
       ? [
           [...cell('Patient Name', patient.name ?? '-'), ...cell('Patient Contact Number', patient.phone ?? '-')],

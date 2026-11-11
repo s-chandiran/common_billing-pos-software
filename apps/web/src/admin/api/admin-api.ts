@@ -28,10 +28,40 @@ export interface LicensePlan {
   renewable: boolean;
 }
 
+/** Returned instead of a LoginResult when the password is right but the emailed code is still
+ *  needed. The server never issues an access token in this state. */
+export interface AdminMfaRequired {
+  mfaRequired: true;
+  mfaToken: string;
+  expiresInSeconds: number;
+  maskedEmail: string;
+}
+
+export function isMfaRequired(result: LoginResult | AdminMfaRequired): result is AdminMfaRequired {
+  return 'mfaRequired' in result && result.mfaRequired === true;
+}
+
 export function adminLogin(tenantCode: string, username: string, password: string) {
-  return apiRequest<LoginResult>('/v1/auth/login', {
+  return apiRequest<LoginResult | AdminMfaRequired>('/v1/auth/login', {
     method: 'POST',
     body: JSON.stringify(tenantCode ? { tenantCode, username, password } : { username, password }),
+  });
+}
+
+/** Emails (or re-emails) the sign-in code. The challenge token goes in the Authorization header. */
+export function sendAdminOtp(mfaToken: string) {
+  return apiRequest<{ maskedEmail: string; resendAfterSeconds: number }>('/v1/auth/admin-otp/send', {
+    method: 'POST',
+    token: mfaToken,
+    body: JSON.stringify({}),
+  });
+}
+
+export function verifyAdminOtp(mfaToken: string, code: string) {
+  return apiRequest<LoginResult>('/v1/auth/admin-otp/verify', {
+    method: 'POST',
+    token: mfaToken,
+    body: JSON.stringify({ code }),
   });
 }
 

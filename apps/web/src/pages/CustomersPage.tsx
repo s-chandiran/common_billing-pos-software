@@ -257,11 +257,11 @@ export function CustomersPage() {
                   <th className="customer-phone">Phone</th>
                   {showGender ? <th className="customer-gender">Gender</th> : null}
                   {showEmail ? <th className="customer-email">Email</th> : null}
-                  {showAge ? <th className="customer-age">Age</th> : null}
+                  {showAge ? <th className="customer-age col-num">Age</th> : null}
                   {showAddress ? <th className="customer-address">Address</th> : null}
-                  {showLoyalty ? <th className="customer-loyalty-earned">Earned points</th> : null}
-                  {showLoyalty ? <th className="customer-loyalty-balance">Balance points</th> : null}
-                  {showActions ? <th className="customer-actions">Actions</th> : null}
+                  {showLoyalty ? <th className="customer-loyalty-earned col-num">Earned points</th> : null}
+                  {showLoyalty ? <th className="customer-loyalty-balance col-num">Balance points</th> : null}
+                  {showActions ? <th className="customer-actions col-center">Actions</th> : null}
                 </tr>
               </thead>
               <tbody>
@@ -294,7 +294,7 @@ export function CustomersPage() {
                     ) : null}
                     {showAge ? (
                       <td
-                        className={customer.age != null ? 'customer-age' : 'customer-age customer-blank'}
+                        className={customer.age != null ? 'customer-age col-num' : 'customer-age col-num customer-blank'}
                         data-label="Age"
                       >
                         {customer.age ?? '—'}
@@ -309,17 +309,17 @@ export function CustomersPage() {
                       </td>
                     ) : null}
                     {showLoyalty ? (
-                      <td className="customer-loyalty-earned" data-label="Earned points">
+                      <td className="customer-loyalty-earned col-num" data-label="Earned points">
                         {customer.loyaltyEarnedNet}
                       </td>
                     ) : null}
                     {showLoyalty ? (
-                      <td className="customer-loyalty-balance" data-label="Balance points">
+                      <td className="customer-loyalty-balance col-num" data-label="Balance points">
                         {customer.loyaltyPoints}
                       </td>
                     ) : null}
                     {showActions ? (
-                      <td className="customer-actions" data-label="Actions">
+                      <td className="customer-actions col-center" data-label="Actions">
                         <div className="row-actions">
                           {canViewHistory ? (
                             <TooltipButton
