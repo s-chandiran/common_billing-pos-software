@@ -1,7 +1,12 @@
 import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { AuthService, normalizeTenantCode } from '@retail-pos/domain-core';
+import {
+  AuthService,
+  normalizeTenantCode,
+  type AdminMfaPolicy,
+  type MfaTokenPayload,
+} from '@retail-pos/domain-core';
 import {
   checkSignupAvailabilitySchema,
   emailLoginSchema,
@@ -47,7 +52,14 @@ import {
   sendForgotCode,
 } from '../application/password-reset.service.js';
 import { buildSignupNotifier } from '../application/platform-notification-settings.service.js';
-import type { ServerConfig } from '../config/index.js';
+import {
+  createAdminMfaPolicy,
+  sendAdminOtp,
+  verifyAdminOtp,
+  type AdminOtpContext,
+} from '../application/admin-otp.service.js';
+import { createRenewalMailer } from '../infrastructure/notifications/renewal-mailer.js';
+import type { NodeEnv, ServerConfig } from '../config/index.js';
 import { AppError } from '../shared/errors/app-error.js';
 import { LoginFailureLimiter, safeLogField } from '../shared/security/login-failure-limiter.js';
 import {
@@ -99,6 +111,7 @@ export function createAuthService(
   db: DatabaseConnection,
   jwtSecret: string,
   licenseEnforcementDisabled = false,
+  adminMfa?: AdminMfaPolicy,
 ): AuthService {
   const userRepo = new SqliteUserRepository(db.db);
   const sessionRepo = new SqliteSessionRepository(db.db, db.pool);
@@ -114,7 +127,17 @@ export function createAuthService(
     tokenSigner,
     hashRefreshToken,
     licenseEnforcementDisabled,
+    ...(adminMfa ? { adminMfa } : {}),
   });
+}
+
+export interface AdminMfaRouteOptions {
+  /** ADMIN_OTP_DISABLED — emergency bypass. Default false: the factor is enforced. */
+  disabled: boolean;
+  disabledReason: string | null;
+  nodeEnv: NodeEnv;
+  /** Development convenience: log an undeliverable code. Default false (explicit opt-in). */
+  logCodes?: boolean;
 }
 
 export async function registerAuthRoutes(
@@ -128,12 +151,33 @@ export async function registerAuthRoutes(
     platformWhatsapp: null,
     signupVerifyPhone: false,
   },
+  adminMfaOptions: AdminMfaRouteOptions = { disabled: false, disabledReason: null, nodeEnv: 'development' },
 ): Promise<void> {
-  const authService = createAuthService(db, jwtSecret, licenseEnforcementDisabled);
+  const tokenSigner = createTokenSigner(jwtSecret);
+  // Logging an undeliverable code is an explicit dev opt-in (ADMIN_OTP_LOG_CODES) and is never
+  // honoured in production — NODE_ENV defaults to 'development', so it cannot be the only guard.
+  const adminOtpCtx: AdminOtpContext = {
+    pool: db.pool,
+    db: db.db,
+    mailer: createRenewalMailer(db.db, platform, app.log),
+    log: app.log,
+    logCodes: adminMfaOptions.logCodes === true && adminMfaOptions.nodeEnv !== 'production',
+    jwtSecret,
+  };
+  const authService = createAuthService(
+    db,
+    jwtSecret,
+    licenseEnforcementDisabled,
+    createAdminMfaPolicy({
+      ...adminOtpCtx,
+      tokenSigner,
+      disabled: adminMfaOptions.disabled,
+      disabledReason: adminMfaOptions.disabledReason,
+    }),
+  );
   // Same construction path as the vendor-admin test route, so a test exercises the real gate.
   const signupNotifier = buildSignupNotifier(db.db, platform, app.log);
   const verifyOptions = { verifyPhone: platform.signupVerifyPhone };
-  const tokenSigner = createTokenSigner(jwtSecret);
   const authenticate = createAuthenticateMiddleware(
     (token) => tokenSigner.verifyAccessToken(token),
     (sessionId) => isSessionRevoked(db.db, sessionId),
@@ -196,6 +240,10 @@ export async function registerAuthRoutes(
         reply.status(200).send({ success: true, data: result, requestId: request.id });
         return;
       }
+      if ('mfaRequired' in result) {
+        reply.status(200).send({ success: true, data: result, requestId: request.id });
+        return;
+      }
 
       await writeAuditLog(db.db, {
         shopId: result.shop.id,
@@ -253,6 +301,10 @@ export async function registerAuthRoutes(
 
     if ('renewalOnly' in result) {
       await auditRenewalOnlyLogin(result);
+      reply.status(200).send({ success: true, data: result, requestId: request.id });
+      return;
+    }
+    if ('mfaRequired' in result) {
       reply.status(200).send({ success: true, data: result, requestId: request.id });
       return;
     }
@@ -454,6 +506,42 @@ export async function registerAuthRoutes(
         data: result,
         requestId: request.id,
       });
+    },
+  );
+
+  // --- Vendor-portal second factor -------------------------------------------------------------
+  // The only routes that accept the MFA challenge token (a third signing key: it fails signature
+  // verification everywhere else, including /refresh, /logout and every authenticate() route).
+  // The token travels in the Authorization header, never in a URL or log field. The user id used
+  // for every per-user limit comes from the VERIFIED token, never from the body.
+  function requireMfaToken(request: FastifyRequest): MfaTokenPayload {
+    const header = request.headers.authorization;
+    const raw = header?.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    const payload = raw ? tokenSigner.verifyMfaToken?.(raw) : null;
+    if (!payload) throw new AppError('UNAUTHORIZED', 'This sign-in has expired. Please sign in again.', 401);
+    return payload;
+  }
+
+  app.post(
+    '/v1/auth/admin-otp/send',
+    { config: { rateLimit: codeRouteRateLimit(10) } },
+    async (request, reply) => {
+      const data = await sendAdminOtp(adminOtpCtx, requireMfaToken(request));
+      reply.status(200).send({ success: true, data, requestId: request.id });
+    },
+  );
+
+  app.post(
+    '/v1/auth/admin-otp/verify',
+    { config: { rateLimit: codeRouteRateLimit(30) } },
+    async (request, reply) => {
+      const token = requireMfaToken(request);
+      const body = z.object({ code: z.string().min(1).max(16) }).parse(request.body);
+      const { userId } = await verifyAdminOtp(adminOtpCtx, token, body.code);
+      // The code is consumed and the challenge completed; this is the only path that turns that
+      // into a normal session (access + refresh token).
+      const result = await authService.completeAdminMfaLogin(userId);
+      reply.status(200).send({ success: true, data: result, requestId: request.id });
     },
   );
 

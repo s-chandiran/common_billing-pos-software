@@ -8,9 +8,13 @@ cart logic in [cart.ts](../../apps/web/src/lib/cart.ts) (unit-tested in
 
 ## Entry and exit
 
-- `AppView = 'pos'`. Sidebar entry **POS Checkout**, shown to **every** signed-in user — the nav
-  button is not permission-gated ([AppShell.tsx:227](../../apps/web/src/components/AppShell.tsx:227)).
-- Landing screen after login for users without `reports.view`.
+- `AppView = 'pos'`. Nav entry **POS Checkout** (top bar and mobile menu), shown only to users with
+  `sales.create` (`canSell` in `AppShell.tsx`). `App.tsx` also refuses to render `pos`/`shift` without
+  it, and the Dashboard's "+ New Sale" action is hidden. An `INVENTORY_MANAGER` account therefore never
+  sees POS; a `CASHIER` does.
+- Landing screen after login for users without `reports.view` **who hold `sales.create`**; others land
+  on Purchase, Inventory, Sales, Customers or Settings (first they have permission for —
+  `defaultView()` in `App.tsx`).
 - Never navigates away on its own; a completed sale stays on this screen.
 
 ## Permissions
@@ -32,8 +36,9 @@ cart logic in [cart.ts](../../apps/web/src/lib/cart.ts) (unit-tested in
   POS Terminals. The cart is kept and the operator presses Charge again. See `BUSINESS_RULES.md`
   Multi-tenancy and licensing.
 
-Because the nav entry is ungated, a user with neither permission can open this screen and will
-only discover the problem when search or checkout returns a permission error.
+The nav entry is gated on `sales.create`, so a user without it cannot open this screen. A user with
+`sales.create` but not `sales.view` can still reach it and will only discover the missing receipt
+permission when Print / Download PDF returns an error.
 
 ## Data flow
 
@@ -450,7 +455,8 @@ pressed one reads "Preparing…") while either request is in flight.
 - **No token → renders `null`** (a blank main area). The early return also sits *above* the
   `useEffect` that drives search, which violates the rules of hooks; it only survives because
   `App` never mounts this screen without a session.
-- Unknown barcode → `"No product found for barcode X"`, cart untouched.
+- Unknown barcode/QR → `"No product found for code X"`, cart untouched.
+- Scanning our own printed product QR (URL `…/v1/products/qr-view/<id>?token=…`) adds that product: `searchProducts` parses the id from the URL path and looks it up in the caller's shop (a foreign id → no match). Works from keyboard, camera and Phone Scanner. The real link is ~375 characters (90-day token), so the search/relay caps are 512 and the Phone Scanner stores only the compact `/v1/products/qr-view/<id>` form (no token). A deactivated product or another shop's product gives no match.
 - `"<name>" has no more stock available to add.` fires only when the cart **already** holds every
   sellable unit — `tryAddProduct()` checks `canAddUnit(cart, …)` against current state *before*
   calling `setCart`. It previously set a flag inside the `setCart` updater and read it back
@@ -557,3 +563,7 @@ discounts actually applied (`cartNetDiscountPaise()`); Subtotal − Discount + G
 shows the exact strip MRP. Retail products keep GST-inclusive pricing. Known gap: a line that FEFO
 splits across batches with different prices can still disagree with the preview (the server rejects
 the bill with a payment-total error); same-price splits match exactly.
+
+## Add-on bill mode
+
+Started by **+ Add items** in any bill-detail modal (`pos:start-add-on` → `App.tsx` → `PosPage` `addOnFor` prop). On start: an open cart is **held as a parked bill** (never overwritten), the bill is reset, and the original bill's patient name/phone/age/address/doctor are pre-filled. A banner "Add-on to bill INV-…" sits above the status line with **✕ Not an add-on** to turn it back into an ordinary bill. Charge sends `parentSaleId` (also part of the retry key, so a changed link gets a new `clientTransactionId`); the server rejects a different customer, an earlier-day or voided/fully returned parent, and the message is shown as the usual checkout error. Parking keeps the link (`ParkedBill.addOnParent`, validated by `parseAddOnParent()` on load) and resuming restores it. New Bill / Clear and a successful Charge clear add-on mode. Known gap: if the cashier edits the pre-filled customer phone of a bill that had a customer, Charge fails with `409` rather than warning earlier. See `docs/domain/sale-add-on-bill.md`.

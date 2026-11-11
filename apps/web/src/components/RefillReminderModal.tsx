@@ -166,8 +166,8 @@ export function RefillReminderModal({ onClose }: { onClose: () => void }) {
                   <th>Name</th>
                   <th>Phone</th>
                   <th>Medicines</th>
-                  <th>Status</th>
-                  <th />
+                  <th className="col-center">Status</th>
+                  <th className="col-center" />
                 </tr>
               </thead>
               <tbody>
@@ -178,7 +178,7 @@ export function RefillReminderModal({ onClose }: { onClose: () => void }) {
                       <td data-label="Name">{customer.name}</td>
                       <td data-label="Phone">{customer.phone}</td>
                       <td data-label="Medicines">{customer.medicines}</td>
-                      <td data-label="Status">
+                      <td className="col-center" data-label="Status">
                         {state === 'opened'
                           ? 'Opened'
                           : state === 'opened-unlogged'
@@ -187,7 +187,7 @@ export function RefillReminderModal({ onClose }: { onClose: () => void }) {
                               ? 'Auto-sent this month'
                               : ''}
                       </td>
-                      <td data-label="">
+                      <td className="col-center" data-label="">
                         <button
                           type="button"
                           onClick={() => handleOpen(customer)}

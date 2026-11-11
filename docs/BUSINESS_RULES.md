@@ -222,6 +222,19 @@ reject a blank HSN for PDF, CSV, Excel and manual rows alike.
 CSV/xlsx, legacy `.xls`, a ZIP that is not a workbook, no recognisable header row (needs Medicine Name
 plus one other known column), no data rows, or more than 500 rows. Everything else reaches Review.
 
+## Purchase Invoice Import — GST e-invoice QR (header only)
+
+A supplier PDF's GST e-invoice QR carries only the header (seller/buyer GSTIN, bill no, date, total, item
+count, IRN) — no lines, batch or expiry — so it never replaces a file import. The browser decodes it
+(`apps/web/src/lib/invoice-qr.ts`, PDF only, best effort) and sends the text as `qr`; the API parses it with
+`parseEInvoiceQr()` and merges with `compareQrWithParsed()` (`infrastructure/invoice-file/einvoice-qr.ts`).
+Rules: (1) additional header source only; (2) fills **blank** fields only — never overwrites a parsed or
+reviewer-entered value; (3) mismatches (bill no, date, supplier GSTIN, total, item count, buyer GSTIN vs the
+shop's `gst_number`) are warnings and never block Confirm; (4) a repeat of the same supplier GSTIN + bill no is
+also a duplicate (`409`), in addition to supplier name + bill no; (5) a missing/invalid/unsupported QR changes
+nothing; (6) the signature is **not verified** (needs the NIC certificate — out of scope), so values are shown
+as unverified. See `docs/domain/purchase-qr-import.md`.
+
 ## Purchase Invoice Import — product matching
 
 When a purchase invoice line is parsed or reviewed, the imported product name is matched against
@@ -650,6 +663,12 @@ A cashier's open, movement, and close reuse `sales.create` and the terminal on t
 
 See `DATABASE.md` §14 for the full sale-commit transaction sequence and `API.md` for the request/response shapes.
 
+## Add-on bills
+
+**Status:** Implemented (migration `067`). Domain doc: `docs/domain/sale-add-on-bill.md`.
+
+A completed bill is **never edited**. When a customer wants more items after paying, the cashier opens the bill and clicks **+ Add items**, which starts a **new sale** linked to the original (`sales.parent_sale_id`). The customer pays only for the new items; the original bill, its stock movements, payments, loyalty and audit rows are untouched. Rules (enforced in `createSaleAtomic()` under a `FOR UPDATE` lock on the parent): the parent must belong to the caller's shop (`404` otherwise), be `COMPLETED` (a partial return keeps that status; `CANCELLED`/`VOID` → `409`), and have been created on the **current shop-local day** (`shopLocalClock()`, → `409`). If the parent has a customer, the add-on must use the same customer (`409`); a walk-in parent accepts any customer or none. Add-ons always link to the **root** bill (no chains). The add-on is an ordinary sale in every other way: own invoice number, FEFO stock, GST, payments, loyalty earn/redeem, and its own return/void lifecycle. It prints "Add-on to Bill INV-…" on all three renderers.
+
 ## Returns & Cancel
 
 **Status:** Implemented (migration `018_sale_returns_voids.sql`). See `API.md` §Sales for request/response shapes and `tasks/task-013.md` for the design decisions below.
@@ -758,6 +777,18 @@ UI displays `error.message` to the cashier.
 | `UNAUTHORIZED` | Redirect to login |
 
 Zod errors include `details: error.flatten()` in 400 responses for form debugging. Never expose stack traces, raw SQL, password data, or filesystem paths in production API responses; use stable machine-readable codes (`error.code`), not parsed human-readable messages, in frontend logic.
+
+## Vendor portal second factor
+
+**Who:** every account that can reach `/v1/admin/*` — the SYSTEM tenant, or any account holding the literal `tenant.manage` permission. The `'*'` wildcard is not `tenant.manage`, so a pharmacy SUPER_ADMIN is not gated (and cannot reach the portal anyway, see `authorizeExact`).
+
+**Rule:** a correct password is not enough. The server issues a 10-minute challenge token and emails a 6-digit code to that account's own registered email; a session (access + refresh token) exists only after the code is verified. No session row is created before that.
+
+**Code rules:** single-use; 10-minute expiry; 5 attempts per code (every check, right or wrong, spends one); a newer code supersedes the older one; resend cooldown 60 s and at most 5 codes per hour per user; bound to its challenge so it cannot verify another; one challenge yields at most one session even under simultaneous submissions.
+
+**Failure rules (fail closed):** no email on the account → no token; mail not delivered → no session (production never logs the code; development may); the success audit row (`ADMIN_OTP_VERIFIED`) is written in the same transaction as consuming the code, so if it cannot be written the login does not complete; the emergency switch `ADMIN_OTP_DISABLED` needs a stated reason, is loudly logged at boot and audits every bypassed login (`ADMIN_MFA_BYPASSED`). **The email address is never editable through the API or UI**, so access to the portal cannot be used to redirect its own codes.
+
+**Audit:** `ADMIN_OTP_SENT`, `ADMIN_OTP_SEND_FAILED`, `ADMIN_OTP_FAILED`, `ADMIN_OTP_VERIFIED`, `ADMIN_MFA_BYPASSED` — metadata is challenge id / reason only, never the code, token or password. **Retention:** code/challenge rows older than 24 h are deleted when a new challenge starts; rows are kept at least 1 h for the send cap.
 
 ## Multi-tenancy and licensing
 

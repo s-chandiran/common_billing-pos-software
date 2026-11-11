@@ -116,9 +116,14 @@ export function LoginPage({ onLoggedIn, onRenewalOnly, onSignUp, sessionExpired 
     event.preventDefault();
     setLegacyError(null);
     setLegacyRetryDeadlineMs(null);
+    // A blank code would silently resolve to the DEFAULT pharmacy on the server — never send one.
+    if (!tenantCode.trim()) {
+      setLegacyError('Enter your Pharmacy Code.');
+      return;
+    }
     setLegacyLoading(true);
     try {
-      applyLoginResult(await login(tenantCode, username, legacyPassword));
+      applyLoginResult(await login(tenantCode.trim(), username, legacyPassword));
     } catch (err) {
       setLegacyError(err instanceof ApiError ? err.message : 'Login failed');
       setLegacyRetryDeadlineMs(retryDeadlineFromError(err));
@@ -247,8 +252,10 @@ export function LoginPage({ onLoggedIn, onRenewalOnly, onSignUp, sessionExpired 
                 <input
                   value={tenantCode}
                   onChange={(e) => setTenantCode(e.target.value)}
-                  placeholder="Leave blank for the default pharmacy"
+                  placeholder="Enter your Pharmacy Code"
                   autoComplete="off"
+                  autoCapitalize="characters"
+                  required
                   disabled={legacyLoading}
                 />
               </label>

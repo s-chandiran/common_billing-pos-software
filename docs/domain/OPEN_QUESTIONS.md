@@ -90,3 +90,21 @@ Confirmed 2026-11-05: batch number identifies a batch within a product; differen
 - **BI-2. RESOLVED (approved recommendation).** POS batch picker trigger: only when sellable batches differ in MRP/price/pack, or whenever there are 2+ sellable batches? *Recommended (pending approval):* whenever 2+ sellable batches exist; FEFO batch preselected.
 - **BI-3. RESOLVED (approved; reason codes EXPIRED, BROKEN, LEAKED, STORAGE_FAULT, OTHER — see batch-integrity.md §10).** Write-off scope: expired only, or also damaged/near-expiry; reason codes? *Recommended (pending approval):* expired and damaged, mandatory reason codes; near-expiry never written off automatically.
 - **BI-4. RESOLVED (approved; stock leaves when marked Sent, Sent returns are locked — see batch-integrity.md §10).** Supplier return: statuses, partial quantities, credit note, permission, when stock leaves? *Recommended (pending approval):* Draft → Sent to supplier → Credit received; partial returns; credit-note reference and amount; authorised permission only; movement type separate from write-off. When stock leaves (on Sent?) still to confirm.
+
+## Sale add-on bill (`docs/domain/sale-add-on-bill.md`) — AO-1 to AO-5 approved as proposed (2026-11-11), implemented; AO-6 open
+
+Decided 2026-11-11: an add-on is a new sale linked to the original (`parent_sale_id`), never an edit of the completed bill; same shop-local day only.
+
+- **AO-1.** Allow an add-on against a partially returned bill? *Proposed:* yes (status is still `COMPLETED`); never for `CANCELLED` (fully returned) or `VOID`.
+- **AO-2.** Can an add-on itself receive an add-on? *Proposed:* yes, always linked to the root sale (no chains).
+- **AO-3.** Loyalty earn/redeem on an add-on? *Proposed:* normal, as for any sale.
+- **AO-4.** Print `Add-on to bill INV-…` on the add-on? *Proposed:* yes, on A4 PDF, A4 HTML and 80mm slip.
+- **AO-5.** Parent is a walk-in (no customer): may the add-on have no customer or a different one? *Proposed:* allowed.
+- **AO-6.** Error responses with correlation IDs (asked in the draft) — not present in today's error handler. Out of scope here? *TBD — needs confirmation.*
+
+## Purchase QR import (`docs/domain/purchase-qr-import.md`) — open, asked of the client
+
+- **OQ-QR-1.** Please send 3 real supplier invoices that carry a QR. Are they all GST e-invoice QRs? Small suppliers below the e-invoicing threshold may have none. *Assumed:* GST e-invoice QR (header data only, no medicine lines).
+- **OQ-QR-2.** Digital PDFs only, or also scanned/photographed invoices? *Assumed:* digital PDFs only.
+- **OQ-QR-3.** Should a QR mismatch (total, buyer GSTIN) ever block Confirm? *Assumed:* warning only, never blocks.
+- **OQ-QR-4.** Keep the invoice's IRN (e-invoice reference number) on the purchase record for audit? *Assumed:* not stored in v1.

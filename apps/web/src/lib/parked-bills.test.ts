@@ -53,11 +53,13 @@ function bill(id: string, number: number, overrides: Partial<ParkedBill> = {}): 
     customerAddress: '',
     billDiscountPaise: 0,
     remark: '',
+    addOnParent: null,
     ...overrides,
   };
 }
 
 describe('parked bill helpers', () => {
+
   it('adds and removes without touching the other bills', () => {
     let bills = addParked([], bill('a', 101));
     bills = addParked(bills, bill('b', 102));
@@ -82,6 +84,15 @@ describe('parked bill helpers', () => {
 describe('parked bill storage', () => {
   beforeEach(() => {
     installSessionStorage();
+  });
+
+  it('round-trips an add-on link and drops a malformed one', () => {
+    const linked = bill('a', 101, { addOnParent: { saleId: 's-1', invoiceNumber: 'INV-20261111-001' } });
+    saveParkedBills('user-addon', [linked]);
+    expect(loadParkedBills('user-addon')[0]?.addOnParent).toEqual({ saleId: 's-1', invoiceNumber: 'INV-20261111-001' });
+
+    sessionStorage.setItem('pos.parkedBills.user-addon', JSON.stringify([{ ...linked, addOnParent: { saleId: 5 } }]));
+    expect(loadParkedBills('user-addon')[0]?.addOnParent).toBeNull();
   });
 
   it('round-trips cart lines, payment method and customer fields', () => {

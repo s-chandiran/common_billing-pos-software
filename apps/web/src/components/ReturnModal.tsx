@@ -175,10 +175,10 @@ export function ReturnModal({ saleId, onClose, onDone }: ReturnModalProps) {
                   <thead>
                     <tr>
                       <th>Item</th>
-                      <th style={{ textAlign: 'right' }}>Sold</th>
-                      <th style={{ textAlign: 'right' }}>Returned</th>
-                      <th style={{ textAlign: 'right' }}>Remaining</th>
-                      <th style={{ textAlign: 'right' }}>Return qty</th>
+                      <th className="col-num">Sold</th>
+                      <th className="col-num">Returned</th>
+                      <th className="col-num">Remaining</th>
+                      <th className="col-num">Return qty</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -197,16 +197,16 @@ export function ReturnModal({ saleId, onClose, onDone }: ReturnModalProps) {
                               </div>
                             ) : null}
                           </td>
-                          <td data-label="Sold" style={{ textAlign: 'right' }}>
+                          <td data-label="Sold" className="col-num">
                             {item.quantity}
                           </td>
-                          <td data-label="Returned" style={{ textAlign: 'right' }}>
+                          <td data-label="Returned" className="col-num">
                             {item.returnedQuantity}
                           </td>
-                          <td data-label="Remaining" style={{ textAlign: 'right' }}>
+                          <td data-label="Remaining" className="col-num">
                             {remaining}
                           </td>
-                          <td data-label="Return qty" style={{ textAlign: 'right' }}>
+                          <td data-label="Return qty" className="col-num">
                             <input
                               type="number"
                               min={0}

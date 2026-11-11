@@ -495,20 +495,20 @@ export function WhatsappSettingsSection({ shopName }: WhatsappSettingsSectionPro
                   <table>
                     <thead>
                       <tr>
-                        <th>Month</th>
+                        <th className="col-center">Month</th>
                         <th>Customer</th>
                         <th>Phone</th>
-                        <th>Status</th>
+                        <th className="col-center">Status</th>
                         <th>Note</th>
                       </tr>
                     </thead>
                     <tbody>
                       {refillStatus.recent.map((row) => (
                         <tr key={row.id}>
-                          <td>{row.period}</td>
+                          <td className="col-center">{row.period}</td>
                           <td>{row.customerName}</td>
                           <td>{row.recipient}</td>
-                          <td>{row.status}</td>
+                          <td className="col-center">{row.status}</td>
                           <td>{row.lastError ?? ''}</td>
                         </tr>
                       ))}

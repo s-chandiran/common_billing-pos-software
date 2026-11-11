@@ -131,7 +131,20 @@ export async function buildApp() {
     platformMail: config.platformMail,
     platformWhatsapp: config.platformWhatsapp,
     signupVerifyPhone: config.signupVerifyPhone,
+  }, {
+    disabled: config.adminOtpDisabled,
+    disabledReason: config.adminOtpDisabledReason,
+    nodeEnv: config.nodeEnv,
+    logCodes: config.adminOtpLogCodes,
   });
+  if (config.adminOtpDisabled) {
+    // An authentication bypass: say so loudly, with the environment and the stated reason, on
+    // every boot. Must be unset before go-live (docs/ARCHITECTURE.md § Vendor portal second factor).
+    app.log.error(
+      { nodeEnv: config.nodeEnv, reason: config.adminOtpDisabledReason, severity: 'CRITICAL' },
+      'CRITICAL: ADMIN_OTP_DISABLED=true — the vendor-portal email second factor is OFF. Unset it as soon as possible.',
+    );
+  }
   await registerAdminRoutes(
     app,
     db,

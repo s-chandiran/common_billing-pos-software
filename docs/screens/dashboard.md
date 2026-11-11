@@ -53,7 +53,7 @@ One call per period change:
 | `topProducts[]` | Top-products table |
 | `paymentMethods[]` | Payment bars |
 | `lowStockItems[]` (with `status`) | Low Stock table |
-| `recentSales[]` (with `paymentMethod`) | Recent Sales table |
+| `recentSales[]` (with `paymentMethod`, `customerName`, `customerPhone`) | Recent Sales table |
 
 `totalProducts` is still returned by the API but is no longer displayed — the KPI slot went to
 Expiring Soon, which is the more actionable pharmacy number. `todaysSaleCount` /
@@ -94,7 +94,7 @@ returns no parallel period totals — two aggregates over the same window would 
 6. Two columns — **Low Stock** (Product / Stock / Status badge / a **Purchase** link, shown only
    with `purchases.create`) and **Expiring Soon** (Product / Batch / Expiry badge / Qty). Both
    carry a "View all →" into Inventory.
-7. **Recent Sales** (full width, renamed from "Recent Invoices") — Invoice # / Date / Payment /
+7. **Recent Sales** (full width, renamed from "Recent Invoices") — Invoice # / Customer / Phone / Date / Payment /
    Total, with "View all →" into Sales, shown only with `sales.view`.
 
 The best-seller banner was removed: with Quick Actions and Attention Required above the charts,
@@ -170,6 +170,10 @@ the same fact is already visible in the top-products table.
 - Empty shop / period with no sales: stat cards read `0`, average bill `₹0`, all three payment bars
   `₹0 / 0%`, `trend` still has exactly `days` zero points, and the chart and tables show their
   empty-state lines.
+
+## Add-on bills from Recent Sales
+
+The eye icon on a Recent Sales row opens `SaleDetailModal`, which carries the **+ Add items** button for a same-day completed bill (see `docs/screens/sales.md` § Add-on bills). The Dashboard itself has no new data or API call.
 
 ## Known gaps
 

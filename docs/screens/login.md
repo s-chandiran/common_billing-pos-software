@@ -36,7 +36,7 @@ seeded `admin`/`vendor-admin`, and any pharmacy that signed up earlier:
 
 | Field | Required | Notes |
 | --- | --- | --- |
-| Pharmacy Code | No | Tenant code. Sent as `tenantCode`; omitted entirely from the request body when blank, in which case the API resolves the `DEFAULT` tenant. |
+| Pharmacy Code | **Yes** | Tenant code (placeholder "Enter your Pharmacy Code"), trimmed and sent as `tenantCode`. The form refuses a blank ("Enter your Pharmacy Code.") so it can never silently sign in to the `DEFAULT` tenant — use `DEFAULT` explicitly for the seeded dev `admin`. The API's own blank → `DEFAULT` fallback is unchanged for other callers. |
 | Username | Yes (by API) | Pre-filled with `admin` **in a dev build only** (`import.meta.env.DEV`); empty in a production bundle. |
 | Password | Yes (by API) | Pre-filled with `admin123` **in a dev build only**; empty in a production bundle. |
 

@@ -67,9 +67,9 @@ export function TerminalsSection() {
             <thead>
               <tr style={{ textAlign: 'left', borderBottom: '1px solid var(--border, #e2e8f0)' }}>
                 <th>Terminal</th>
-                <th>Status</th>
-                <th>Last seen</th>
-                <th />
+                <th className="col-center">Status</th>
+                <th className="col-center">Last seen</th>
+                <th className="col-center" />
               </tr>
             </thead>
             <tbody>
@@ -79,7 +79,7 @@ export function TerminalsSection() {
                     {t.name}
                     {t.keyPrefix && t.keyPrefix === prefix ? ' (this computer)' : ''}
                   </td>
-                  <td>
+                  <td className="col-center">
                     {t.status}
                     {t.status === 'PENDING' && t.pairingCode ? (
                       <>
@@ -88,8 +88,8 @@ export function TerminalsSection() {
                       </>
                     ) : null}
                   </td>
-                  <td>{when(t.lastSeenAt)}</td>
-                  <td>
+                  <td className="col-center">{when(t.lastSeenAt)}</td>
+                  <td className="col-center">
                     {t.status !== 'REVOKED' ? (
                       <button
                         type="button"

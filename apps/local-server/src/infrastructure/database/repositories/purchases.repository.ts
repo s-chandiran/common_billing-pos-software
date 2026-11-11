@@ -182,6 +182,31 @@ export class PurchasesRepository {
     return row ? mapInvoice(row) : null;
   }
 
+  /** Duplicate check by the supplier's GSTIN, which is more reliable than the printed name. */
+  async findBySupplierGstAndBill(
+    shopId: string,
+    supplierGst: string,
+    billNo: string,
+  ): Promise<PurchaseInvoiceRecord | null> {
+    const row = await this.db.get<InvoiceRow>(
+      `SELECT * FROM purchase_invoices
+       WHERE shop_id = ? AND supplier_gst = ? AND bill_no = ?
+       LIMIT 1`,
+      shopId,
+      supplierGst,
+      billNo,
+    );
+    return row ? mapInvoice(row) : null;
+  }
+
+  async getShopGstin(shopId: string): Promise<string | null> {
+    const row = await this.db.get<{ gst_number: string | null }>(
+      'SELECT gst_number FROM shops WHERE id = ?',
+      shopId,
+    );
+    return row?.gst_number?.trim() || null;
+  }
+
   async insertInvoice(input: InsertInvoiceInput): Promise<void> {
     await insertInvoiceRow(this.db, input);
   }

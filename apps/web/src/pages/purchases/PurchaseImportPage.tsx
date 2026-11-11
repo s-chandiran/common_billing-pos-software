@@ -9,6 +9,7 @@ import {
   type PurchaseSampleFormat,
 } from '../../api/pos-api.js';
 import { ApiError } from '../../api/client.js';
+import { readInvoiceQr } from '../../lib/invoice-qr.js';
 import { downloadBlob } from '../../lib/print.js';
 import { getAccessToken } from '../../lib/session.js';
 import { IconEye } from '../../components/ActionIcons.js';
@@ -84,7 +85,9 @@ export function PurchaseImportPage({ onReviewPending, onOpenSaved }: PurchaseImp
       setError(null);
       setUploading(true);
       try {
-        const result = await uploadPurchaseInvoice(token, file);
+        // Best effort and never blocks the import: no QR / unreadable QR simply uploads the file alone.
+        const qrText = await readInvoiceQr(file);
+        const result = await uploadPurchaseInvoice(token, file, qrText);
         onReviewPending(file, result);
       } catch (err) {
         setError(err instanceof ApiError || err instanceof Error ? err.message : 'Upload failed');
@@ -296,14 +299,14 @@ export function PurchaseImportPage({ onReviewPending, onOpenSaved }: PurchaseImp
                 <thead>
                   <tr>
                     <th>Bill no</th>
-                    <th>Bill date</th>
+                    <th className="col-center">Bill date</th>
                     <th>Supplier</th>
                     <th>File</th>
-                    <th>Items</th>
-                    <th>Total</th>
-                    <th>Status</th>
-                    <th>Imported on</th>
-                    <th>Actions</th>
+                    <th className="col-num">Items</th>
+                    <th className="col-num">Total</th>
+                    <th className="col-center">Status</th>
+                    <th className="col-center">Imported on</th>
+                    <th className="col-center">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -315,18 +318,18 @@ export function PurchaseImportPage({ onReviewPending, onOpenSaved }: PurchaseImp
                       title={invoice.status === 'FAILED' ? (invoice.failedReason ?? undefined) : undefined}
                     >
                       <td data-label="Bill no">{invoice.billNo}</td>
-                      <td data-label="Bill date">{invoice.billDate}</td>
+                      <td className="col-center" data-label="Bill date">{invoice.billDate}</td>
                       <td data-label="Supplier">{invoice.supplierName}</td>
                       <td data-label="File">{invoice.fileName}</td>
-                      <td data-label="Items">{invoice.totalItems}</td>
-                      <td data-label="Total">₹{rupees(invoice.grandTotalPaise)}</td>
-                      <td data-label="Status">
+                      <td className="col-num" data-label="Items">{invoice.totalItems}</td>
+                      <td className="col-num" data-label="Total">₹{rupees(invoice.grandTotalPaise)}</td>
+                      <td className="col-center" data-label="Status">
                         <span className={`badge ${STATUS_BADGE_CLASS[invoice.status] ?? ''}`}>
                           {statusLabel(invoice.status)}
                         </span>
                       </td>
-                      <td data-label="Imported on">{invoice.createdAt.slice(0, 10)}</td>
-                      <td data-label="Actions">
+                      <td className="col-center" data-label="Imported on">{invoice.createdAt.slice(0, 10)}</td>
+                      <td className="col-center" data-label="Actions">
                         <div className="row-actions">
                           <TooltipButton
                             type="button"

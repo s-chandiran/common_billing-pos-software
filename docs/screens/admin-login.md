@@ -30,9 +30,22 @@ is the isolation boundary between vendor and tenant — see
 
 | Field | Default | Notes |
 | --- | --- | --- |
-| Pharmacy Code | `SYSTEM` **in a dev build only**, otherwise empty | The vendor tenant. Blank omits `tenantCode` and resolves `DEFAULT`, which will not have `tenant.manage`. |
+| Pharmacy Code | `SYSTEM` **in a dev build only**, otherwise empty | The vendor tenant. **Required** (placeholder "Enter Pharmacy Code"); the page refuses a blank ("Enter the Pharmacy Code.") instead of sending it, since a blank would resolve `DEFAULT`, which has no `tenant.manage`. |
 | Username | `vendor-admin` **in a dev build only**, otherwise empty | Seed vendor admin. Not named in a production bundle (SEC-03) — this form is the front door to every tenant. |
 | Password | *(empty)* | Seeded from `SEED_VENDOR_ADMIN_PASSWORD`, default `vendor123`. |
+
+## Second step: emailed code
+
+After the password, a vendor account (SYSTEM tenant or literal `tenant.manage`) does **not** get a
+session. The page switches to a "Check your email" step: it auto-requests a code
+(`POST /v1/auth/admin-otp/send`, challenge token in the `Authorization` header), shows the masked
+address, a 6-digit input, **Resend** (disabled for the server's 60 s cooldown, with a countdown) and
+**Start over**. **Verify and sign in** calls `POST /v1/auth/admin-otp/verify`; only that response
+carries the access token the page saves. Errors: expired/forged challenge (`401`) → back to the
+password step with the message; wrong code → inline error (5 attempts per code); mail failure
+(`503`) or no email on the account (`403`) → inline error, no session. The password is cleared once
+the challenge starts. See `docs/API.md` § Auth and `docs/ARCHITECTURE.md` § Vendor portal second
+factor for recovery (`ADMIN_OTP_DISABLED`).
 
 ## Data flow
 

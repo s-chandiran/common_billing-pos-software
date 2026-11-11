@@ -92,6 +92,8 @@ middleware is still RED.
   creation — deferred given this is currently a single-contributor repo. Revisit if that
   changes.
 
+- **Vendor-portal second factor (RED, shipped without a live DB run).** `admin-otp.test.ts` (concurrency, attempt cap, resend, expiry, retention) is DB-backed and **skipped without `DB_*`**; it must be run against a scratch database before go-live. The route-level guarantees (a password-only `POST /v1/auth/login` as a vendor account returns no `accessToken`; an MFA token is `401` on `/v1/admin/*` and `/v1/auth/refresh`) are covered by unit tests of the signer and `AuthService` but have no HTTP integration test yet. A one-time independent security review is still pending. `ADMIN_OTP_DISABLED` is an env-only bypass — check it is unset in production at release time. The per-IP limits remain per-process.
+
 ## How a task declares its zone and approval
 
 Every `tasks/task-NNN.md` created under this system carries a header block (defined in the

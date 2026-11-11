@@ -783,16 +783,19 @@ export class SqliteReportsRepository implements ReportsRepository {
       invoice_number: string;
       total_paise: number;
       created_at: string;
+      patient_name: string | null;
+      patient_phone: string | null;
       method_count: number;
       payment_method: string | null;
     }>(
       `SELECT s.id, s.invoice_number, s.total_paise, s.created_at,
+              s.patient_name, s.patient_phone,
               COUNT(DISTINCT sp.method) as method_count,
               MIN(sp.method) as payment_method
        FROM sales s
        LEFT JOIN payments sp ON sp.sale_id = s.id
        WHERE s.shop_id = ? AND s.status = 'COMPLETED'
-       GROUP BY s.id, s.invoice_number, s.total_paise, s.created_at
+       GROUP BY s.id, s.invoice_number, s.total_paise, s.created_at, s.patient_name, s.patient_phone
        ORDER BY s.created_at DESC
        LIMIT 8`,
       shopId,
@@ -805,6 +808,10 @@ export class SqliteReportsRepository implements ReportsRepository {
         invoiceNumber: row.invoice_number,
         totalPaise: sqlInt(row.total_paise),
         createdAt: row.created_at,
+        // The bill's own snapshot (what was typed at the till), same as the Sales list —
+        // not a live join to customers. Null for a walk-in.
+        customerName: row.patient_name,
+        customerPhone: row.patient_phone,
         paymentMethod:
           methodCount === 0
             ? null

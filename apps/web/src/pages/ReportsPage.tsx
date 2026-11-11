@@ -217,16 +217,16 @@ export function ReportsPage() {
             <thead>
               <tr>
                 <th>Product</th>
-                <th style={{ textAlign: 'right' }}>Quantity</th>
-                <th style={{ textAlign: 'right' }}>Amount</th>
+                <th className="col-num">Quantity</th>
+                <th className="col-num">Amount</th>
               </tr>
             </thead>
             <tbody>
               {sales.rows.map((row, index) => (
                 <tr key={`${row.productName}-${index}`}>
                   <td data-label="Product">{row.productName}</td>
-                  <td data-label="Quantity" style={{ textAlign: 'right' }}>{row.quantity}</td>
-                  <td data-label="Amount" style={{ textAlign: 'right' }}>{money(row.amountPaise)}</td>
+                  <td data-label="Quantity" className="col-num">{row.quantity}</td>
+                  <td data-label="Amount" className="col-num">{money(row.amountPaise)}</td>
                 </tr>
               ))}
             </tbody>
@@ -239,25 +239,25 @@ export function ReportsPage() {
           <table className="dashboard-table table-card-mobile">
             <thead>
               <tr>
-                <th>Bill date</th>
+                <th className="col-center">Bill date</th>
                 <th>Bill no</th>
                 <th>Supplier</th>
                 <th>Product</th>
                 <th>Batch</th>
-                <th style={{ textAlign: 'right' }}>Quantity</th>
-                <th style={{ textAlign: 'right' }}>Amount</th>
+                <th className="col-num">Quantity</th>
+                <th className="col-num">Amount</th>
               </tr>
             </thead>
             <tbody>
               {purchases.rows.map((row, index) => (
                 <tr key={`${row.billNo}-${row.batchNo}-${index}`}>
-                  <td data-label="Bill date">{row.billDate}</td>
+                  <td data-label="Bill date" className="col-center">{row.billDate}</td>
                   <td data-label="Bill no">{row.billNo}</td>
                   <td data-label="Supplier">{row.supplierName}</td>
                   <td data-label="Product">{row.productName}</td>
                   <td data-label="Batch">{row.batchNo}</td>
-                  <td data-label="Quantity" style={{ textAlign: 'right' }}>{row.quantity}</td>
-                  <td data-label="Amount" style={{ textAlign: 'right' }}>{money(row.amountPaise)}</td>
+                  <td data-label="Quantity" className="col-num">{row.quantity}</td>
+                  <td data-label="Amount" className="col-num">{money(row.amountPaise)}</td>
                 </tr>
               ))}
             </tbody>
@@ -272,8 +272,8 @@ export function ReportsPage() {
               <tr>
                 <th>Product</th>
                 <th>Batch</th>
-                <th>Expiry</th>
-                <th style={{ textAlign: 'right' }}>Quantity</th>
+                <th className="col-center">Expiry</th>
+                <th className="col-num">Quantity</th>
               </tr>
             </thead>
             <tbody>
@@ -281,8 +281,8 @@ export function ReportsPage() {
                 <tr key={`${row.productName}-${row.batchNumber}-${index}`}>
                   <td data-label="Product">{row.productName}</td>
                   <td data-label="Batch">{row.batchNumber}</td>
-                  <td data-label="Expiry">{row.expiryDate}</td>
-                  <td data-label="Quantity" style={{ textAlign: 'right' }}>{row.quantity}</td>
+                  <td data-label="Expiry" className="col-center">{row.expiryDate}</td>
+                  <td data-label="Quantity" className="col-num">{row.quantity}</td>
                 </tr>
               ))}
             </tbody>

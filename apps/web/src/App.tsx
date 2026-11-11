@@ -8,6 +8,7 @@ import { SESSION_EXPIRED_EVENT } from './lib/auth-refresh.js';
 import { LoginPage } from './pages/LoginPage.js';
 import { SignupPage } from './pages/SignupPage.js';
 import { PosPage } from './pages/PosPage.js';
+import { START_ADD_ON_EVENT, type AddOnTarget } from './lib/add-on-bill.js';
 import { ShiftPage } from './pages/ShiftPage.js';
 import { DashboardPage } from './pages/DashboardPage.js';
 import { ProductsPage } from './pages/ProductsPage.js';
@@ -24,7 +25,15 @@ import { PhoneScanPage } from './pages/PhoneScanPage.js';
 import type { PurchaseInvoiceView } from './api/pos-api.js';
 
 function defaultView(): AppView {
-  return userHasPermission('reports.view') ? 'dashboard' : 'pos';
+  if (userHasPermission('reports.view')) return 'dashboard';
+  // POS is only a landing screen for someone who can actually sell; an
+  // inventory/purchase-only account lands on its own work instead.
+  if (userHasPermission('sales.create')) return 'pos';
+  if (userHasPermission('purchases.create')) return 'purchases';
+  if (userHasPermission('inventory.view') || userHasPermission('products.view')) return 'inventory';
+  if (userHasPermission('sales.view')) return 'sales';
+  if (userHasPermission('customers.view')) return 'customers';
+  return 'settings';
 }
 
 /** The Phone Scanner QR encodes /scan/:id?t=... — reached by a phone that has never
@@ -50,6 +59,19 @@ export function App() {
   const [licenseWarning, setLicenseWarning] = useState<{ daysRemaining: number; message: string } | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('info');
+  // An add-on bill requested from any bill-detail modal; PosPage consumes it and clears it.
+  const [addOnFor, setAddOnFor] = useState<AddOnTarget | null>(null);
+
+  useEffect(() => {
+    function handleStartAddOn(event: Event) {
+      const target = (event as CustomEvent<AddOnTarget>).detail;
+      if (!target) return;
+      setAddOnFor(target);
+      setView('pos');
+    }
+    window.addEventListener(START_ADD_ON_EVENT, handleStartAddOn);
+    return () => window.removeEventListener(START_ADD_ON_EVENT, handleStartAddOn);
+  }, []);
 
   // A session that can no longer be refreshed must land on Login, not leave the
   // operator on a signed-in-looking shell where every screen shows a bare
@@ -165,8 +187,14 @@ export function App() {
         </div>
       ) : null}
       {view === 'dashboard' ? <DashboardPage onNavigate={openScreen} /> : null}
-      {view === 'pos' ? <PosPage onOpenShift={() => openScreen('shift')} /> : null}
-      {view === 'shift' ? <ShiftPage onBack={() => openScreen('pos')} /> : null}
+      {view === 'pos' && userHasPermission('sales.create') ? (
+        <PosPage
+          onOpenShift={() => openScreen('shift')}
+          addOnFor={addOnFor}
+          onAddOnStarted={() => setAddOnFor(null)}
+        />
+      ) : null}
+      {view === 'shift' && userHasPermission('sales.create') ? <ShiftPage onBack={() => openScreen('pos')} /> : null}
       {view === 'inventory' ? <ProductsPage /> : null}
       {view === 'barcode-labels' ? <BarcodeLabelsPage /> : null}
       {view === 'purchases' ? (

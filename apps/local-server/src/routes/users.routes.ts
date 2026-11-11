@@ -1,5 +1,9 @@
 import type { FastifyInstance } from 'fastify';
-import { createShopUserSchema, resetShopUserPasswordSchema } from '@retail-pos/shared-validation';
+import {
+  createShopUserSchema,
+  resetShopUserPasswordSchema,
+  updateShopUserSchema,
+} from '@retail-pos/shared-validation';
 import { z } from 'zod';
 import type { DatabaseConnection } from '../infrastructure/database/connection.js';
 import { isSessionRevoked } from '../infrastructure/database/repositories/auth.repository.js';
@@ -11,6 +15,8 @@ import {
   forceLogoutShopUser,
   listShopUsers,
   resetShopUserPassword,
+  setShopUserActive,
+  updateShopUser,
 } from '../application/user-seats.service.js';
 import { AppError } from '../shared/errors/app-error.js';
 import {
@@ -60,6 +66,39 @@ export async function registerUsersRoutes(
       reply.status(201).send({ success: true, data: user, requestId: request.id });
     },
   );
+
+  app.patch(
+    '/v1/users/:userId',
+    { preHandler: [...protectedPreHandlers, requireManage] },
+    async (request, reply) => {
+      const shopId = requireShopId(request);
+      const { userId } = userIdParamSchema.parse(request.params);
+      const body = updateShopUserSchema.parse(request.body);
+      const actorId = request.auth?.sub;
+      if (!actorId) throw new AppError('UNAUTHORIZED', 'Authentication required', 401);
+      const data = await updateShopUser(db.pool, shopId, actorId, userId, body);
+      reply.status(200).send({ success: true, data, requestId: request.id });
+    },
+  );
+
+  // "Delete" is a deactivation: the user keeps their history (bills, audit), loses access and frees the seat.
+  for (const [path, active] of [
+    ['deactivate', false],
+    ['reactivate', true],
+  ] as const) {
+    app.post(
+      `/v1/users/:userId/${path}`,
+      { preHandler: [...protectedPreHandlers, requireManage] },
+      async (request, reply) => {
+        const shopId = requireShopId(request);
+        const { userId } = userIdParamSchema.parse(request.params);
+        const actorId = request.auth?.sub;
+        if (!actorId) throw new AppError('UNAUTHORIZED', 'Authentication required', 401);
+        const data = await setShopUserActive(db.pool, shopId, actorId, userId, active);
+        reply.status(200).send({ success: true, data, requestId: request.id });
+      },
+    );
+  }
 
   app.post(
     '/v1/users/:userId/reset-password',

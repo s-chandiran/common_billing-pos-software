@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { AuthService, hasPermission } from './auth.service.js';
-import type { AuthUser, CurrentLicenseRecord, SessionRecord } from './auth.types.js';
+import { AuthService, hasPermission, isAdminMfaGated } from './auth.service.js';
+import type { AdminMfaPolicy, AuthUser, CurrentLicenseRecord, SessionRecord } from './auth.types.js';
 
 const NOW = new Date('2026-10-02T10:00:00.000Z');
 
@@ -54,6 +54,9 @@ function buildService(existing: SessionRecord[], isSystemTenant = false) {
     now: () => NOW,
     generateId: () => 'new-session',
     licenseEnforcementDisabled: true,
+    // These cases are about the one-active-login rule, not the vendor second factor (covered in
+    // the "vendor-portal second factor" block below), so the factor is switched off here.
+    adminMfa: { disabled: true, startChallenge: async () => { throw new Error('not used'); } },
   });
   const login = () =>
     service.login({ tenantCode: 'ABC', username: 'admin', password: 'x', verifyPassword: async () => true });
@@ -319,6 +322,166 @@ describe('AuthService.loginWithEmail', () => {
     await expect(
       service.loginWithEmail({ email: 'owner@example.com', password: 'x', verifyPassword: async () => true }),
     ).rejects.toMatchObject({ code: 'TENANT_DISABLED' });
+  });
+});
+
+describe('AuthService vendor-portal second factor', () => {
+  function buildMfa(opts: {
+    permissions: string[];
+    isSystemTenant: boolean;
+    adminMfa?: AdminMfaPolicy;
+    omitPolicy?: boolean;
+  }) {
+    const created: string[] = [];
+    const challenges: string[] = [];
+    const user: AuthUser = {
+      id: 'u1', tenantId: 't1', shopId: 'shop1', username: 'ops', displayName: 'Ops',
+      roleId: 'role-x', roleName: 'X', permissions: opts.permissions, isActive: true,
+    };
+    const tenant = { id: 't1', tenantCode: 'SYSTEM', displayName: 'S', isActive: true, isSystemTenant: opts.isSystemTenant };
+    const policy: AdminMfaPolicy = opts.adminMfa ?? {
+      disabled: false,
+      startChallenge: async (u) => {
+        challenges.push(u.id);
+        return { mfaRequired: true, mfaToken: 'mfa-token', expiresInSeconds: 600, maskedEmail: 'o***@x.com' };
+      },
+    };
+    const service = new AuthService({
+      userRepo: {
+        findByUsernameInTenant: async () => user,
+        findByEmailGlobal: async () => user,
+        findById: async () => user,
+        getPasswordHash: async () => 'hash',
+      },
+      sessionRepo: {
+        create: async (s) => { created.push(s.id); },
+        findByTokenHash: async () => null,
+        findActiveByUserId: async () => [],
+        revoke: async () => {},
+        touch: async () => {},
+      },
+      tenantRepo: {
+        resolveTenantByCode: async () => tenant,
+        resolveTenantById: async () => tenant,
+        getCurrentLicense: async () => null,
+      },
+      terminalRepo: { findDefaultTerminalForShop: async () => null },
+      tokenSigner: { signAccessToken: () => 'access', verifyAccessToken: () => null },
+      hashRefreshToken: (t) => t,
+      now: () => NOW,
+      generateId: () => 'new-session',
+      licenseEnforcementDisabled: true,
+      ...(opts.omitPolicy ? {} : { adminMfa: policy }),
+    });
+    const login = (allow = true) =>
+      allow
+        ? service.login({ tenantCode: 'SYSTEM', username: 'ops', password: 'x', verifyPassword: async () => true, allowRenewalOnly: true })
+        : service.login({ tenantCode: 'SYSTEM', username: 'ops', password: 'x', verifyPassword: async () => true });
+    return { service, login, created, challenges };
+  }
+
+  it('returns a challenge and creates NO session for a vendor-tenant account', async () => {
+    const { login, created, challenges } = buildMfa({ permissions: ['tenant.manage'], isSystemTenant: true });
+    const result = await login();
+    expect(result).toMatchObject({ mfaRequired: true, mfaToken: 'mfa-token' });
+    expect(result).not.toHaveProperty('accessToken');
+    expect(result).not.toHaveProperty('refreshToken');
+    expect(created).toEqual([]);
+    expect(challenges).toEqual(['u1']);
+  });
+
+  it('gates a NON-system user who holds the literal tenant.manage permission too (fail-secure)', async () => {
+    const { login, created } = buildMfa({ permissions: ['tenant.manage'], isSystemTenant: false });
+    expect(await login()).toMatchObject({ mfaRequired: true });
+    expect(created).toEqual([]);
+  });
+
+  it('does not gate a pharmacy user whose only grant is the "*" wildcard', async () => {
+    const { login, created } = buildMfa({ permissions: ['*'], isSystemTenant: false });
+    expect(await login()).toMatchObject({ accessToken: 'access' });
+    expect(created).toEqual(['new-session']);
+  });
+
+  it('leaves an ordinary cashier login unchanged', async () => {
+    const { login, created } = buildMfa({ permissions: ['sales.create'], isSystemTenant: false });
+    expect(await login()).toMatchObject({ accessToken: 'access' });
+    expect(created).toEqual(['new-session']);
+  });
+
+  it('fails closed when a gated account logs in and no policy is wired', async () => {
+    const { login, created } = buildMfa({ permissions: ['tenant.manage'], isSystemTenant: true, omitPolicy: true });
+    await expect(login()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(created).toEqual([]);
+  });
+
+  it('refuses a gated login from a caller that did not opt in to the challenge flow', async () => {
+    const { login, created } = buildMfa({ permissions: ['tenant.manage'], isSystemTenant: true });
+    await expect(login(false)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(created).toEqual([]);
+  });
+
+  it('does not create a session when the policy cannot start a challenge (e.g. no email)', async () => {
+    const { login, created } = buildMfa({
+      permissions: ['tenant.manage'],
+      isSystemTenant: true,
+      adminMfa: {
+        disabled: false,
+        startChallenge: async () => { throw new Error('No email address is set'); },
+      },
+    });
+    await expect(login()).rejects.toThrow('No email address is set');
+    expect(created).toEqual([]);
+  });
+
+  it('with the emergency switch on, records the bypass and then opens a session', async () => {
+    const bypassed: string[] = [];
+    const { login, created } = buildMfa({
+      permissions: ['tenant.manage'],
+      isSystemTenant: true,
+      adminMfa: {
+        disabled: true,
+        startChallenge: async () => { throw new Error('must not be called'); },
+        onBypassed: async (u) => { bypassed.push(u.id); },
+      },
+    });
+    expect(await login()).toMatchObject({ accessToken: 'access' });
+    expect(bypassed).toEqual(['u1']);
+    expect(created).toEqual(['new-session']);
+  });
+
+  it('does not open a session when the bypass audit cannot be written (fail closed)', async () => {
+    const { login, created } = buildMfa({
+      permissions: ['tenant.manage'],
+      isSystemTenant: true,
+      adminMfa: {
+        disabled: true,
+        startChallenge: async () => { throw new Error('unused'); },
+        onBypassed: async () => { throw new Error('audit down'); },
+      },
+    });
+    await expect(login()).rejects.toThrow('audit down');
+    expect(created).toEqual([]);
+  });
+
+  it('completeAdminMfaLogin opens the session only for an active, gated account', async () => {
+    const { service, created } = buildMfa({ permissions: ['tenant.manage'], isSystemTenant: true });
+    expect(await service.completeAdminMfaLogin('u1')).toMatchObject({ accessToken: 'access' });
+    expect(created).toEqual(['new-session']);
+  });
+
+  it('completeAdminMfaLogin refuses an account that is not (or is no longer) a vendor account', async () => {
+    const { service, created } = buildMfa({ permissions: ['sales.create'], isSystemTenant: false });
+    await expect(service.completeAdminMfaLogin('u1')).rejects.toMatchObject({ code: 'UNAUTHORIZED' });
+    expect(created).toEqual([]);
+  });
+});
+
+describe('isAdminMfaGated', () => {
+  it('is true for the SYSTEM tenant or the literal tenant.manage permission only', () => {
+    expect(isAdminMfaGated({ permissions: [] }, { isSystemTenant: true })).toBe(true);
+    expect(isAdminMfaGated({ permissions: ['tenant.manage'] }, { isSystemTenant: false })).toBe(true);
+    expect(isAdminMfaGated({ permissions: ['*'] }, { isSystemTenant: false })).toBe(false);
+    expect(isAdminMfaGated({ permissions: ['sales.view'] }, { isSystemTenant: false })).toBe(false);
   });
 });
 

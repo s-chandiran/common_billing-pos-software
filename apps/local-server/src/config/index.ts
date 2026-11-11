@@ -48,6 +48,14 @@ export interface ServerConfig {
    *  only the email is verified and the mobile number is stored as an unverified contact.
    *  See SIGNUP_VERIFY_PHONE handling in loadConfig(). */
   signupVerifyPhone: boolean;
+  /** EMERGENCY switch (ADMIN_OTP_DISABLED=true): skips the vendor-portal email second factor.
+   *  Environment only — no UI or API can set it. Requires `adminOtpDisabledReason`. */
+  adminOtpDisabled: boolean;
+  adminOtpDisabledReason: string | null;
+  /** Development only: write an undeliverable vendor-portal code to the server log. Requires the
+   *  explicit opt-in ADMIN_OTP_LOG_CODES=true AND NODE_ENV !== 'production' — NODE_ENV alone is not
+   *  enough because it defaults to 'development' when unset. */
+  adminOtpLogCodes: boolean;
 }
 
 export interface PlatformWhatsappConfig {
@@ -202,6 +210,19 @@ export function loadConfig(): ServerConfig {
   // for anything that reaches a person (e.g. WhatsApp invoice messages) until verified.
   const signupVerifyPhone = process.env.SIGNUP_VERIFY_PHONE?.trim() === 'true';
 
+  // Vendor-portal email second factor is ON unless this is exactly 'true'. It is an authentication
+  // bypass, so it refuses to start without a stated reason (which is written to the audit log on
+  // every login that skips the factor) and startServer() logs a CRITICAL line at boot. A failed
+  // email delivery NEVER disables it — only this flag does. Must be unset before go-live.
+  const adminOtpDisabled = process.env.ADMIN_OTP_DISABLED?.trim() === 'true';
+  const adminOtpDisabledReason = process.env.ADMIN_OTP_DISABLED_REASON?.trim() || null;
+  const adminOtpLogCodes = nodeEnv !== 'production' && process.env.ADMIN_OTP_LOG_CODES?.trim() === 'true';
+  if (adminOtpDisabled && !adminOtpDisabledReason) {
+    throw new Error(
+      'ADMIN_OTP_DISABLED=true requires ADMIN_OTP_DISABLED_REASON (why the vendor-portal second factor is off)',
+    );
+  }
+
   // Platform SMTP (SMTP_HOST/PORT/SECURE/USER/PASSWORD/FROM[/FROM_NAME]) — all of host, user,
   // password and from are needed, otherwise email stays "not configured".
   const smtpHost = process.env.SMTP_HOST?.trim();
@@ -265,5 +286,8 @@ export function loadConfig(): ServerConfig {
     platformMail,
     platformWhatsapp,
     signupVerifyPhone,
+    adminOtpDisabled,
+    adminOtpDisabledReason,
+    adminOtpLogCodes,
   };
 }

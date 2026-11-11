@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { Pool } from 'mysql2/promise';
+import { CatalogService, compactProductQrCode } from '@retail-pos/domain-core';
 import { runInTransaction, type DbClient } from '../infrastructure/database/connection.js';
 import type { SqliteCatalogRepository } from '../infrastructure/database/repositories/catalog.repository.js';
 import { writeAuditLog } from '../infrastructure/database/audit-log.js';
@@ -148,12 +149,18 @@ export async function recordScan(
   catalogRepo: SqliteCatalogRepository,
   input: { id: string; token: string; code: string },
 ): Promise<{ accepted: true; matched: boolean; productName: string | null }> {
-  const code = input.code.trim();
+  // A product-QR link carries a ~290-char token; keep only its compact path (<= the 255-char column).
+  const code = compactProductQrCode(input.code.trim());
   if (!code) throw AppError.validation('code is required');
+  if (code.length > 255) throw AppError.validation('code is too long');
 
   return runInTransaction(pool, async (db) => {
     const row = await loadLiveSession(db, input.id, input.token);
-    const products = await catalogRepo.searchProducts(row.shop_id, { barcode: code, limit: 1 });
+    // Same resolver as the desktop's barcode search, so a product QR matches here too.
+    const { products } = await new CatalogService({ catalogRepo }).searchProducts(row.shop_id, {
+      barcode: code,
+      limit: 1,
+    });
     const matched = products.length > 0;
     await db.run(
       `INSERT INTO phone_scan_events (session_id, code, matched, created_at) VALUES (?, ?, ?, ?)`,

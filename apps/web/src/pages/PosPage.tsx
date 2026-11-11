@@ -63,6 +63,7 @@ import {
   saveParkedBills,
   type ParkedBill,
 } from '../lib/parked-bills.js';
+import type { AddOnParent, AddOnTarget } from '../lib/add-on-bill.js';
 import { downloadBlob, printReceiptHtml } from '../lib/print.js';
 import { getAccessToken, getStoredUser } from '../lib/session.js';
 
@@ -123,9 +124,12 @@ function SearchSuggestionPrice({ product }: { product: ProductSearchResult }) {
 
 interface PosPageProps {
   onOpenShift: () => void;
+  /** Set when a bill-detail "+ Add items" asked for an add-on bill; cleared via onAddOnStarted. */
+  addOnFor?: AddOnTarget | null;
+  onAddOnStarted?: () => void;
 }
 
-export function PosPage({ onOpenShift }: PosPageProps) {
+export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPageProps) {
   const token = getAccessToken();
   const userId = getStoredUser()?.id ?? 'anonymous';
   const barcodeRef = useRef<HTMLInputElement>(null);
@@ -188,6 +192,8 @@ export function PosPage({ onOpenShift }: PosPageProps) {
   const [cartGuard, setCartGuard] = useState<CartGuardPrompt | null>(null);
   const [billDiscountInput, setBillDiscountInput] = useState('');
   const [remark, setRemark] = useState('');
+  // The earlier bill this checkout is an add-on to (docs/domain/sale-add-on-bill.md).
+  const [addOnParent, setAddOnParent] = useState<AddOnParent | null>(null);
   const [keysOpen, setKeysOpen] = useState(false);
   const [findInvoiceOpen, setFindInvoiceOpen] = useState(false);
   const [findInvoiceQuery, setFindInvoiceQuery] = useState('');
@@ -211,6 +217,33 @@ export function PosPage({ onOpenShift }: PosPageProps) {
     return null;
   }
   const accessToken = token;
+
+  // "+ Add items" on a bill: start an add-on checkout. An open cart belongs to another
+  // customer, so it is held (parked), never overwritten. Customer details come from the
+  // original bill; the server re-checks parent, day and customer at Charge.
+  useEffect(() => {
+    if (!addOnFor) return;
+    let heldNote = '';
+    if (cart.lines.length > 0) {
+      const next = parkCurrentOnto(parkedBills);
+      commitParked(next);
+      heldNote = ` Your open bill was held as #${next[next.length - 1]?.number ?? ''}.`;
+    }
+    resetActiveBill();
+    if (addOnFor.customerName) customerSuggestHold.current = true;
+    setCustomerName(addOnFor.customerName);
+    setCustomerPhone(addOnFor.customerPhone);
+    setCustomerAge(addOnFor.customerAge);
+    setCustomerAddress(addOnFor.customerAddress);
+    setDoctorName(addOnFor.doctorName);
+    setAttachedCustomer(null);
+    setAddOnParent({ saleId: addOnFor.saleId, invoiceNumber: addOnFor.invoiceNumber });
+    setStatus(`Add-on to ${addOnFor.invoiceNumber} — scan the extra items and Charge.${heldNote}`);
+    onAddOnStarted?.();
+    barcodeRef.current?.focus();
+    // Runs once per request; the handlers it calls read current state at call time.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [addOnFor]);
 
   useEffect(() => {
     const value = barcode.trim();
@@ -400,7 +433,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
     try {
       const products = await searchByBarcode(accessToken, value);
       if (products.length === 0) {
-        setError(`No product found for barcode ${value}`);
+        setError(`No product found for code ${value}`);
         return;
       }
       const product = products[0]!;
@@ -410,7 +443,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
       // still "this code doesn't match a product" from the operator's chair — never leak the
       // server's generic "Invalid request" for that; it reads as broken, not as no-match.
       if (err instanceof ApiError && err.code === 'VALIDATION_ERROR') {
-        setError(`No product found for barcode ${value}`);
+        setError(`No product found for code ${value}`);
         return;
       }
       setError(err instanceof ApiError ? err.message : 'Search failed');
@@ -530,6 +563,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
     setCashReceived('');
     setBillDiscountInput('');
     setRemark('');
+    setAddOnParent(null);
     pendingSale.current = null;
     setError(null);
     setStatus(null);
@@ -551,6 +585,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
       customerAddress,
       billDiscountPaise: parseRupeesToPaise(billDiscountInput) ?? 0,
       remark,
+      addOnParent,
     });
   }
 
@@ -584,6 +619,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
     setCashReceived('');
     setBillDiscountInput(bill.billDiscountPaise ? (bill.billDiscountPaise / 100).toFixed(2) : '');
     setRemark(bill.remark);
+    setAddOnParent(bill.addOnParent);
     pendingSale.current = null;
     setError(null);
     setStatus(`Resumed parked #${bill.number}`);
@@ -831,6 +867,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
         phone,
         age,
         address,
+        parentSaleId: addOnParent?.saleId ?? null,
       });
       if (pendingSale.current?.key !== key) {
         pendingSale.current = { key, id: crypto.randomUUID() };
@@ -846,8 +883,10 @@ export function PosPage({ onOpenShift }: PosPageProps) {
         ...(age !== null ? { patientAge: age } : {}),
         ...(address !== null ? { patientAddress: address } : {}),
         ...(customerId ? { customerId, patientName: name, patientPhone: phone } : {}),
+        ...(addOnParent ? { parentSaleId: addOnParent.saleId } : {}),
       });
       pendingSale.current = null;
+      setAddOnParent(null);
       setCart(clearCart());
       setDoctorName('');
       setCustomerName('');
@@ -1386,6 +1425,25 @@ export function PosPage({ onOpenShift }: PosPageProps) {
               ⌨ Keys
             </button>
           </div>
+          {addOnParent ? (
+            <div className="status pos-addon-banner" role="status">
+              <span>
+                Add-on to bill <strong>{addOnParent.invoiceNumber}</strong> — this charges only the
+                items below; the original bill is not changed.
+              </span>
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => {
+                  setAddOnParent(null);
+                  pendingSale.current = null;
+                  setStatus('Add-on cancelled — this is now an ordinary bill');
+                }}
+              >
+                ✕ Not an add-on
+              </button>
+            </div>
+          ) : null}
           {status ? <p className="status">{status}</p> : null}
           {error ? <p className="error">{error}</p> : null}
           {needsTerminal ? (
@@ -1420,21 +1478,21 @@ export function PosPage({ onOpenShift }: PosPageProps) {
                 <table className="cart-table table-card-mobile label-stack">
                   <thead>
                     <tr>
-                      <th>#</th>
+                      <th className="col-center">#</th>
                       <th>Product</th>
                       <th>Batch</th>
-                      <th>Expiry</th>
-                      <th>Unit</th>
-                      <th>Qty</th>
+                      <th className="col-center">Expiry</th>
+                      <th className="col-center">Unit</th>
+                      <th className="col-center">Qty</th>
                       <th className="num">Strip Rate (excl. GST)</th>
                       <th className="num">Tablet Rate (excl. GST)</th>
                       <th className="num">MRP</th>
-                      <th className="num">Dis%</th>
-                      <th className="num">Dis ₹</th>
+                      <th className="num col-num">Dis%</th>
+                      <th className="num col-num">Dis ₹</th>
                       <th className="num">GST %</th>
                       <th className="num">GST Amt</th>
                       <th className="num">Amount</th>
-                      <th />
+                      <th className="col-center" />
                     </tr>
                   </thead>
                   <tbody>
@@ -1450,13 +1508,13 @@ export function PosPage({ onOpenShift }: PosPageProps) {
                           key={cartLineKey(line)}
                           title={`CGST ${gst.cgstRatePercent.toFixed(1)}% ${formatPaise(gst.cgstPaise)} · SGST ${gst.sgstRatePercent.toFixed(1)}% ${formatPaise(gst.sgstPaise)}`}
                         >
-                          <td data-label="#">{index + 1}</td>
+                          <td className="col-center" data-label="#">{index + 1}</td>
                           <td data-label="Product">
                             <strong>{line.name}</strong>
                           </td>
                           <td data-label="Batch">{line.batchNumber ?? '-'}</td>
-                          <td data-label="Expiry">{line.expiryDate ?? '-'}</td>
-                          <td data-label="Unit">
+                          <td className="col-center" data-label="Expiry">{line.expiryDate ?? '-'}</td>
+                          <td className="col-center" data-label="Unit">
                             {line.unitsPerPack != null ? (
                               <div className="unit-toggle" role="group" aria-label={`${line.name} unit`}>
                                 <button
@@ -1488,7 +1546,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
                               'TABLET'
                             )}
                           </td>
-                          <td data-label="Qty">
+                          <td className="col-center" data-label="Qty">
                             <div className="qty-controls">
                               <TooltipButton
                                 type="button"
@@ -1554,7 +1612,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
                             {line.tabletPricePaise != null ? formatPaise(line.tabletPricePaise) : '—'}
                           </td>
                           <td className="num" data-label="MRP">{formatPaise(lineMrpUnitPaise(line))}</td>
-                          <td data-label="Dis%">
+                          <td className="num" data-label="Dis%">
                             <input
                               type="number"
                               className="dis-input"
@@ -1572,7 +1630,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
                               onKeyDown={(e) => handleCartRowKeyDown(e, cartLineKey(line), 'search')}
                             />
                           </td>
-                          <td data-label="Dis ₹">
+                          <td className="num" data-label="Dis ₹">
                             <input
                               type="number"
                               className="dis-input"
@@ -1590,7 +1648,7 @@ export function PosPage({ onOpenShift }: PosPageProps) {
                           <td className="num" data-label="GST %">{gst.cgstRatePercent + gst.sgstRatePercent}%</td>
                           <td className="num" data-label="GST Amt">{formatPaise(gst.cgstPaise + gst.sgstPaise)}</td>
                           <td className="num line-amount" data-label="Amount">{formatPaise(lineTotalPaise(line))}</td>
-                          <td data-label="Remove">
+                          <td className="col-center" data-label="Remove">
                             <TooltipButton
                               type="button"
                               className="cart-remove"

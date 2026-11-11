@@ -116,6 +116,7 @@ export function buildReceiptHtml(data: ReceiptHtmlData): string {
 
   const billLines = [
     metaRow('Bill No', bill.invoiceNumber),
+    bill.parentInvoiceNumber ? metaRow('Add-on to', bill.parentInvoiceNumber) : '',
     metaRow('Date', formatDateTime(bill.createdAt)),
   ].join('');
 

@@ -1008,6 +1008,13 @@ export function PurchaseImportReviewPage({
         </div>
       </div>
 
+      {view.qrRead ? (
+        <p className="muted" role="status">
+          Invoice QR read (unverified): blank header fields were filled from it and any differences are listed
+          below. Check them before confirming.
+        </p>
+      ) : null}
+
       {view.invoice.validationWarnings.length > 0 ? (
         <div className="banner-warning" role="status">
           {view.invoice.validationWarnings.map((warning) => (
@@ -1121,45 +1128,45 @@ export function PurchaseImportReviewPage({
                     scrolling past the rest of the invoice-matching block; Tablet Price, Profit
                     and Margin (also derived from Sale Rate) stay grouped at the very end. See
                     CLAUDE.md for the full reasoning. */}
-                <th className="sticky-col sticky-col-sno">S No</th>
+                <th className="sticky-col sticky-col-sno col-center">S No</th>
                 {visibleColumns.hsnCode ? <th>HSN Code</th> : null}
                 <th className="sticky-col sticky-col-name">Product Name</th>
                 <th>Match</th>
                 {visibleColumns.barcode ? <th>Barcode</th> : null}
                 {visibleColumns.batchNo ? <th>Batch No.</th> : null}
-                {visibleColumns.expDate ? <th>Exp. Date</th> : null}
-                <th>MRP (per unit)</th>
-                <th>Purchase Rate</th>
-                <th>Quantity</th>
-                <th>Sale Rate (excl. GST)</th>
-                {visibleColumns.salesTotal ? <th>Sales total (incl. GST)</th> : null}
-                {visibleColumns.free ? <th>Free</th> : null}
+                {visibleColumns.expDate ? <th className="col-center">Exp. Date</th> : null}
+                <th className="col-num">MRP (per unit)</th>
+                <th className="col-num">Purchase Rate</th>
+                <th className="col-num">Quantity</th>
+                <th className="col-num">Sale Rate (excl. GST)</th>
+                {visibleColumns.salesTotal ? <th className="col-num">Sales total (incl. GST)</th> : null}
+                {visibleColumns.free ? <th className="col-num">Free</th> : null}
                 {visibleColumns.scheme ? <th>Scheme</th> : null}
-                {visibleColumns.schPercent ? <th>Sch %</th> : null}
-                {visibleColumns.discPercent ? <th>Disc %</th> : null}
-                <th>Tablets / strip</th>
+                {visibleColumns.schPercent ? <th className="col-num">Sch %</th> : null}
+                {visibleColumns.discPercent ? <th className="col-num">Disc %</th> : null}
+                <th className="col-num">Tablets / strip</th>
                 {visibleColumns.purchaseUnit ? <th>Purchase Unit</th> : null}
                 {visibleColumns.baseUnit ? <th>Base Unit</th> : null}
-                {visibleColumns.amount ? <th>Amount</th> : null}
-                {visibleColumns.taxableAmount ? <th>Taxable Amount</th> : null}
-                {visibleColumns.gstPercent ? <th>GST %</th> : null}
-                {visibleColumns.gstAmount ? <th>GST Amt</th> : null}
-                {visibleColumns.cgstPercent ? <th>CGST %</th> : null}
-                {visibleColumns.sgstPercent ? <th>SGST %</th> : null}
-                {visibleColumns.cgstAmount ? <th>CGST Amt</th> : null}
-                {visibleColumns.sgstAmount ? <th>SGST Amt</th> : null}
+                {visibleColumns.amount ? <th className="col-num">Amount</th> : null}
+                {visibleColumns.taxableAmount ? <th className="col-num">Taxable Amount</th> : null}
+                {visibleColumns.gstPercent ? <th className="col-num">GST %</th> : null}
+                {visibleColumns.gstAmount ? <th className="col-num">GST Amt</th> : null}
+                {visibleColumns.cgstPercent ? <th className="col-num">CGST %</th> : null}
+                {visibleColumns.sgstPercent ? <th className="col-num">SGST %</th> : null}
+                {visibleColumns.cgstAmount ? <th className="col-num">CGST Amt</th> : null}
+                {visibleColumns.sgstAmount ? <th className="col-num">SGST Amt</th> : null}
                 {visibleColumns.taxType ? <th>Tax Type</th> : null}
-                {visibleColumns.igstPercent ? <th>IGST %</th> : null}
-                {visibleColumns.igstAmount ? <th>IGST Amt</th> : null}
-                {visibleColumns.purchaseTotal ? <th>Purchase total (incl. GST)</th> : null}
-                {visibleColumns.tabletPrice ? <th>Tablet Price (excl. GST)</th> : null}
-                {visibleColumns.profit ? <th>Profit</th> : null}
-                {visibleColumns.margin ? <th>Margin</th> : null}
+                {visibleColumns.igstPercent ? <th className="col-num">IGST %</th> : null}
+                {visibleColumns.igstAmount ? <th className="col-num">IGST Amt</th> : null}
+                {visibleColumns.purchaseTotal ? <th className="col-num">Purchase total (incl. GST)</th> : null}
+                {visibleColumns.tabletPrice ? <th className="col-num">Tablet Price (excl. GST)</th> : null}
+                {visibleColumns.profit ? <th className="col-num">Profit</th> : null}
+                {visibleColumns.margin ? <th className="col-num">Margin</th> : null}
                 {visibleColumns.sku ? <th>SKU</th> : null}
                 {visibleColumns.catalogPack ? <th>Pack</th> : null}
-                {visibleColumns.catalogGstPercent ? <th>GST %</th> : null}
+                {visibleColumns.catalogGstPercent ? <th className="col-num">GST %</th> : null}
                 {visibleColumns.pharmacy ? <th>Pharmacy</th> : null}
-                <th className="sticky-col sticky-col-actions">Actions</th>
+                <th className="sticky-col sticky-col-actions col-center">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -1207,10 +1214,10 @@ export function PurchaseImportReviewPage({
                 <td />
                 {/* Purchase Rate */}
                 <td />
-                <td>{totals.quantity}</td>
+                <td className="col-num">{totals.quantity}</td>
                 {/* Sale Rate */}
                 <td />
-                {visibleColumns.salesTotal ? <td>{rupees(totals.salesPaise)}</td> : null}
+                {visibleColumns.salesTotal ? <td className="col-num">{rupees(totals.salesPaise)}</td> : null}
                 {visibleColumns.free ? <td /> : null}
                 {visibleColumns.scheme ? <td /> : null}
                 {visibleColumns.schPercent ? <td /> : null}
@@ -1219,22 +1226,22 @@ export function PurchaseImportReviewPage({
                 <td />
                 {visibleColumns.purchaseUnit ? <td /> : null}
                 {visibleColumns.baseUnit ? <td /> : null}
-                {visibleColumns.amount ? <td>{rupees(totals.amountPaise)}</td> : null}
-                {visibleColumns.taxableAmount ? <td>{rupees(totals.taxablePaise)}</td> : null}
+                {visibleColumns.amount ? <td className="col-num">{rupees(totals.amountPaise)}</td> : null}
+                {visibleColumns.taxableAmount ? <td className="col-num">{rupees(totals.taxablePaise)}</td> : null}
                 {visibleColumns.gstPercent ? <td /> : null}
                 {visibleColumns.gstAmount ? (
-                  <td>{rupees(totals.cgstPaise + totals.sgstPaise + totals.igstPaise)}</td>
+                  <td className="col-num">{rupees(totals.cgstPaise + totals.sgstPaise + totals.igstPaise)}</td>
                 ) : null}
                 {visibleColumns.cgstPercent ? <td /> : null}
                 {visibleColumns.sgstPercent ? <td /> : null}
-                {visibleColumns.cgstAmount ? <td>{rupees(totals.cgstPaise)}</td> : null}
-                {visibleColumns.sgstAmount ? <td>{rupees(totals.sgstPaise)}</td> : null}
+                {visibleColumns.cgstAmount ? <td className="col-num">{rupees(totals.cgstPaise)}</td> : null}
+                {visibleColumns.sgstAmount ? <td className="col-num">{rupees(totals.sgstPaise)}</td> : null}
                 {visibleColumns.taxType ? <td /> : null}
                 {visibleColumns.igstPercent ? <td /> : null}
-                {visibleColumns.igstAmount ? <td>{rupees(totals.igstPaise)}</td> : null}
-                {visibleColumns.purchaseTotal ? <td>{rupees(totals.totalPaise)}</td> : null}
+                {visibleColumns.igstAmount ? <td className="col-num">{rupees(totals.igstPaise)}</td> : null}
+                {visibleColumns.purchaseTotal ? <td className="col-num">{rupees(totals.totalPaise)}</td> : null}
                 {visibleColumns.tabletPrice ? <td /> : null}
-                {visibleColumns.profit ? <td>{rupees(totals.profitPaise)}</td> : null}
+                {visibleColumns.profit ? <td className="col-num">{rupees(totals.profitPaise)}</td> : null}
                 {visibleColumns.margin ? <td /> : null}
                 {visibleColumns.sku ? <td /> : null}
                 {visibleColumns.catalogPack ? <td /> : null}
@@ -1619,7 +1626,7 @@ function ReviewRow({
   const invalid = (field: IssueField) => (issues[field]?.level === 'error' ? true : undefined);
   return (
     <tr className={rowClass} ref={rowRef} onKeyDown={handleRowKeyDown}>
-      <td className="sticky-col sticky-col-sno" data-label="S No">
+      <td className="sticky-col sticky-col-sno col-center" data-label="S No">
         {item.sNo}
       </td>
       {visibleColumns.hsnCode ? (
@@ -1729,7 +1736,7 @@ function ReviewRow({
         </td>
       ) : null}
       {visibleColumns.expDate ? (
-        <td data-label="Exp. Date">
+        <td className="col-center" data-label="Exp. Date">
           {editBatchExp ? (
             <input
               type="date"
@@ -1745,7 +1752,7 @@ function ReviewRow({
           {fieldHint('expDate')}
         </td>
       ) : null}
-      <td data-label="MRP">
+      <td className="col-num" data-label="MRP">
         {editing ? (
           <MoneyInput
             paise={item.mrpPaise}
@@ -1757,7 +1764,7 @@ function ReviewRow({
           rupees(item.mrpPaise)
         )}
       </td>
-      <td data-label="Purchase Rate">
+      <td className="col-num" data-label="Purchase Rate">
         {editing ? (
           <MoneyInput
             paise={item.purchaseCostPaise ?? 0}
@@ -1792,7 +1799,7 @@ function ReviewRow({
           </div>
         ) : null}
       </td>
-      <td data-label="Quantity">
+      <td className="col-num" data-label="Quantity">
         {editing ? (
           <input
             type="number"
@@ -1807,7 +1814,7 @@ function ReviewRow({
           item.quantity
         )}
       </td>
-      <td data-label="Sale Rate (excl. GST)">
+      <td className="col-num" data-label="Sale Rate (excl. GST)">
         {/* One shared editor with Inventory → Edit product (components/SaleRateEditor.tsx), so
          *  setting a strip or tablet price works the same on both screens. Sale Rate is stored in
          *  the toggle's unit; the existing editReviewField() path re-derives strip/tablet prices. */}
@@ -1830,10 +1837,10 @@ function ReviewRow({
         {fieldHint('saleRate')}
       </td>
       {visibleColumns.salesTotal ? (
-        <td data-label="Sales total (incl. GST)">{salesPaise == null ? '—' : rupees(salesPaise)}</td>
+        <td className="col-num" data-label="Sales total (incl. GST)">{salesPaise == null ? '—' : rupees(salesPaise)}</td>
       ) : null}
       {visibleColumns.free ? (
-        <td data-label="Free">
+        <td className="col-num" data-label="Free">
           {editing ? (
             <input
               type="number"
@@ -1867,7 +1874,7 @@ function ReviewRow({
         </td>
       ) : null}
       {visibleColumns.schPercent ? (
-        <td data-label="Sch %">
+        <td className="col-num" data-label="Sch %">
           {editing ? (
             <input
               type="number"
@@ -1888,7 +1895,7 @@ function ReviewRow({
         </td>
       ) : null}
       {visibleColumns.discPercent ? (
-        <td data-label="Disc %">
+        <td className="col-num" data-label="Disc %">
           {editing ? (
             <input
               type="number"
@@ -1908,7 +1915,7 @@ function ReviewRow({
           )}
         </td>
       ) : null}
-      <td data-label="Tablets / strip">
+      <td className="col-num" data-label="Tablets / strip">
         {stripRow ? (
           <>
             {editing ? (
@@ -1991,10 +1998,10 @@ function ReviewRow({
           )}
         </td>
       ) : null}
-      {visibleColumns.amount ? <td data-label="Amount">{rupees(item.amountPaise)}</td> : null}
-      {visibleColumns.taxableAmount ? <td data-label="Taxable Amount">{rupees(item.taxablePaise)}</td> : null}
+      {visibleColumns.amount ? <td className="col-num" data-label="Amount">{rupees(item.amountPaise)}</td> : null}
+      {visibleColumns.taxableAmount ? <td className="col-num" data-label="Taxable Amount">{rupees(item.taxablePaise)}</td> : null}
       {visibleColumns.gstPercent ? (
-        <td data-label="GST %">
+        <td className="col-num" data-label="GST %">
           {editing ? (
             <input
               type="number"
@@ -2018,10 +2025,10 @@ function ReviewRow({
         </td>
       ) : null}
       {visibleColumns.gstAmount ? (
-        <td data-label="GST Amt">{rupees(item.cgstPaise + item.sgstPaise + item.igstPaise)}</td>
+        <td className="col-num" data-label="GST Amt">{rupees(item.cgstPaise + item.sgstPaise + item.igstPaise)}</td>
       ) : null}
       {visibleColumns.cgstPercent ? (
-        <td data-label="CGST %">
+        <td className="col-num" data-label="CGST %">
           {taxType === 'IGST' ? (
             '—'
           ) : editing ? (
@@ -2040,7 +2047,7 @@ function ReviewRow({
         </td>
       ) : null}
       {visibleColumns.sgstPercent ? (
-        <td data-label="SGST %">
+        <td className="col-num" data-label="SGST %">
           {taxType === 'IGST' ? (
             '—'
           ) : editing ? (
@@ -2059,10 +2066,10 @@ function ReviewRow({
         </td>
       ) : null}
       {visibleColumns.cgstAmount ? (
-        <td data-label="CGST Amt">{taxType === 'IGST' ? '—' : rupees(item.cgstPaise)}</td>
+        <td className="col-num" data-label="CGST Amt">{taxType === 'IGST' ? '—' : rupees(item.cgstPaise)}</td>
       ) : null}
       {visibleColumns.sgstAmount ? (
-        <td data-label="SGST Amt">{taxType === 'IGST' ? '—' : rupees(item.sgstPaise)}</td>
+        <td className="col-num" data-label="SGST Amt">{taxType === 'IGST' ? '—' : rupees(item.sgstPaise)}</td>
       ) : null}
       {visibleColumns.taxType ? (
         <td data-label="Tax Type">
@@ -2084,7 +2091,7 @@ function ReviewRow({
         </td>
       ) : null}
       {visibleColumns.igstPercent ? (
-        <td data-label="IGST %">
+        <td className="col-num" data-label="IGST %">
           {taxType !== 'IGST' ? (
             '—'
           ) : editing ? (
@@ -2103,13 +2110,13 @@ function ReviewRow({
         </td>
       ) : null}
       {visibleColumns.igstAmount ? (
-        <td data-label="IGST Amt">{taxType !== 'IGST' ? '—' : rupees(item.igstPaise)}</td>
+        <td className="col-num" data-label="IGST Amt">{taxType !== 'IGST' ? '—' : rupees(item.igstPaise)}</td>
       ) : null}
       {visibleColumns.purchaseTotal ? (
-        <td data-label="Purchase total (incl. GST)">{rupees(item.totalPaise)}</td>
+        <td className="col-num" data-label="Purchase total (incl. GST)">{rupees(item.totalPaise)}</td>
       ) : null}
       {visibleColumns.tabletPrice ? (
-        <td data-label="Tablet Price (excl. GST)" className={stripRow ? undefined : item.unitSellingPricePaise == null ? 'muted' : undefined}>
+        <td data-label="Tablet Price (excl. GST)" className={stripRow || item.unitSellingPricePaise != null ? 'col-num' : 'col-num muted'}>
           {editing ? (
             <MoneyInput
               paise={
@@ -2132,19 +2139,19 @@ function ReviewRow({
           )}
         </td>
       ) : null}
-      {visibleColumns.profit ? <td data-label="Profit">{profitPaise == null ? '—' : rupees(profitPaise)}</td> : null}
+      {visibleColumns.profit ? <td className="col-num" data-label="Profit">{profitPaise == null ? '—' : rupees(profitPaise)}</td> : null}
       {visibleColumns.margin ? (
-        <td data-label="Margin">{marginPct == null ? '—' : `${marginPct.toFixed(1)}%`}</td>
+        <td className="col-num" data-label="Margin">{marginPct == null ? '—' : `${marginPct.toFixed(1)}%`}</td>
       ) : null}
       {visibleColumns.sku ? <td data-label="SKU">{item.productSku ?? '—'}</td> : null}
       {visibleColumns.catalogPack ? <td data-label="Pack">{item.productPackLabel ?? '—'}</td> : null}
       {visibleColumns.catalogGstPercent ? (
-        <td data-label="GST %">{item.productGstRatePercent == null ? '—' : item.productGstRatePercent}</td>
+        <td className="col-num" data-label="GST %">{item.productGstRatePercent == null ? '—' : item.productGstRatePercent}</td>
       ) : null}
       {visibleColumns.pharmacy ? (
         <td data-label="Pharmacy">{item.productIsPharmacy == null ? '—' : item.productIsPharmacy ? 'Yes' : 'No'}</td>
       ) : null}
-      <td className="review-actions sticky-col sticky-col-actions" data-label="Actions">
+      <td className="review-actions sticky-col sticky-col-actions col-center" data-label="Actions">
         <div className="row-actions">
           {item.parseStatus === 'REVIEW_REQUIRED' ? (
             <label className="accept-parse">

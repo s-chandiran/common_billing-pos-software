@@ -281,14 +281,14 @@ export function SalesPage() {
                 <thead>
                   <tr>
                     <th>Invoice</th>
-                    <th>Billed on</th>
+                    <th className="col-center">Billed on</th>
                     <th>Patient</th>
                     <th>Doctor</th>
-                    <th>Items</th>
+                    <th className="col-num">Items</th>
                     <th>Payment</th>
-                    <th>Total</th>
-                    <th>Status</th>
-                    <th>Actions</th>
+                    <th className="col-num">Total</th>
+                    <th className="col-center">Status</th>
+                    <th className="col-center">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -298,21 +298,26 @@ export function SalesPage() {
                         <button type="button" className="link-button" onClick={() => setDetailId(sale.id)}>
                           {sale.invoiceNumber}
                         </button>
+                        {sale.parentInvoiceNumber ? (
+                          <div className="muted" style={{ fontSize: '0.75rem' }}>
+                            Add-on to {sale.parentInvoiceNumber}
+                          </div>
+                        ) : null}
                       </td>
-                      <td data-label="Billed on">{formatBilledAt(sale.createdAt)}</td>
+                      <td data-label="Billed on" className="col-center">{formatBilledAt(sale.createdAt)}</td>
                       <td data-label="Patient">{sale.patientName ?? '—'}</td>
                       <td data-label="Doctor">{sale.doctorName ?? '—'}</td>
-                      <td data-label="Items">{sale.itemCount}</td>
+                      <td data-label="Items" className="col-num">{sale.itemCount}</td>
                       <td data-label="Payment">{sale.paymentMethods.length ? sale.paymentMethods.join(', ') : '—'}</td>
-                      <td data-label="Total" className="sales-table-amount">
+                      <td data-label="Total" className="sales-table-amount col-num">
                         {formatPaise(sale.totalPaise)}
                       </td>
-                      <td data-label="Status">
+                      <td data-label="Status" className="col-center">
                         <span className={`badge ${STATUS_BADGE_CLASS[sale.status] ?? ''}`}>
                           {STATUS_LABELS[sale.status] ?? sale.status}
                         </span>
                       </td>
-                      <td data-label="Actions">
+                      <td data-label="Actions" className="col-center">
                         <div className="row-actions">
                           <TooltipButton
                             type="button"

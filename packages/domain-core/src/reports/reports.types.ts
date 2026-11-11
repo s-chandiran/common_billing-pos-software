@@ -172,6 +172,9 @@ export interface DashboardRecentSale {
   invoiceNumber: string;
   totalPaise: Paise;
   createdAt: string;
+  /** Bill's patient name / phone snapshot; null for a walk-in. */
+  customerName: string | null;
+  customerPhone: string | null;
   paymentMethod: DashboardPaymentLabel;
 }
 

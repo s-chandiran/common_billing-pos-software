@@ -120,4 +120,36 @@ describe('CatalogService.searchProducts', () => {
 
     expect(calls.map((c) => c.query.limit)).toEqual([50, 50]);
   });
+
+  describe('product QR link', () => {
+    function qrService(found: Product | null) {
+      const findProduct = vi.fn(async () => found);
+      const searchProducts = vi.fn(async () => []);
+      const service = new CatalogService({
+        catalogRepo: { findProduct, searchProducts } as unknown as CatalogRepository,
+      });
+      return { service, findProduct, searchProducts };
+    }
+    const link = 'https://pos.example.com/v1/products/qr-view/prod-1?token=' + 'x'.repeat(290);
+
+    it('resolves the product by id, shop-scoped, without a barcode query', async () => {
+      const { service, findProduct, searchProducts } = qrService(makeProduct());
+      const result = await service.searchProducts('shop-1', { barcode: link });
+      expect(result.products.map((p) => p.id)).toEqual(['prod-1']);
+      expect(findProduct).toHaveBeenCalledWith('shop-1', 'prod-1');
+      expect(searchProducts).not.toHaveBeenCalled();
+    });
+
+    it('also resolves the compact stored form', async () => {
+      const { service } = qrService(makeProduct());
+      const result = await service.searchProducts('shop-1', { barcode: '/v1/products/qr-view/prod-1' });
+      expect(result.products).toHaveLength(1);
+    });
+
+    it('finds nothing for a foreign or deactivated product', async () => {
+      expect((await qrService(null).service.searchProducts('shop-1', { barcode: link })).products).toEqual([]);
+      const inactive = qrService(makeProduct({ isActive: false }));
+      expect((await inactive.service.searchProducts('shop-1', { barcode: link })).products).toEqual([]);
+    });
+  });
 });

@@ -1,4 +1,5 @@
 import type { CartLine } from './cart.js';
+import { parseAddOnParent, type AddOnParent } from './add-on-bill.js';
 
 /** A checkout suspended by the cashier. Parking never creates a sale and never touches stock —
  *  this is only the POS screen's own state, saved so another customer can be served meanwhile. */
@@ -20,6 +21,9 @@ export interface ParkedBill {
   /** Bill-level discount, in paise — see distributeBillDiscount() in cart.ts. */
   billDiscountPaise: number;
   remark: string;
+  /** Set when the parked bill is an add-on to an earlier bill; restored on resume so the
+   *  link is not lost. docs/domain/sale-add-on-bill.md. */
+  addOnParent: AddOnParent | null;
 }
 
 const FIRST_NUMBER = 101;
@@ -51,6 +55,7 @@ function hydrate(bill: ParkedBill): ParkedBill {
     customerAddress: typeof bill.customerAddress === 'string' ? bill.customerAddress : '',
     billDiscountPaise: typeof bill.billDiscountPaise === 'number' ? bill.billDiscountPaise : 0,
     remark: typeof bill.remark === 'string' ? bill.remark : '',
+    addOnParent: parseAddOnParent(bill.addOnParent),
   };
 }
 

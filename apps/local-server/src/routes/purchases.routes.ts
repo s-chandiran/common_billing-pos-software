@@ -65,24 +65,40 @@ export async function registerPurchasesRoutes(
     '/v1/purchases/import/upload',
     { preHandler: [...protectedPreHandlers, authorize('purchases.create')] },
     async (request, reply) => {
-      const file = await request.file();
-      if (!file) {
-        throw AppError.validation('Invoice file is required (multipart field "file")');
+      // Read every part so the optional `qr` text field works whichever order the client sends it.
+      let buffer: Buffer | null = null;
+      let fileName = '';
+      let mimeType = '';
+      let qrText: string | null = null;
+      for await (const part of request.parts()) {
+        if (part.type === 'file') {
+          if (part.fieldname !== 'file') {
+            part.file.resume();
+            continue;
+          }
+          try {
+            buffer = await part.toBuffer();
+          } catch {
+            throw AppError.validation('The file must be 10MB or smaller');
+          }
+          fileName = part.filename;
+          mimeType = part.mimetype;
+        } else if (part.fieldname === 'qr') {
+          // Advisory only: an oversized value is dropped by the parser, never an error.
+          qrText = String(part.value ?? '').slice(0, 8192);
+        }
       }
-
-      let buffer: Buffer;
-      try {
-        buffer = await file.toBuffer();
-      } catch {
-        throw AppError.validation('The file must be 10MB or smaller');
+      if (!buffer) {
+        throw AppError.validation('Invoice file is required (multipart field "file")');
       }
 
       try {
         const result = await service.upload({
           shopId: shopId(request),
-          fileName: file.filename,
-          mimeType: file.mimetype,
+          fileName,
+          mimeType,
           buffer,
+          qrText,
         });
         reply.status(201).send({ success: true, data: result, requestId: request.id });
       } catch (err) {

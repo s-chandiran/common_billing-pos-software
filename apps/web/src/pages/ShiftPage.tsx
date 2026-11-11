@@ -65,11 +65,11 @@ function HistoryTable({
       <table className="dashboard-table table-card-mobile">
         <thead>
           <tr>
-            <th>Opened</th>
-            <th>Status</th>
-            <th>Float</th>
-            <th>Counted</th>
-            {showForceClose ? <th /> : null}
+            <th className="col-center">Opened</th>
+            <th className="col-center">Status</th>
+            <th className="col-num">Float</th>
+            <th className="col-num">Counted</th>
+            {showForceClose ? <th className="col-center" /> : null}
           </tr>
         </thead>
         <tbody>
@@ -80,14 +80,14 @@ function HistoryTable({
           ) : (
             page.items.map((shift) => (
               <tr key={shift.id}>
-                <td data-label="Opened">{new Date(shift.openedAt).toLocaleString()}</td>
-                <td data-label="Status">{shift.status}</td>
-                <td data-label="Float">{money(shift.openingFloatPaise)}</td>
-                <td data-label="Counted">
+                <td className="col-center" data-label="Opened">{new Date(shift.openedAt).toLocaleString()}</td>
+                <td className="col-center" data-label="Status">{shift.status}</td>
+                <td className="col-num" data-label="Float">{money(shift.openingFloatPaise)}</td>
+                <td className="col-num" data-label="Counted">
                   {shift.countedCashPaise == null ? '—' : money(shift.countedCashPaise)}
                 </td>
                 {showForceClose ? (
-                  <td data-label="Action">
+                  <td className="col-center" data-label="Action">
                     {shift.status === 'OPEN' && onForceClose ? (
                       <button type="button" className="ghost" onClick={() => onForceClose(shift.id)}>
                         Force-close
@@ -355,8 +355,8 @@ export function ShiftPage({ onBack }: ShiftPageProps) {
               <thead>
                 <tr>
                   <th>Method</th>
-                  <th>Bills</th>
-                  <th>Amount</th>
+                  <th className="col-num">Bills</th>
+                  <th className="col-num">Amount</th>
                 </tr>
               </thead>
               <tbody>
@@ -368,8 +368,8 @@ export function ShiftPage({ onBack }: ShiftPageProps) {
                   current.payments.map((row) => (
                     <tr key={row.method}>
                       <td data-label="Method">{row.method}</td>
-                      <td data-label="Bills">{row.txCount}</td>
-                      <td data-label="Amount">{money(row.totalPaise)}</td>
+                      <td className="col-num" data-label="Bills">{row.txCount}</td>
+                      <td className="col-num" data-label="Amount">{money(row.totalPaise)}</td>
                     </tr>
                   ))
                 )}
@@ -379,9 +379,9 @@ export function ShiftPage({ onBack }: ShiftPageProps) {
             <table className="dashboard-table table-card-mobile">
               <thead>
                 <tr>
-                  <th>When</th>
+                  <th className="col-center">When</th>
                   <th>Type</th>
-                  <th>Amount</th>
+                  <th className="col-num">Amount</th>
                   <th>Reason</th>
                 </tr>
               </thead>
@@ -393,9 +393,9 @@ export function ShiftPage({ onBack }: ShiftPageProps) {
                 ) : (
                   current.movements.map((movement) => (
                     <tr key={movement.id}>
-                      <td data-label="When">{new Date(movement.createdAt).toLocaleString()}</td>
+                      <td className="col-center" data-label="When">{new Date(movement.createdAt).toLocaleString()}</td>
                       <td data-label="Type">{movement.type}</td>
-                      <td data-label="Amount">{money(movement.amountPaise)}</td>
+                      <td className="col-num" data-label="Amount">{money(movement.amountPaise)}</td>
                       <td data-label="Reason">{movement.reason}</td>
                     </tr>
                   ))
@@ -416,7 +416,7 @@ export function ShiftPage({ onBack }: ShiftPageProps) {
                         <option value="CASH_OUT">Cash out</option>
                       </select>
                     </td>
-                    <td data-label="Amount">
+                    <td className="col-num" data-label="Amount">
                       <input
                         inputMode="decimal"
                         value={movementRupees}
