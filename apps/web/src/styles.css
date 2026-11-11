@@ -1851,7 +1851,8 @@ button.icon-btn.done:active:not(:disabled) {
    cart scrolls internally and the Charge button never leaves the screen. */
 .pos-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 360px;
+  /* Cart only: payment lives in the Go & Print Bill popup, so the cart gets the full width. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   flex: 1;
   min-height: 0;
@@ -2003,9 +2004,6 @@ button.icon-btn.done:active:not(:disabled) {
 
 /* Narrower desktops: keep one row by dropping Items/Qty (still in the cart title). */
 @media (max-width: 1280px) {
-  .pos-grid {
-    grid-template-columns: minmax(0, 1fr) 320px;
-  }
   .pos-billbar-count {
     display: none;
   }
@@ -2205,6 +2203,17 @@ button.icon-btn.done:active:not(:disabled) {
   font-variant-numeric: tabular-nums;
 }
 
+/* Desktop: one line per product so more rows fit; full name is in the cell's title tooltip. */
+@media (min-width: 901px) {
+  .cart-table .cart-name {
+    display: block;
+    max-width: 340px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
 .cart-table .line-amount {
   font-weight: 600;
 }
@@ -2271,6 +2280,64 @@ button.icon-btn.done:active:not(:disabled) {
 
 .pos-fields input {
   min-width: 0;
+}
+
+/* Customer details: one full-width row above the cart so the cart gets the height. It must not
+   clip (no overflow:hidden) and must stack above the grid, or the name-suggestion list is cut off. */
+.pos-customerbar {
+  position: relative;
+  z-index: 4;
+  flex-shrink: 0;
+  overflow: visible;
+  padding: 8px 12px;
+}
+
+.pos-customerbar .pos-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pos-customerbar .pos-fields > * {
+  min-width: 0;
+}
+
+.pos-customerbar .customer-suggest {
+  flex: 1.4 1 180px;
+}
+
+.pos-customerbar input[aria-label='Customer phone'] {
+  flex: 1 1 130px;
+}
+
+.pos-customerbar input[aria-label='Customer age'] {
+  flex: 0 0 90px;
+}
+
+.pos-customerbar input[aria-label='Customer address'] {
+  flex: 2 1 200px;
+}
+
+.pos-customerbar input[aria-label='Prescribing doctor'] {
+  flex: 1.4 1 170px;
+}
+
+.pos-customerbar .settings-toggle {
+  flex: 0 1 auto;
+  font-size: 0.8rem;
+}
+
+/* Banners above the POS (subscription expiry, licence grace) are compact here only: every pixel
+   of height counts on a 720p till. Inline styles on the banners need !important to be overridden. */
+.app-main-pos .app-banner {
+  padding: 6px 12px !important;
+  margin-bottom: 8px !important;
+  font-size: 13px !important;
+}
+
+.app-main-pos .app-banner button {
+  padding: 4px 12px;
 }
 
 /* Payment stays reachable when the panel has to scroll on short screens. */
@@ -4583,3 +4650,24 @@ select {
     justify-content: center;
   }
 }
+
+/* Payment popup (Go & Print Bill / F9) */
+.pos-pay-modal { max-width: 440px; width: 100%; }
+.pos-pay-total { display: flex; align-items: baseline; justify-content: space-between; margin: 0 0 10px; font-size: 0.95rem; color: var(--text-2); }
+.pos-pay-total strong { font-size: 1.9rem; color: var(--primary); font-variant-numeric: tabular-nums; }
+.pos-pay-modal .pay-modes { margin: 6px 0 10px; }
+.pos-pay-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 14px; }
+
+/* Dismiss (X) on the subscription reminder: hides it for the rest of the day, nothing else. */
+.app-banner-close {
+  margin-left: auto;
+  background: transparent;
+  border: none;
+  color: inherit;
+  font-size: 1.25rem;
+  line-height: 1;
+  padding: 0 6px;
+  cursor: pointer;
+}
+.app-banner-close:hover { filter: none; opacity: 0.7; }
+.app-main-pos .app-banner .app-banner-close { padding: 0 6px; }
