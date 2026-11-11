@@ -174,6 +174,7 @@ export function App() {
       />
       {licenseWarning ? (
         <div
+          className="app-banner"
           style={{
             background: '#fef3c7',
             color: '#92400e',

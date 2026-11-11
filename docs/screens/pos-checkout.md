@@ -246,7 +246,7 @@ reads as the row's grand total next to the print action, not just another stat t
 
 **Keyboard shortcuts** (window `keydown`, ignored while any modal — payment, parked list, guard,
 either camera scanner, Find Invoice, Keys, or a sale detail view — is open, and with Ctrl/Alt/Meta
-held): `F1` focus search, `F2` new sale (same Clear guard), `F3` cycle Customer → Phone → Age → Address → Doctor,
+held): `F1` focus search, `F2` new sale (same Clear guard), `F3` cycle Phone → Customer name → Age → Address → Doctor,
 `F5` Hold bill, `F6` focus Cash Received (switches to Cash if needed), `F9` Go & Print Bill (same
 enabled conditions as the button). There is no `Esc` binding. Separately, each cart row's Qty and
 Dis% inputs carry their own **local** `keydown` handler (`handleCartRowKeyDown()`) — `Enter`
@@ -570,3 +570,20 @@ Started by **+ Add items** in any bill-detail modal (`pos:start-add-on` → `App
 
 ## Layout note: banners above the bill
 The subscription-expiry and licence-grace banners render above the POS content inside the same flex column (`.app-main-pos`). The bill bar always stays on screen: the cart/customer area shrinks instead. See `.claude/CLAUDE.md` (POS Checkout owns the viewport).
+
+## Layout: customer row on top, payment on the right
+The six customer fields (**Phone, Customer name**, Age, Address, Doctor, refill checkbox) sit in one full-width row above the cart (`.pos-customerbar`, no `overflow: hidden` so the name suggestions can overlay the cart). Phone is first; the name search dropdown still attaches an existing customer, then focus moves to Age. Payment (Cash/UPI/Card, Cash Received, quick amounts, Remaining Balance, store credit, loyalty) is a slim right column of at least 300px; at 1100px and below it stacks under the cart at full width and nothing is hidden. The subscription/licence banners are compact on this screen only (`.app-main-pos .app-banner`).
+
+## Payment popup, full-width cart (supersedes the right-hand payment column)
+- **Go & Print Bill (F9) opens a Payment popup** instead of charging at once. It shows the bill total, store credit and loyalty redemption (when the customer is eligible), **Select payment mode** (Cash / UPI / Card) and **Confirm & Print Bill**. Cash shows **Cash received** (pre-filled with the amount due, cursor in the box) and the **Remaining balance**; UPI and Card show only a confirmation line. **Enter** in the cash box or **F9** inside the popup confirms; **Esc** or Cancel closes it. One payment mode per bill, as before.
+- **F6** opens the popup on Cash. The global shortcuts are blocked while the popup is open.
+- The ₹100 / ₹200 / ₹500 / ₹1000 / Exact quick-amount buttons are removed.
+- The right-hand column is gone: the cart is full width. The cart **Amount** column now sits right after **Qty** so it is never scrolled out of view. The bottom bill bar (Subtotal / Discount / Bill Discount / GST / Total / Go & Print Bill) is unchanged.
+- The top-left "Last: INV / Print / Download PDF" bar and the "Sale complete" status line are removed; **Payment received** (after the sale) still has Print / Download PDF, and Find Invoice / Sales cover reprints.
+- Billing maths, store credit, loyalty, idempotency and printing are unchanged (`handleCheckout()` is the same function; the popup only collects the tender).
+
+## Dismissible subscription reminder
+The "Your subscription ends in N days" banner (`ExpiryBanner.tsx`, last 7 days) has an **×** that hides it in this browser for the rest of the **local calendar day**; it returns the next day until renewed. Stored in `localStorage` under `pos.expiryBanner.dismissed.<tenantId>.<userId>` as `{ expiresAt, day }`, so a renewal (new expiry) or another tenant/user never inherits it, and any storage failure leaves the banner visible. It is cosmetic only: server licence enforcement, the Renew button and Settings → Subscription are unchanged. The licence-grace box in `App.tsx` is not dismissible.
+
+## Cart product name: one line on desktop
+At ≥901px the cart's Product cell shows the name on a single line (`.cart-name`: `max-width: 340px`, ellipsis) so more rows fit; the cell's `title` carries the full name for the hover tooltip. Below 900px (card mode) names still wrap. Display only: the invoice PDF/HTML/80mm renderers are unchanged and print the complete name.

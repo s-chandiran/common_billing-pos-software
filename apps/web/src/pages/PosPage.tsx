@@ -187,6 +187,7 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
   const [phoneScannerOpen, setPhoneScannerOpen] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('CASH');
   const [cashReceived, setCashReceived] = useState('');
+  const [paymentChooserOpen, setPaymentChooserOpen] = useState(false);
   const [parkedBills, setParkedBills] = useState<ParkedBill[]>(() => loadParkedBills(userId));
   const [parkedListOpen, setParkedListOpen] = useState(false);
   const [cartGuard, setCartGuard] = useState<CartGuardPrompt | null>(null);
@@ -700,10 +701,10 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
     }
   }
 
-  /** F3: steps focus through Customer → Phone → Age → Address → Doctor, wrapping back to Customer.
-   *  Starts the cycle at Customer whenever focus is somewhere else entirely. */
+  /** F3: steps focus through Phone → Customer → Age → Address → Doctor, wrapping back to Phone.
+   *  Starts the cycle at Phone whenever focus is somewhere else entirely. */
   function cycleCustomerFields() {
-    const order = [customerNameRef, customerPhoneRef, customerAgeRef, customerAddressRef, doctorNameRef];
+    const order = [customerPhoneRef, customerNameRef, customerAgeRef, customerAddressRef, doctorNameRef];
     const active = document.activeElement;
     const currentIndex = order.findIndex((ref) => ref.current === active);
     const next = order[(currentIndex + 1) % order.length];
@@ -905,8 +906,9 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
       setLastSaleId(sale.id);
       setLastTotalPaise(totalPaise);
       setLastLoyaltyPointsEarned(sale.loyaltyPointsEarned);
+      setPaymentChooserOpen(false);
       setPaymentModalOpen(true);
-      setStatus(`Sale complete — ${sale.invoiceNumber}`);
+      setStatus(null);
       barcodeRef.current?.focus();
     } catch (err) {
       if (err instanceof ApiError && err.code === 'TERMINAL_NOT_REGISTERED') {
@@ -1021,9 +1023,48 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
     setCashReceived(dueRupees);
   }, [dueRupees, paymentMethod]);
 
+  /** Go & Print Bill / F9 opens the payment popup instead of charging straight away. */
+  function openPaymentChooser() {
+    if (cart.lines.length === 0 || checkoutLoading) return;
+    setError(null);
+    cashFollowsBill.current = true;
+    setCashReceived(paymentMethod === 'CASH' ? dueRupees : '');
+    setPaymentChooserOpen(true);
+  }
+
+  function closePaymentChooser() {
+    if (checkoutLoading) return;
+    setPaymentChooserOpen(false);
+    setError(null);
+    barcodeRef.current?.focus();
+  }
+
+  function handleChooserKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closePaymentChooser();
+    } else if (
+      event.key === 'F9' ||
+      (event.key === 'Enter' && (event.target as HTMLElement).tagName === 'INPUT')
+    ) {
+      event.preventDefault();
+      if (cart.lines.length > 0 && !checkoutLoading && cashSatisfied) void handleCheckout();
+    }
+  }
+
+  // Cash is the default tender: put the cursor straight in the Cash received box.
+  useEffect(() => {
+    if (paymentChooserOpen && paymentMethod === 'CASH') {
+      const id = window.setTimeout(() => cashRef.current?.focus(), 0);
+      return () => window.clearTimeout(id);
+    }
+    return undefined;
+  }, [paymentChooserOpen, paymentMethod]);
+
   // Handlers close over render-time state, so the single key listener reads the latest through a ref.
   shortcutsRef.current = {
     blocked:
+      paymentChooserOpen ||
       paymentModalOpen ||
       parkedListOpen ||
       cartGuard !== null ||
@@ -1034,47 +1075,194 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
       detailSaleId !== null,
     newSale: handleClearCart,
     park: handleParkBill,
-    charge: () => {
-      if (cart.lines.length > 0 && !checkoutLoading && cashSatisfied) void handleCheckout();
-    },
+    charge: openPaymentChooser,
     cash: () => {
-      if (paymentMethod === 'CASH') {
-        cashRef.current?.focus();
-      } else {
-        setPaymentMethod('CASH');
-        cashFollowsBill.current = true;
-        setCashReceived('');
-        setTimeout(() => cashRef.current?.focus(), 0);
-      }
+      // F6: open the payment popup on Cash.
+      if (cart.lines.length === 0 || checkoutLoading) return;
+      setPaymentMethod('CASH');
+      cashFollowsBill.current = true;
+      setCashReceived(dueRupees);
+      setError(null);
+      setPaymentChooserOpen(true);
     },
     customerCycle: cycleCustomerFields,
   };
 
   return (
     <div className="pos-content">
-      {lastInvoice && !paymentModalOpen ? (
-        <div className="pos-toolbar">
-          <span className="pill">Last: {lastInvoice}</span>
-          {lastSaleId ? (
-            <div className="receipt-actions">
+      {paymentChooserOpen ? (
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Payment"
+          onKeyDown={handleChooserKeyDown}
+        >
+          <div className="modal pos-pay-modal">
+            <div className="modal-header-row">
+              <h3>Payment</h3>
+            </div>
+            <p className="pos-pay-total">
+              <span>Bill total</span>
+              <strong>{formatPaise(amountDuePaise)}</strong>
+            </p>
+            {amountDuePaise !== totalPaise ? (
+              <p className="muted" style={{ margin: '0 0 8px', fontSize: '0.85rem' }}>
+                Bill {formatPaise(totalPaise)} — store credit / points applied.
+              </p>
+            ) : null}
+
+          {attachedCustomer && attachedCustomer.creditBalancePaise > 0 ? (
+            <div className="store-credit-block" style={{ margin: '8px 0' }}>
+              <label>
+                Use store credit (balance: {formatPaise(attachedCustomer.creditBalancePaise)})
+                <input
+                  inputMode="decimal"
+                  value={storeCreditInput}
+                  onChange={(e) => setStoreCreditInput(e.target.value)}
+                  placeholder="0.00"
+                  disabled={checkoutLoading}
+                />
+              </label>
               <button
                 type="button"
                 className="ghost"
-                onClick={() => void handlePrintReceipt()}
-                disabled={receiptBusy !== null}
+                disabled={checkoutLoading}
+                onClick={() =>
+                  setStoreCreditInput(
+                    (Math.min(attachedCustomer.creditBalancePaise, totalPaise) / 100).toFixed(2),
+                  )
+                }
               >
-                {receiptBusy === 'print' ? 'Preparing…' : 'Print'}
+                Use all
               </button>
-              <button
-                type="button"
-                className="ghost"
-                onClick={() => void handleDownloadPdf()}
-                disabled={receiptBusy !== null}
-              >
-                {receiptBusy === 'pdf' ? 'Preparing…' : 'Download PDF'}
-              </button>
+              {storeCreditAppliedPaise > 0 ? (
+                <p className="muted" style={{ fontSize: '0.85rem', margin: '4px 0 0' }}>
+                  {formatPaise(storeCreditAppliedPaise)} applied — {formatPaise(amountDuePaise)} still due.
+                </p>
+              ) : null}
             </div>
           ) : null}
+
+          {loyaltyActive && attachedCustomer ? (
+            <div className="loyalty-block" style={{ margin: '8px 0' }}>
+              <p style={{ margin: '0 0 4px' }}>
+                Loyalty points: <strong>{attachedCustomer.loyaltyPoints}</strong>
+                {loyalty && loyalty.pointValuePaise > 0
+                  ? ` (1 point = ${formatPaise(loyalty.pointValuePaise)})`
+                  : ''}
+              </p>
+              {attachedCustomer.loyaltyPoints > 0 ? (
+                <>
+                  <label>
+                    Redeem points
+                    <input
+                      inputMode="numeric"
+                      value={loyaltyPointsInput}
+                      onChange={(e) => setLoyaltyPointsInput(e.target.value.replace(/\D/g, ''))}
+                      placeholder="0"
+                      disabled={checkoutLoading}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={checkoutLoading}
+                    onClick={() => setLoyaltyPointsInput(String(attachedCustomer.loyaltyPoints))}
+                  >
+                    Use all
+                  </button>
+                </>
+              ) : null}
+              {redemption.points > 0 ? (
+                <p className="muted" style={{ fontSize: '0.85rem', margin: '4px 0 0' }}>
+                  {redemption.points} points = {formatPaise(redemption.discountPaise)} off —{' '}
+                  {formatPaise(amountDuePaise)} still due.
+                </p>
+              ) : null}
+              {loyaltyEarnPreview > 0 ? (
+                <p className="muted" style={{ fontSize: '0.85rem', margin: '4px 0 0' }}>
+                  This bill earns {loyaltyEarnPreview} points.
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+
+
+            <h3 className="pos-section-title">Select payment mode</h3>
+            <div className="pay-modes" role="group" aria-label="Payment method">
+              {PAYMENT_METHODS.map(({ method, label }) => (
+                <button
+                  key={method}
+                  type="button"
+                  className={`pay-mode${paymentMethod === method ? ' active' : ''}`}
+                  aria-pressed={paymentMethod === method}
+                  disabled={checkoutLoading}
+                  onClick={() => {
+                    setPaymentMethod(method);
+                    // A tendered amount belongs to one cash transaction only.
+                    cashFollowsBill.current = true;
+                    setCashReceived(method === 'CASH' ? dueRupees : '');
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {paymentMethod === 'CASH' ? (
+              <div className="cash-block">
+                <label className="cash-input">
+                  Cash received
+                  <input
+                    ref={cashRef}
+                    inputMode="decimal"
+                    value={cashReceived}
+                    onChange={(e) => {
+                      cashFollowsBill.current = false;
+                      setCashReceived(e.target.value);
+                    }}
+                    onFocus={(e) => e.currentTarget.select()}
+                    placeholder="0.00"
+                    disabled={checkoutLoading}
+                  />
+                </label>
+                {cash.kind === 'short' ? (
+                  <p className="cash-short">Short by {formatPaise(cash.shortPaise)}</p>
+                ) : null}
+                {cash.kind === 'ok' ? (
+                  <p className="cash-change">
+                    <span>Remaining balance</span>
+                    <strong>{formatPaise(cash.changePaise)}</strong>
+                  </p>
+                ) : null}
+                {cash.kind === 'empty' && cashReceived.trim() !== '' ? (
+                  <p className="cash-short">Enter a valid amount</p>
+                ) : null}
+              </div>
+            ) : (
+              <p className="muted" style={{ margin: '4px 0 0' }}>
+                Confirm that {formatPaise(amountDuePaise)} has been received by{' '}
+                {paymentMethod === 'UPI' ? 'UPI' : 'card'}.
+              </p>
+            )}
+
+            {error ? <p className="error">{error}</p> : null}
+
+            <div className="pos-pay-actions">
+              <button type="button" className="ghost" onClick={closePaymentChooser} disabled={checkoutLoading}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="checkout"
+                onClick={() => void handleCheckout()}
+                disabled={cart.lines.length === 0 || checkoutLoading || !cashSatisfied}
+              >
+                {checkoutLoading ? 'Processing…' : 'Confirm & Print Bill'}
+              </button>
+            </div>
+          </div>
         </div>
       ) : null}
 
@@ -1259,10 +1447,10 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
                 <ul className="keys-list">
                   <li><kbd>F1</kbd> Search medicine</li>
                   <li><kbd>F2</kbd> New sale</li>
-                  <li><kbd>F3</kbd> Customer → phone → age → address → doctor</li>
+                  <li><kbd>F3</kbd> Phone → customer name → age → address → doctor</li>
                   <li><kbd>F5</kbd> Hold bill</li>
-                  <li><kbd>F6</kbd> Cash / focus cash received</li>
-                  <li><kbd>F9</kbd> Go &amp; print bill</li>
+                  <li><kbd>F6</kbd> Payment popup on Cash</li>
+                  <li><kbd>F9</kbd> Go &amp; print bill (opens payment; F9 again confirms)</li>
                 </ul>
               </div>
               <div className="keys-group">
@@ -1337,6 +1525,101 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
       ) : null}
 
       {detailSaleId ? <SaleDetailModal saleId={detailSaleId} onClose={() => setDetailSaleId(null)} /> : null}
+
+      <section className="panel pos-customerbar" aria-label="Customer details">
+        <div className="pos-fields">
+          <input
+            ref={customerPhoneRef}
+            value={customerPhone}
+            onChange={(e) => setCustomerPhone(e.target.value)}
+            placeholder="📱 Phone number"
+            aria-label="Customer phone"
+          />
+          <div className="customer-suggest">
+            <input
+              ref={customerNameRef}
+              value={customerName}
+              onChange={(e) => setCustomerName(e.target.value)}
+              onFocus={() => {
+                if (customerMatches.length > 0) setShowCustomerMatches(true);
+              }}
+              onBlur={() => {
+                window.setTimeout(() => setShowCustomerMatches(false), 150);
+              }}
+              onKeyDown={handleCustomerNameKeyDown}
+              placeholder="Walk-in customer name"
+              aria-label="Customer name"
+              aria-autocomplete="list"
+              aria-expanded={showCustomerMatches}
+              aria-controls="customer-matches"
+            />
+            {showCustomerMatches && customerMatches.length > 0 ? (
+              <ul className="suggestions-list" id="customer-matches" role="listbox">
+                {customerMatches.map((customer, index) => {
+                  const detail = [
+                    customer.phone,
+                    customer.age != null ? `${customer.age} yrs` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
+                  return (
+                    <li key={customer.id} role="presentation">
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={index === activeCustomerIndex}
+                        className={index === activeCustomerIndex ? 'active' : undefined}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => selectCustomerMatch(customer)}
+                      >
+                        <span className="suggestion-name">{customer.name}</span>
+                        {detail ? <span className="suggestion-price">{detail}</span> : null}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : null}
+          </div>
+          <input
+            ref={customerAgeRef}
+            type="number"
+            min={0}
+            max={150}
+            step={1}
+            value={customerAge}
+            onChange={(e) => setCustomerAge(e.target.value)}
+            placeholder="Age"
+            aria-label="Customer age"
+          />
+          <input
+            ref={customerAddressRef}
+            value={customerAddress}
+            onChange={(e) => setCustomerAddress(e.target.value)}
+            className="pos-field-wide"
+            placeholder="Address"
+            aria-label="Customer address"
+            maxLength={500}
+          />
+          <input
+            ref={doctorNameRef}
+            value={doctorName}
+            onChange={(e) => setDoctorName(e.target.value)}
+            className="pos-field-wide"
+            placeholder="Prescribing doctor — Dr. Name"
+            aria-label="Prescribing doctor"
+          />
+          <label className="settings-toggle">
+            <input
+              type="checkbox"
+              checked={refillOptIn}
+              onChange={(e) => setRefillOptIn(e.target.checked)}
+              aria-label="Customer agrees to monthly refill reminders on WhatsApp"
+            />
+            Refill reminders on WhatsApp (customer agrees)
+          </label>
+        </div>
+      </section>
 
       <div className="pos-grid">
         <section className="pos-main">
@@ -1484,6 +1767,7 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
                       <th className="col-center">Expiry</th>
                       <th className="col-center">Unit</th>
                       <th className="col-center">Qty</th>
+                      <th className="num">Amount</th>
                       <th className="num">Strip Rate (excl. GST)</th>
                       <th className="num">Tablet Rate (excl. GST)</th>
                       <th className="num">MRP</th>
@@ -1491,7 +1775,6 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
                       <th className="num col-num">Dis ₹</th>
                       <th className="num">GST %</th>
                       <th className="num">GST Amt</th>
-                      <th className="num">Amount</th>
                       <th className="col-center" />
                     </tr>
                   </thead>
@@ -1509,8 +1792,8 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
                           title={`CGST ${gst.cgstRatePercent.toFixed(1)}% ${formatPaise(gst.cgstPaise)} · SGST ${gst.sgstRatePercent.toFixed(1)}% ${formatPaise(gst.sgstPaise)}`}
                         >
                           <td className="col-center" data-label="#">{index + 1}</td>
-                          <td data-label="Product">
-                            <strong>{line.name}</strong>
+                          <td data-label="Product" title={line.name}>
+                            <strong className="cart-name">{line.name}</strong>
                           </td>
                           <td data-label="Batch">{line.batchNumber ?? '-'}</td>
                           <td className="col-center" data-label="Expiry">{line.expiryDate ?? '-'}</td>
@@ -1605,6 +1888,7 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
                               </TooltipButton>
                             </div>
                           </td>
+                          <td className="num line-amount" data-label="Amount">{formatPaise(lineTotalPaise(line))}</td>
                           <td className="num" data-label="Strip Rate">
                             {formatPaise(lineStripRatePaise(line))}
                           </td>
@@ -1647,7 +1931,6 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
                           </td>
                           <td className="num" data-label="GST %">{gst.cgstRatePercent + gst.sgstRatePercent}%</td>
                           <td className="num" data-label="GST Amt">{formatPaise(gst.cgstPaise + gst.sgstPaise)}</td>
-                          <td className="num line-amount" data-label="Amount">{formatPaise(lineTotalPaise(line))}</td>
                           <td className="col-center" data-label="Remove">
                             <TooltipButton
                               type="button"
@@ -1672,257 +1955,6 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
           </div>
         </section>
 
-        <aside className="panel pos-checkout">
-          <h3 className="pos-section-title">Customer</h3>
-          <div className="pos-fields">
-            <div className="customer-suggest">
-              <input
-                ref={customerNameRef}
-                value={customerName}
-                onChange={(e) => setCustomerName(e.target.value)}
-                onFocus={() => {
-                  if (customerMatches.length > 0) setShowCustomerMatches(true);
-                }}
-                onBlur={() => {
-                  window.setTimeout(() => setShowCustomerMatches(false), 150);
-                }}
-                onKeyDown={handleCustomerNameKeyDown}
-                placeholder="Walk-in customer name"
-                aria-label="Customer name"
-                aria-autocomplete="list"
-                aria-expanded={showCustomerMatches}
-                aria-controls="customer-matches"
-              />
-              {showCustomerMatches && customerMatches.length > 0 ? (
-                <ul className="suggestions-list" id="customer-matches" role="listbox">
-                  {customerMatches.map((customer, index) => {
-                    const detail = [
-                      customer.phone,
-                      customer.age != null ? `${customer.age} yrs` : null,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ');
-                    return (
-                      <li key={customer.id} role="presentation">
-                        <button
-                          type="button"
-                          role="option"
-                          aria-selected={index === activeCustomerIndex}
-                          className={index === activeCustomerIndex ? 'active' : undefined}
-                          onMouseDown={(event) => event.preventDefault()}
-                          onClick={() => selectCustomerMatch(customer)}
-                        >
-                          <span className="suggestion-name">{customer.name}</span>
-                          {detail ? <span className="suggestion-price">{detail}</span> : null}
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              ) : null}
-            </div>
-            <input
-              ref={customerPhoneRef}
-              value={customerPhone}
-              onChange={(e) => setCustomerPhone(e.target.value)}
-              placeholder="📱 Phone number"
-              aria-label="Customer phone"
-            />
-            <input
-              ref={customerAgeRef}
-              type="number"
-              min={0}
-              max={150}
-              step={1}
-              value={customerAge}
-              onChange={(e) => setCustomerAge(e.target.value)}
-              placeholder="Age"
-              aria-label="Customer age"
-            />
-            <input
-              ref={customerAddressRef}
-              value={customerAddress}
-              onChange={(e) => setCustomerAddress(e.target.value)}
-              className="pos-field-wide"
-              placeholder="Address"
-              aria-label="Customer address"
-              maxLength={500}
-            />
-            <input
-              ref={doctorNameRef}
-              value={doctorName}
-              onChange={(e) => setDoctorName(e.target.value)}
-              className="pos-field-wide"
-              placeholder="Prescribing doctor — Dr. Name"
-              aria-label="Prescribing doctor"
-            />
-            <label className="settings-toggle">
-              <input
-                type="checkbox"
-                checked={refillOptIn}
-                onChange={(e) => setRefillOptIn(e.target.checked)}
-                aria-label="Customer agrees to monthly refill reminders on WhatsApp"
-              />
-              Refill reminders on WhatsApp (customer agrees)
-            </label>
-          </div>
-
-          {attachedCustomer && attachedCustomer.creditBalancePaise > 0 ? (
-            <div className="store-credit-block" style={{ margin: '8px 0' }}>
-              <label>
-                Use store credit (balance: {formatPaise(attachedCustomer.creditBalancePaise)})
-                <input
-                  inputMode="decimal"
-                  value={storeCreditInput}
-                  onChange={(e) => setStoreCreditInput(e.target.value)}
-                  placeholder="0.00"
-                  disabled={checkoutLoading}
-                />
-              </label>
-              <button
-                type="button"
-                className="ghost"
-                disabled={checkoutLoading}
-                onClick={() =>
-                  setStoreCreditInput(
-                    (Math.min(attachedCustomer.creditBalancePaise, totalPaise) / 100).toFixed(2),
-                  )
-                }
-              >
-                Use all
-              </button>
-              {storeCreditAppliedPaise > 0 ? (
-                <p className="muted" style={{ fontSize: '0.85rem', margin: '4px 0 0' }}>
-                  {formatPaise(storeCreditAppliedPaise)} applied — {formatPaise(amountDuePaise)} still due.
-                </p>
-              ) : null}
-            </div>
-          ) : null}
-
-          {loyaltyActive && attachedCustomer ? (
-            <div className="loyalty-block" style={{ margin: '8px 0' }}>
-              <p style={{ margin: '0 0 4px' }}>
-                Loyalty points: <strong>{attachedCustomer.loyaltyPoints}</strong>
-                {loyalty && loyalty.pointValuePaise > 0
-                  ? ` (1 point = ${formatPaise(loyalty.pointValuePaise)})`
-                  : ''}
-              </p>
-              {attachedCustomer.loyaltyPoints > 0 ? (
-                <>
-                  <label>
-                    Redeem points
-                    <input
-                      inputMode="numeric"
-                      value={loyaltyPointsInput}
-                      onChange={(e) => setLoyaltyPointsInput(e.target.value.replace(/\D/g, ''))}
-                      placeholder="0"
-                      disabled={checkoutLoading}
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    className="ghost"
-                    disabled={checkoutLoading}
-                    onClick={() => setLoyaltyPointsInput(String(attachedCustomer.loyaltyPoints))}
-                  >
-                    Use all
-                  </button>
-                </>
-              ) : null}
-              {redemption.points > 0 ? (
-                <p className="muted" style={{ fontSize: '0.85rem', margin: '4px 0 0' }}>
-                  {redemption.points} points = {formatPaise(redemption.discountPaise)} off —{' '}
-                  {formatPaise(amountDuePaise)} still due.
-                </p>
-              ) : null}
-              {loyaltyEarnPreview > 0 ? (
-                <p className="muted" style={{ fontSize: '0.85rem', margin: '4px 0 0' }}>
-                  This bill earns {loyaltyEarnPreview} points.
-                </p>
-              ) : null}
-            </div>
-          ) : null}
-
-          <div className="pos-payment">
-          <h3 className="pos-section-title">Payment</h3>
-          <div className="pay-modes" role="group" aria-label="Payment method">
-            {PAYMENT_METHODS.map(({ method, label }) => (
-              <button
-                key={method}
-                type="button"
-                className={`pay-mode${paymentMethod === method ? ' active' : ''}`}
-                aria-pressed={paymentMethod === method}
-                disabled={checkoutLoading}
-                onClick={() => {
-                  setPaymentMethod(method);
-                  // A tendered amount belongs to one cash transaction only.
-                  cashFollowsBill.current = true;
-                  setCashReceived('');
-                }}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          {paymentMethod === 'CASH' ? (
-            <div className="cash-block">
-              <label className="cash-input">
-                Cash Received
-                <input
-                  ref={cashRef}
-                  inputMode="decimal"
-                  value={cashReceived}
-                  onChange={(e) => {
-                    cashFollowsBill.current = false;
-                    setCashReceived(e.target.value);
-                  }}
-                  onFocus={(e) => e.currentTarget.select()}
-                  placeholder="0.00"
-                  disabled={checkoutLoading}
-                />
-              </label>
-              <div className="quick-cash">
-                {[100, 200, 500, 1000].map((amount) => (
-                  <button
-                    key={amount}
-                    type="button"
-                    disabled={checkoutLoading}
-                    onClick={() => {
-                      cashFollowsBill.current = false;
-                      setCashReceived(String(amount));
-                    }}
-                  >
-                    ₹{amount}
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  disabled={checkoutLoading || amountDuePaise <= 0}
-                  onClick={() => {
-                    cashFollowsBill.current = true;
-                    setCashReceived(dueRupees);
-                  }}
-                >
-                  Exact
-                </button>
-              </div>
-              {cash.kind === 'short' ? (
-                <p className="cash-short">Short by {formatPaise(cash.shortPaise)}</p>
-              ) : null}
-              {cash.kind === 'ok' ? (
-                <p className="cash-change">
-                  <span>Remaining Balance</span>
-                  <strong>{formatPaise(cash.changePaise)}</strong>
-                </p>
-              ) : null}
-              {cash.kind === 'empty' && cashReceived.trim() !== '' ? (
-                <p className="cash-short">Enter a valid amount</p>
-              ) : null}
-            </div>
-          ) : null}
-          </div>
-        </aside>
       </div>
 
       <div className="panel pos-billbar">
@@ -1980,8 +2012,8 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
             <button
               type="button"
               className="checkout"
-              onClick={() => void handleCheckout()}
-              disabled={cart.lines.length === 0 || checkoutLoading || !cashSatisfied}
+              onClick={openPaymentChooser}
+              disabled={cart.lines.length === 0 || checkoutLoading}
             >
               {checkoutLoading ? 'Processing…' : 'Go & Print Bill (F9)'}
             </button>
