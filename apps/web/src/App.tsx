@@ -181,6 +181,7 @@ export function App() {
             borderRadius: 8,
             marginBottom: 16,
             fontSize: 14,
+            flexShrink: 0,
           }}
         >
           {licenseWarning.message}

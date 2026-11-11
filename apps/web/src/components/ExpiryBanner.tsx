@@ -52,6 +52,7 @@ export function ExpiryBanner({ onRenew }: { onRenew: () => void }) {
         gap: 12,
         alignItems: 'center',
         flexWrap: 'wrap',
+        flexShrink: 0,
       }}
     >
       <span>
