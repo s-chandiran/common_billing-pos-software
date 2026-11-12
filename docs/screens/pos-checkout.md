@@ -568,6 +568,14 @@ the bill with a payment-total error); same-price splits match exactly.
 
 Started by **+ Add items** in any bill-detail modal (`pos:start-add-on` → `App.tsx` → `PosPage` `addOnFor` prop). On start: an open cart is **held as a parked bill** (never overwritten), the bill is reset, and the original bill's patient name/phone/age/address/doctor are pre-filled. A banner "Add-on to bill INV-…" sits above the status line with **✕ Not an add-on** to turn it back into an ordinary bill. Charge sends `parentSaleId` (also part of the retry key, so a changed link gets a new `clientTransactionId`); the server rejects a different customer, an earlier-day or voided/fully returned parent, and the message is shown as the usual checkout error. Parking keeps the link (`ParkedBill.addOnParent`, validated by `parseAddOnParent()` on load) and resuming restores it. New Bill / Clear and a successful Charge clear add-on mode. Known gap: if the cashier edits the pre-filled customer phone of a bill that had a customer, Charge fails with `409` rather than warning earlier. See `docs/domain/sale-add-on-bill.md`.
 
+## Reorder mode
+
+Started by **Load into POS** in `ReorderModal` (Sales header or bill detail → `pos:start-reorder` → `App.tsx` → `PosPage` `reorderFrom` prop). As with add-ons, an open cart is **held as a parked bill**, the bill is reset, and the source bill's patient name/phone/age/address/doctor are pre-filled (the customer is not enforced). Each line is added with `addReorderLine()` (`lib/reorder.ts`): quantity in base units, capped by sellable stock minus what the cart already holds, and switched to Tablet mode through `setUnitMode()` when it is not a whole number of strips. Lines that could not get their full quantity are named in the error line. A banner "Reorder of bill INV-…" with **✕ Not a reorder** sits above the status line. Charge sends `reorderSourceSaleId` (also in the retry key); a new invoice number is issued as for any sale. Parking keeps the link (`ParkedBill.reorderSource`, `parseReorderSource()`; older parked records load as `null`). New Bill / Clear and a successful Charge clear it. See `docs/domain/sale-reorder.md`.
+
+## Invoice number hint
+
+While the cart has items, a muted line reads "Invoice no. assigned on Charge — keep adding items until then; they all go on one bill." The number is issued inside the sale transaction only (no reservation, so no sequence gaps).
+
 ## Layout note: banners above the bill
 The subscription-expiry and licence-grace banners render above the POS content inside the same flex column (`.app-main-pos`). The bill bar always stays on screen: the cart/customer area shrinks instead. See `.claude/CLAUDE.md` (POS Checkout owns the viewport).
 

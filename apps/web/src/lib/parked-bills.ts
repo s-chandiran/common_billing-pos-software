@@ -1,5 +1,6 @@
 import type { CartLine } from './cart.js';
 import { parseAddOnParent, type AddOnParent } from './add-on-bill.js';
+import { parseReorderSource, type ReorderSource } from './reorder.js';
 
 /** A checkout suspended by the cashier. Parking never creates a sale and never touches stock —
  *  this is only the POS screen's own state, saved so another customer can be served meanwhile. */
@@ -24,6 +25,9 @@ export interface ParkedBill {
   /** Set when the parked bill is an add-on to an earlier bill; restored on resume so the
    *  link is not lost. docs/domain/sale-add-on-bill.md. */
   addOnParent: AddOnParent | null;
+  /** Set when the parked bill is a reorder of an earlier bill; restored on resume so the audit
+   *  link is still sent at Charge. docs/domain/sale-reorder.md. Absent on older records. */
+  reorderSource: ReorderSource | null;
 }
 
 const FIRST_NUMBER = 101;
@@ -56,6 +60,7 @@ function hydrate(bill: ParkedBill): ParkedBill {
     billDiscountPaise: typeof bill.billDiscountPaise === 'number' ? bill.billDiscountPaise : 0,
     remark: typeof bill.remark === 'string' ? bill.remark : '',
     addOnParent: parseAddOnParent(bill.addOnParent),
+    reorderSource: parseReorderSource(bill.reorderSource),
   };
 }
 

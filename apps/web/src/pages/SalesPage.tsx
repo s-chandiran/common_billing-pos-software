@@ -12,6 +12,7 @@ import { ApiError } from '../api/client.js';
 import { downloadBlob, printReceiptHtml } from '../lib/print.js';
 import { getAccessToken, userHasPermission } from '../lib/session.js';
 import { SaleDetailModal } from '../components/SaleDetailModal.js';
+import { ReorderModal } from '../components/ReorderModal.js';
 import { ReturnModal } from '../components/ReturnModal.js';
 import { IconEye } from '../components/ActionIcons.js';
 import { TooltipButton } from '../components/TooltipButton.js';
@@ -65,6 +66,9 @@ export function SalesPage() {
 
   const canReturn = userHasPermission('sales.return');
   const canVoid = userHasPermission('sales.void');
+  // Reorder creates a new sale, so it needs the till permission (docs/domain/sale-reorder.md).
+  const canReorder = userHasPermission('sales.create');
+  const [reorderOpen, setReorderOpen] = useState(false);
 
   // Reuse the same clientTransactionId when retrying an identical void after a failure (same
   // convention as PosPage's checkout / ReturnModal) — any change of target sale produces a new id.
@@ -183,6 +187,11 @@ export function SalesPage() {
           <h2>Sales</h2>
           <p className="muted">Every bill raised at this pharmacy — search, filter and reprint.</p>
         </div>
+        {canReorder ? (
+          <button type="button" onClick={() => setReorderOpen(true)}>
+            ↻ Reorder
+          </button>
+        ) : null}
       </div>
 
       <div className="stat-grid">
@@ -203,7 +212,7 @@ export function SalesPage() {
                 setSearch(e.target.value);
                 resetToFirstPage();
               }}
-              placeholder="Invoice number or patient name"
+              placeholder="Invoice number, patient name or phone"
               autoComplete="off"
             />
           </label>
@@ -404,6 +413,7 @@ export function SalesPage() {
         )}
       </section>
       {detailId ? <SaleDetailModal saleId={detailId} onClose={() => setDetailId(null)} /> : null}
+      {reorderOpen ? <ReorderModal onClose={() => setReorderOpen(false)} /> : null}
       {returnTargetId ? (
         <ReturnModal
           saleId={returnTargetId}

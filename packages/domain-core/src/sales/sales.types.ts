@@ -67,6 +67,10 @@ export interface CreateSaleRequest {
    *  (same shop, COMPLETED, same shop-local day, same customer) under a row lock and links
    *  the new sale to that sale's root. docs/domain/sale-add-on-bill.md. */
   parentSaleId?: string | null;
+  /** Reorder (repeat purchase): the earlier sale this one was started from. Verified
+   *  shop-scoped inside the sale transaction and recorded only as a `SALE_REORDER_CREATED`
+   *  audit row — never copied into prices, batches or payments. docs/domain/sale-reorder.md. */
+  reorderSourceSaleId?: string | null;
   notes?: string | null;
   doctorName?: string | null;
   patientName?: string | null;

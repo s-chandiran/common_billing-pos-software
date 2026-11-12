@@ -29,6 +29,7 @@ import { recordLoyaltyEntry } from '../loyalty-ledger.js';
 import { enqueue as enqueueNotification } from './outbox.repository.js';
 import { normalizePhone } from '../../notifications/phone.js';
 import { shopLocalClock } from './reports.repository.js';
+import { buildNameLikePattern } from './catalog.repository.js';
 import type mysql from 'mysql2/promise';
 
 type IdempotencyRow = {
@@ -166,6 +167,20 @@ export class SqliteSalesRepository implements SalesRepository {
         ? await this.resolveAddOnParent(tx, request, createdAt)
         : null;
 
+      // Reorder (docs/domain/sale-reorder.md, BR-RO-010): the source bill is only a
+      // reference. Verified shop-scoped (a foreign/unknown id is a 404) and read, never
+      // locked or written — any status is a valid source (RO-3).
+      const reorderSource = request.reorderSourceSaleId
+        ? await tx.get<{ id: string; invoice_number: string }>(
+            'SELECT id, invoice_number FROM sales WHERE shop_id = ? AND id = ?',
+            request.shopId,
+            request.reorderSourceSaleId,
+          )
+        : null;
+      if (request.reorderSourceSaleId && !reorderSource) {
+        throw new DomainError('NOT_FOUND', 'Reorder source bill not found');
+      }
+
       // A customer id from the client is not proof of ownership: a foreign or
       // soft-deleted id must fail the sale, never link it to another pharmacy's record.
       // Row-locked here (not just read) because spending store credit below reads and
@@ -300,6 +315,21 @@ export class SqliteSalesRepository implements SalesRepository {
               invoiceNumber,
               parentSaleId: parentLink.rootSaleId,
               parentInvoiceNumber: parentLink.rootInvoiceNumber,
+            },
+          });
+        }
+
+        if (reorderSource) {
+          await writeAuditLog(tx, {
+            shopId: commit.shopId,
+            userId: commit.createdBy ?? null,
+            action: 'SALE_REORDER_CREATED',
+            entityType: 'sale',
+            entityId: commit.saleId,
+            metadata: {
+              invoiceNumber,
+              sourceSaleId: reorderSource.id,
+              sourceInvoiceNumber: reorderSource.invoice_number,
             },
           });
         }
@@ -1174,6 +1204,8 @@ export class SqliteSalesRepository implements SalesRepository {
     parentSale: { id: string; invoiceNumber: string } | null;
     items: Array<{
       saleItemId: string;
+      /** Product identity, for the reorder preview (docs/domain/sale-reorder.md). */
+      productId: string;
       productName: string;
       batchNumber: string | null;
       expiryDate: string | null;
@@ -1224,6 +1256,7 @@ export class SqliteSalesRepository implements SalesRepository {
 
     const itemRows = await this.db.all<{
       sale_item_id: string;
+      product_id: string;
       product_name: string;
       batch_number: string | null;
       expiry_date: string | null;
@@ -1240,7 +1273,7 @@ export class SqliteSalesRepository implements SalesRepository {
       returned_quantity: number;
       units_per_pack: number | null;
     }>(
-      `SELECT si.id AS sale_item_id, p.name AS product_name, si.batch_number, si.expiry_date,
+      `SELECT si.id AS sale_item_id, si.product_id, p.name AS product_name, si.batch_number, si.expiry_date,
               COALESCE(si.hsn_code, p.hsn_code) AS hsn_code,
               COALESCE(si.pack_size, p.pack_size) AS pack_size,
               si.mrp_paise,
@@ -1276,6 +1309,7 @@ export class SqliteSalesRepository implements SalesRepository {
           : null,
       items: itemRows.map((r) => ({
         saleItemId: r.sale_item_id,
+        productId: r.product_id,
         productName: r.product_name,
         batchNumber: r.batch_number,
         expiryDate: r.expiry_date,
@@ -1386,9 +1420,16 @@ export class SqliteSalesRepository implements SalesRepository {
       params.push(filters.customerId);
     }
 
-    if (filters.q) {
-      where.push('(s.invoice_number LIKE ? OR s.patient_name LIKE ?)');
-      params.push(`%${filters.q}%`, `%${filters.q}%`);
+    const term = filters.q?.trim();
+    if (term) {
+      // Invoice number, patient name or patient phone — the three ways a cashier finds a
+      // previous bill for a reorder (docs/domain/sale-reorder.md). LIKE metacharacters in
+      // the search box are literal, never wildcards.
+      const pattern = buildNameLikePattern(term, 'CONTAINS');
+      where.push(
+        `(s.invoice_number LIKE ? ESCAPE '\\\\' OR s.patient_name LIKE ? ESCAPE '\\\\' OR s.patient_phone LIKE ? ESCAPE '\\\\')`,
+      );
+      params.push(pattern, pattern, pattern);
     }
     if (filters.from) {
       where.push('s.created_at >= ?');

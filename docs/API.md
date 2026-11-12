@@ -747,6 +747,15 @@ See `docs/domain/sale-add-on-bill.md`. Source of truth: `routes/sales.routes.ts`
 - `GET /v1/sales` — each row adds `parentInvoiceNumber: string | null`.
 - `invoice.pdf`, `invoice.html`, `receipt.html` print one "Add-on to Bill INV-…" line on an add-on.
 
+## Reorder / repeat purchase (no migration)
+
+See `docs/domain/sale-reorder.md`. Source of truth: `routes/sales.routes.ts`, `application/sale-reorder.service.ts`, `sales.repository.ts`.
+
+- `GET /v1/sales/:id/reorder-preview` (`sales.create` — a CASHIER has no `products.view`) — read-only. `404` for an unknown/foreign bill. Returns `{ source: { id, invoiceNumber, createdAt, customerId, patientName, patientPhone, patientAge, patientAddress, doctorName }, lines: [{ productId, productName, product: Product | null, previousQuantity, suggestedQuantity, issue: 'INACTIVE' | 'OUT_OF_STOCK' | 'PARTIAL_STOCK' | null }] }`. Lines are grouped by product (FEFO splits merged); `suggestedQuantity` = sold − returned; `product` is today's shop-scoped product (same shape as product search, sellable `availableQuantity`). Any source status is accepted.
+- `POST /v1/sales` — optional `reorderSourceSaleId` (uuid). Verified `shop_id = ? AND id = ?` inside the sale transaction (`404 NOT_FOUND` otherwise); writes a `SALE_REORDER_CREATED` audit row `{ invoiceNumber, sourceSaleId, sourceInvoiceNumber }`. Nothing else changes: prices, FEFO, GST, payments are today's. Part of the request hash, so it is covered by `clientTransactionId` idempotency.
+- `GET /v1/sales/:id` — each `items[]` entry adds `productId`.
+- `GET /v1/sales?q=` — now also matches `patient_phone`; `%`, `_` and `\` in `q` are literal (escaped via `buildNameLikePattern()`).
+
 ## Customer loyalty — earned/balance columns (migrations 059–060)
 
 `Customer` objects (`GET /v1/customers`, `GET /v1/customers/:id`) now also include `loyaltyEarnedNet` — points earned net of returns/voids, floored at 0, computed from `sales`/`sale_returns`/`sale_voids` directly (see `docs/DATABASE.md`). Unaffected by redemption; only `loyaltyPoints` (the balance) drops when points are spent. `POST /v1/sales` response already carried `loyaltyPointsEarned` — now also shown in the POS payment-confirmation panel.

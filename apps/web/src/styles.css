@@ -3380,6 +3380,31 @@ input[type='number']::-webkit-inner-spin-button {
   }
 }
 
+/* Reorder modal (docs/domain/sale-reorder.md): a 6-column preview table with long pharmacy
+   product names needs real width, or every row wraps to 10+ lines inside the 560px
+   .modal-wide box and the Qty column runs off the edge. table-layout: fixed with a
+   <colgroup> keeps the Medicine column flexible and every other column a sane fixed size;
+   the name itself is single-line + ellipsis on desktop (full text on hover via `title`,
+   same pattern as .cart-name) so a long composition line never blows up row height. */
+.modal.reorder-modal {
+  width: min(920px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+}
+
+.reorder-table {
+  table-layout: fixed;
+}
+
+@media (min-width: 901px) {
+  .reorder-table .medicine-name {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
 /* The combined Edit product modal — product fields + every batch in one scrollable body,
    with the header and the Save button/error pinned outside the scroll area so they stay
    visible regardless of how many batches a product has. */

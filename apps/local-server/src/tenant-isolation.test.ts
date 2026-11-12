@@ -191,6 +191,7 @@ describe.skipIf(!hasDb)('tenant isolation', () => {
       ['product batches', (p) => `/v1/products/${p.productId}/batches`],
       ['customer', (p) => `/v1/customers/${p.customerId}`],
       ['sale detail', (p) => `/v1/sales/${p.saleId}`],
+      ['reorder preview', (p) => `/v1/sales/${p.saleId}/reorder-preview`],
       ['invoice.html', (p) => `/v1/sales/${p.saleId}/invoice.html`],
       ['receipt.html', (p) => `/v1/sales/${p.saleId}/receipt.html`],
       ['invoice.pdf', (p) => `/v1/sales/${p.saleId}/invoice.pdf`],
@@ -285,6 +286,16 @@ describe.skipIf(!hasDb)('tenant isolation', () => {
       expect(res.statusCode).toBe(404);
       const own = await inject('GET', `/v1/sales/${a.saleId}`, a);
       expect(own.json().data.addOns).toEqual([]);
+    });
+
+    it('reorder from an A sale on the B till', async () => {
+      const res = await inject('POST', '/v1/sales', b, {
+        clientTransactionId: randomUUID(),
+        reorderSourceSaleId: a.saleId,
+        items: [{ productId: b.productId, quantity: 1 }],
+        payments: [{ method: 'CASH', amountPaise: 1000 }],
+      });
+      expect(res.statusCode).toBe(404);
     });
 
     it('reset A user password and revoke A terminal', async () => {
