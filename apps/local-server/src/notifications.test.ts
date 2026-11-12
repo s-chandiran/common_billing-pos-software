@@ -116,6 +116,10 @@ describe.skipIf(!dbConfigured)('whatsapp invoice notifications', () => {
       loadInvoiceView: (sid, saleId) =>
         loadInvoiceView(db.db, salesRepo, tempDir, sid, saleId),
     };
+    // Other suites sharing this scratch DB (sales, reorder) ring up bills with a patient
+    // phone, which enqueues invoice notifications. The assertions below count the whole
+    // table, so start from empty — afterEach alone only cleans up after this file's tests.
+    await db.db.run('DELETE FROM notification_outbox');
   });
 
   afterAll(async () => {

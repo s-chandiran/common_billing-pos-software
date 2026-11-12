@@ -9,6 +9,7 @@ import { LoginPage } from './pages/LoginPage.js';
 import { SignupPage } from './pages/SignupPage.js';
 import { PosPage } from './pages/PosPage.js';
 import { START_ADD_ON_EVENT, type AddOnTarget } from './lib/add-on-bill.js';
+import { START_REORDER_EVENT, type ReorderTarget } from './lib/reorder.js';
 import { ShiftPage } from './pages/ShiftPage.js';
 import { DashboardPage } from './pages/DashboardPage.js';
 import { ProductsPage } from './pages/ProductsPage.js';
@@ -61,6 +62,8 @@ export function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('info');
   // An add-on bill requested from any bill-detail modal; PosPage consumes it and clears it.
   const [addOnFor, setAddOnFor] = useState<AddOnTarget | null>(null);
+  // A reorder requested from the reorder modal; PosPage consumes it and clears it.
+  const [reorderFrom, setReorderFrom] = useState<ReorderTarget | null>(null);
 
   useEffect(() => {
     function handleStartAddOn(event: Event) {
@@ -69,8 +72,18 @@ export function App() {
       setAddOnFor(target);
       setView('pos');
     }
+    function handleStartReorder(event: Event) {
+      const target = (event as CustomEvent<ReorderTarget>).detail;
+      if (!target) return;
+      setReorderFrom(target);
+      setView('pos');
+    }
     window.addEventListener(START_ADD_ON_EVENT, handleStartAddOn);
-    return () => window.removeEventListener(START_ADD_ON_EVENT, handleStartAddOn);
+    window.addEventListener(START_REORDER_EVENT, handleStartReorder);
+    return () => {
+      window.removeEventListener(START_ADD_ON_EVENT, handleStartAddOn);
+      window.removeEventListener(START_REORDER_EVENT, handleStartReorder);
+    };
   }, []);
 
   // A session that can no longer be refreshed must land on Login, not leave the
@@ -194,6 +207,8 @@ export function App() {
           onOpenShift={() => openScreen('shift')}
           addOnFor={addOnFor}
           onAddOnStarted={() => setAddOnFor(null)}
+          reorderFrom={reorderFrom}
+          onReorderStarted={() => setReorderFrom(null)}
         />
       ) : null}
       {view === 'shift' && userHasPermission('sales.create') ? <ShiftPage onBack={() => openScreen('pos')} /> : null}

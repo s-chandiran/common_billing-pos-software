@@ -54,6 +54,7 @@ function bill(id: string, number: number, overrides: Partial<ParkedBill> = {}): 
     billDiscountPaise: 0,
     remark: '',
     addOnParent: null,
+    reorderSource: null,
     ...overrides,
   };
 }
@@ -93,6 +94,16 @@ describe('parked bill storage', () => {
 
     sessionStorage.setItem('pos.parkedBills.user-addon', JSON.stringify([{ ...linked, addOnParent: { saleId: 5 } }]));
     expect(loadParkedBills('user-addon')[0]?.addOnParent).toBeNull();
+  });
+
+  it('round-trips a reorder source and treats a missing one as null', () => {
+    const linked = bill('a', 101, { reorderSource: { saleId: 's-2', invoiceNumber: 'INV-20261012-004' } });
+    saveParkedBills('user-reorder', [linked]);
+    expect(loadParkedBills('user-reorder')[0]?.reorderSource).toEqual({ saleId: 's-2', invoiceNumber: 'INV-20261012-004' });
+
+    const { reorderSource: _dropped, ...legacy } = linked;
+    sessionStorage.setItem('pos.parkedBills.user-reorder', JSON.stringify([legacy]));
+    expect(loadParkedBills('user-reorder')[0]?.reorderSource).toBeNull();
   });
 
   it('round-trips cart lines, payment method and customer fields', () => {

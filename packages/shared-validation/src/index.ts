@@ -253,6 +253,9 @@ export const createSaleSchema = z.object({
   /** Makes this sale an add-on bill of a completed sale from the same shop and shop-local day.
    *  Verified server-side inside the sale transaction. docs/domain/sale-add-on-bill.md. */
   parentSaleId: uuidSchema.optional(),
+  /** Reorder: the earlier sale of the same shop this one was started from. Audit link only —
+   *  prices, batches and payments are always today's. docs/domain/sale-reorder.md. */
+  reorderSourceSaleId: uuidSchema.optional(),
   notes: z.string().max(500).optional(),
   doctorName: z.string().max(200).optional().nullable(),
   patientName: z.string().max(200).optional().nullable(),

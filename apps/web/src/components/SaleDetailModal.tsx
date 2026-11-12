@@ -5,6 +5,7 @@ import { ApiError } from '../api/client.js';
 import { getAccessToken, userHasPermission } from '../lib/session.js';
 import { requestAddOn } from '../lib/add-on-bill.js';
 import { TooltipButton } from './TooltipButton.js';
+import { ReorderModal } from './ReorderModal.js';
 
 const STATUS_LABELS: Record<string, string> = {
   COMPLETED: 'Completed',
@@ -44,16 +45,22 @@ export function SaleDetailModal({ saleId, onClose }: SaleDetailModalProps) {
     };
   }, [token, saleId]);
 
+  const [reorderOpen, setReorderOpen] = useState(false);
+
   useEffect(() => {
+    // While the reorder modal is open on top, Escape belongs to it alone.
+    if (reorderOpen) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [onClose, reorderOpen]);
 
   // Server-computed eligibility (COMPLETED + today's shop-local day); POST /v1/sales re-checks.
   const canAddItems = Boolean(sale?.addOnEligible) && userHasPermission('sales.create');
+  // Reorder works from any bill (RO-3) — the source is only a reference.
+  const canReorder = Boolean(sale && sale.items.length > 0) && userHasPermission('sales.create');
 
   function handleAddItems() {
     if (!sale) return;
@@ -155,16 +162,35 @@ export function SaleDetailModal({ saleId, onClose }: SaleDetailModalProps) {
                   : '—'}
               </span>
             </div>
-            {canAddItems ? (
-              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                <TooltipButton
-                  type="button"
-                  tooltip="Customer wants more items: start a new bill linked to this one. This bill is not changed."
-                  onClick={handleAddItems}
-                >
-                  + Add items
-                </TooltipButton>
+            {canAddItems || canReorder ? (
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                {canReorder ? (
+                  <TooltipButton
+                    type="button"
+                    className={canAddItems ? 'ghost' : undefined}
+                    tooltip="Repeat purchase: start a NEW bill with these medicines at today's price and stock. This bill is not changed."
+                    onClick={() => setReorderOpen(true)}
+                  >
+                    ↻ Reorder
+                  </TooltipButton>
+                ) : null}
+                {canAddItems ? (
+                  <TooltipButton
+                    type="button"
+                    tooltip="Customer wants more items: start a new bill linked to this one. This bill is not changed."
+                    onClick={handleAddItems}
+                  >
+                    + Add items
+                  </TooltipButton>
+                ) : null}
               </div>
+            ) : null}
+            {reorderOpen ? (
+              <ReorderModal
+                saleId={sale.id}
+                onClose={() => setReorderOpen(false)}
+                onLoaded={onClose}
+              />
             ) : null}
           </>
         ) : null}

@@ -102,6 +102,16 @@ Decided 2026-11-11: an add-on is a new sale linked to the original (`parent_sale
 - **AO-5.** Parent is a walk-in (no customer): may the add-on have no customer or a different one? *Proposed:* allowed.
 - **AO-6.** Error responses with correlation IDs (asked in the draft) — not present in today's error handler. Out of scope here? *TBD — needs confirmation.*
 
+## Sale reorder / repeat purchase (`docs/domain/sale-reorder.md`) — RO-1 to RO-4 approved as proposed (2026-11-12), implemented; RO-5 open (client's accountant)
+
+Decided 2026-11-12: invoice number stays assigned on Charge (no pre-reservation); reorder link is an audit row only (`SALE_REORDER_CREATED`, no migration); entry from the Sales screen and bill detail, loading into POS Checkout.
+
+- **RO-1.** A line has less sellable stock than suggested: add the available quantity or skip the line? *Proposed:* add what is available and keep the shortfall badge visible.
+- **RO-2.** Subtract returned quantities from the suggested quantity? *Proposed:* yes, `sold − returned`; fully returned lines shown unticked.
+- **RO-3.** May a `VOID` or `CANCELLED` bill be a reorder source? *Proposed:* yes, as a read-only reference.
+- **RO-4.** Audit draft-time cart edits (requirement §8 "draft item added / quantity changed")? *Proposed:* no — drafts never reach the server; audit the committed sale and the reorder link only.
+- **RO-5 (for the client's GST accountant).** Invoice numbers are unique and consecutive per shop **per day** (`INV-<date>-NNN`), not a single financial-year series. Confirm this satisfies CGST Rule 46, and confirm the linked add-on invoice (already built) is the accepted treatment for items added after a bill is finalized.
+
 ## Purchase QR import (`docs/domain/purchase-qr-import.md`) — open, asked of the client
 
 - **OQ-QR-1.** Please send 3 real supplier invoices that carry a QR. Are they all GST e-invoice QRs? Small suppliers below the e-invoicing threshold may have none. *Assumed:* GST e-invoice QR (header data only, no medicine lines).

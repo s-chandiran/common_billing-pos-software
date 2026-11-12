@@ -11,6 +11,8 @@ import type { DatabaseConnection } from '../infrastructure/database/connection.j
 import { isSessionRevoked } from '../infrastructure/database/repositories/auth.repository.js';
 import { SqliteSalesRepository } from '../infrastructure/database/repositories/sales.repository.js';
 import { SqlTenantRepository } from '../infrastructure/database/repositories/tenant.repository.js';
+import { SqliteCatalogRepository } from '../infrastructure/database/repositories/catalog.repository.js';
+import { buildReorderPreview } from '../application/sale-reorder.service.js';
 import { hashReturnRequest, hashSaleRequest, hashVoidRequest } from '../infrastructure/sales/request-hash.js';
 import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
 import { loadInvoiceView as loadInvoiceViewFor } from '../application/invoice-view.service.js';
@@ -34,6 +36,7 @@ export async function registerSalesRoutes(
   licenseEnforcementDisabled = false,
 ): Promise<void> {
   const salesRepo = new SqliteSalesRepository(db.db, db.pool);
+  const catalogRepo = new SqliteCatalogRepository(db.db, db.pool);
   const salesService = new SalesService({
     salesRepo,
     allocateFefo: (batches, requestedQty, today) =>
@@ -131,6 +134,7 @@ export async function registerSalesRoutes(
           : {}),
         ...(body.customerId !== undefined ? { customerId: body.customerId } : {}),
         ...(body.parentSaleId !== undefined ? { parentSaleId: body.parentSaleId } : {}),
+        ...(body.reorderSourceSaleId !== undefined ? { reorderSourceSaleId: body.reorderSourceSaleId } : {}),
         ...(body.notes !== undefined ? { notes: body.notes } : {}),
         ...(body.doctorName !== undefined ? { doctorName: body.doctorName } : {}),
         ...(body.patientName !== undefined ? { patientName: body.patientName } : {}),
@@ -201,6 +205,20 @@ export async function registerSalesRoutes(
       const sale = await salesRepo.findSaleDetail(requireShopId(request), id);
       if (!sale) throw AppError.notFound('Sale not found');
       reply.send({ success: true, data: sale, requestId: request.id });
+    },
+  );
+
+  // Reorder preview (docs/domain/sale-reorder.md). Gated on `sales.create`, like product
+  // search: it returns today's products for the POS cart, and a CASHIER has no
+  // `products.view`. Read-only; the source bill is only looked up `shop_id = ? AND id = ?`.
+  app.get(
+    '/v1/sales/:id/reorder-preview',
+    { preHandler: [...protectedPreHandlers, authorize('sales.create')] },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const preview = await buildReorderPreview(salesRepo, catalogRepo, requireShopId(request), id);
+      if (!preview) throw AppError.notFound('Sale not found');
+      reply.send({ success: true, data: preview, requestId: request.id });
     },
   );
 
