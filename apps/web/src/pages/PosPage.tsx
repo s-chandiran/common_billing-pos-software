@@ -64,6 +64,7 @@ import {
   type ParkedBill,
 } from '../lib/parked-bills.js';
 import type { AddOnParent, AddOnTarget } from '../lib/add-on-bill.js';
+import { addReorderLine, type ReorderSource, type ReorderTarget } from '../lib/reorder.js';
 import { downloadBlob, printReceiptHtml } from '../lib/print.js';
 import { getAccessToken, getStoredUser } from '../lib/session.js';
 
@@ -127,9 +128,18 @@ interface PosPageProps {
   /** Set when a bill-detail "+ Add items" asked for an add-on bill; cleared via onAddOnStarted. */
   addOnFor?: AddOnTarget | null;
   onAddOnStarted?: () => void;
+  /** Set when the reorder modal loaded an earlier bill; cleared via onReorderStarted. */
+  reorderFrom?: ReorderTarget | null;
+  onReorderStarted?: () => void;
 }
 
-export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPageProps) {
+export function PosPage({
+  onOpenShift,
+  addOnFor = null,
+  onAddOnStarted,
+  reorderFrom = null,
+  onReorderStarted,
+}: PosPageProps) {
   const token = getAccessToken();
   const userId = getStoredUser()?.id ?? 'anonymous';
   const barcodeRef = useRef<HTMLInputElement>(null);
@@ -195,6 +205,8 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
   const [remark, setRemark] = useState('');
   // The earlier bill this checkout is an add-on to (docs/domain/sale-add-on-bill.md).
   const [addOnParent, setAddOnParent] = useState<AddOnParent | null>(null);
+  // The earlier bill this checkout is a reorder of — audit link only (docs/domain/sale-reorder.md).
+  const [reorderSource, setReorderSource] = useState<ReorderSource | null>(null);
   const [keysOpen, setKeysOpen] = useState(false);
   const [findInvoiceOpen, setFindInvoiceOpen] = useState(false);
   const [findInvoiceQuery, setFindInvoiceQuery] = useState('');
@@ -245,6 +257,41 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
     // Runs once per request; the handlers it calls read current state at call time.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [addOnFor]);
+
+  // Reorder (docs/domain/sale-reorder.md): load an earlier bill's medicines into a fresh cart
+  // at today's prices. Same holding rule as an add-on — an open cart is parked, never lost.
+  // Quantities are capped by sellable stock (RO-1); the server re-checks everything at Charge.
+  useEffect(() => {
+    if (!reorderFrom) return;
+    let heldNote = '';
+    if (cart.lines.length > 0) {
+      const next = parkCurrentOnto(parkedBills);
+      commitParked(next);
+      heldNote = ` Your open bill was held as #${next[next.length - 1]?.number ?? ''}.`;
+    }
+    resetActiveBill();
+    let nextCart = clearCart();
+    const short: string[] = [];
+    for (const line of reorderFrom.lines) {
+      const result = addReorderLine(nextCart, line.product, line.quantity);
+      nextCart = result.cart;
+      if (result.added < line.quantity) short.push(line.product.name);
+    }
+    setCart(nextCart);
+    if (reorderFrom.customerName) customerSuggestHold.current = true;
+    setCustomerName(reorderFrom.customerName);
+    setCustomerPhone(reorderFrom.customerPhone);
+    setCustomerAge(reorderFrom.customerAge);
+    setCustomerAddress(reorderFrom.customerAddress);
+    setDoctorName(reorderFrom.doctorName);
+    setAttachedCustomer(null);
+    setReorderSource({ saleId: reorderFrom.saleId, invoiceNumber: reorderFrom.invoiceNumber });
+    setStatus(`Reorder of ${reorderFrom.invoiceNumber} — review the items and Charge.${heldNote}`);
+    setError(short.length > 0 ? `Not enough stock for the full quantity: ${short.join(', ')}` : null);
+    onReorderStarted?.();
+    barcodeRef.current?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reorderFrom]);
 
   useEffect(() => {
     const value = barcode.trim();
@@ -565,6 +612,7 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
     setBillDiscountInput('');
     setRemark('');
     setAddOnParent(null);
+    setReorderSource(null);
     pendingSale.current = null;
     setError(null);
     setStatus(null);
@@ -587,6 +635,7 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
       billDiscountPaise: parseRupeesToPaise(billDiscountInput) ?? 0,
       remark,
       addOnParent,
+      reorderSource,
     });
   }
 
@@ -621,6 +670,7 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
     setBillDiscountInput(bill.billDiscountPaise ? (bill.billDiscountPaise / 100).toFixed(2) : '');
     setRemark(bill.remark);
     setAddOnParent(bill.addOnParent);
+    setReorderSource(bill.reorderSource);
     pendingSale.current = null;
     setError(null);
     setStatus(`Resumed parked #${bill.number}`);
@@ -869,6 +919,7 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
         age,
         address,
         parentSaleId: addOnParent?.saleId ?? null,
+        reorderSourceSaleId: reorderSource?.saleId ?? null,
       });
       if (pendingSale.current?.key !== key) {
         pendingSale.current = { key, id: crypto.randomUUID() };
@@ -885,9 +936,11 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
         ...(address !== null ? { patientAddress: address } : {}),
         ...(customerId ? { customerId, patientName: name, patientPhone: phone } : {}),
         ...(addOnParent ? { parentSaleId: addOnParent.saleId } : {}),
+        ...(reorderSource ? { reorderSourceSaleId: reorderSource.saleId } : {}),
       });
       pendingSale.current = null;
       setAddOnParent(null);
+      setReorderSource(null);
       setCart(clearCart());
       setDoctorName('');
       setCustomerName('');
@@ -1149,31 +1202,31 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
               <p style={{ margin: '0 0 4px' }}>
                 Loyalty points: <strong>{attachedCustomer.loyaltyPoints}</strong>
                 {loyalty && loyalty.pointValuePaise > 0
-                  ? ` (1 point = ${formatPaise(loyalty.pointValuePaise)})`
+                  ? ` (1 point = ${formatPaise(loyalty.pointValuePaise)}) — worth ${formatPaise(
+                      attachedCustomer.loyaltyPoints * loyalty.pointValuePaise,
+                    )}`
                   : ''}
               </p>
-              {attachedCustomer.loyaltyPoints > 0 ? (
-                <>
-                  <label>
-                    Redeem points
-                    <input
-                      inputMode="numeric"
-                      value={loyaltyPointsInput}
-                      onChange={(e) => setLoyaltyPointsInput(e.target.value.replace(/\D/g, ''))}
-                      placeholder="0"
-                      disabled={checkoutLoading}
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    className="ghost"
-                    disabled={checkoutLoading}
-                    onClick={() => setLoyaltyPointsInput(String(attachedCustomer.loyaltyPoints))}
-                  >
-                    Use all
-                  </button>
-                </>
-              ) : null}
+              <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
+                <label style={{ flex: 1, margin: 0 }}>
+                  Redeem points
+                  <input
+                    inputMode="numeric"
+                    value={loyaltyPointsInput}
+                    onChange={(e) => setLoyaltyPointsInput(e.target.value.replace(/\D/g, ''))}
+                    placeholder="0"
+                    disabled={checkoutLoading || attachedCustomer.loyaltyPoints === 0}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="ghost"
+                  disabled={checkoutLoading || attachedCustomer.loyaltyPoints === 0}
+                  onClick={() => setLoyaltyPointsInput(String(attachedCustomer.loyaltyPoints))}
+                >
+                  Use all
+                </button>
+              </div>
               {redemption.points > 0 ? (
                 <p className="muted" style={{ fontSize: '0.85rem', margin: '4px 0 0' }}>
                   {redemption.points} points = {formatPaise(redemption.discountPaise)} off —{' '}
@@ -1726,6 +1779,30 @@ export function PosPage({ onOpenShift, addOnFor = null, onAddOnStarted }: PosPag
                 ✕ Not an add-on
               </button>
             </div>
+          ) : null}
+          {reorderSource ? (
+            <div className="status pos-addon-banner" role="status">
+              <span>
+                Reorder of bill <strong>{reorderSource.invoiceNumber}</strong> — today&apos;s prices and
+                stock; a new bill number is issued at Charge.
+              </span>
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => {
+                  setReorderSource(null);
+                  pendingSale.current = null;
+                  setStatus('Reorder link removed — this is now an ordinary bill');
+                }}
+              >
+                ✕ Not a reorder
+              </button>
+            </div>
+          ) : null}
+          {cart.lines.length > 0 ? (
+            <p className="muted pos-invoice-hint" style={{ margin: 0, fontSize: '0.8rem' }}>
+              Invoice no. assigned on Charge — keep adding items until then; they all go on one bill.
+            </p>
           ) : null}
           {status ? <p className="status">{status}</p> : null}
           {error ? <p className="error">{error}</p> : null}

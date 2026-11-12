@@ -669,6 +669,14 @@ See `DATABASE.md` §14 for the full sale-commit transaction sequence and `API.md
 
 A completed bill is **never edited**. When a customer wants more items after paying, the cashier opens the bill and clicks **+ Add items**, which starts a **new sale** linked to the original (`sales.parent_sale_id`). The customer pays only for the new items; the original bill, its stock movements, payments, loyalty and audit rows are untouched. Rules (enforced in `createSaleAtomic()` under a `FOR UPDATE` lock on the parent): the parent must belong to the caller's shop (`404` otherwise), be `COMPLETED` (a partial return keeps that status; `CANCELLED`/`VOID` → `409`), and have been created on the **current shop-local day** (`shopLocalClock()`, → `409`). If the parent has a customer, the add-on must use the same customer (`409`); a walk-in parent accepts any customer or none. Add-ons always link to the **root** bill (no chains). The add-on is an ordinary sale in every other way: own invoice number, FEFO stock, GST, payments, loyalty earn/redeem, and its own return/void lifecycle. It prints "Add-on to Bill INV-…" on all three renderers.
 
+**Before Charge** there is nothing to add-on to: the POS cart stays editable and the invoice number is issued only inside the sale transaction (`nextInvoiceSequence()`), so every item added before Charge lands on one invoice. The number is deliberately not reserved earlier — an abandoned or parked cart would leave a gap in the per-shop daily sequence. POS shows "Invoice no. assigned on Charge" while the cart has items.
+
+## Reorder (repeat purchase)
+
+**Status:** Implemented, no migration. Domain doc: `docs/domain/sale-reorder.md` (RO-1…RO-4 approved as proposed 2026-11-12; RO-5 is for the client's GST accountant).
+
+A reorder starts a **new sale** from an earlier bill's medicines. Only product identity and a suggested quantity (sold − returned) are copied — never a batch, price, discount, GST amount or payment. Today's price, GST and FEFO batches apply at Charge, and stock is re-checked inside the sale transaction. The preview flags `INACTIVE` (deactivated/missing) and `OUT_OF_STOCK` (no sellable stock, which includes expired-only) lines as not addable; a `PARTIAL_STOCK` line is loaded at the available quantity. Any bill (including `VOID`/`CANCELLED`) may be a source; the source is never written. The link is an audit row only (`SALE_REORDER_CREATED`), verified shop-scoped. The customer snapshot is pre-filled but not enforced. Draft cart edits are not audited (they never reach the server).
+
 ## Returns & Cancel
 
 **Status:** Implemented (migration `018_sale_returns_voids.sql`). See `API.md` §Sales for request/response shapes and `tasks/task-013.md` for the design decisions below.

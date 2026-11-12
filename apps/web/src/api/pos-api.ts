@@ -471,6 +471,9 @@ export function createSale(
     loyaltyPointsRedeemed?: number;
     /** Add-on bill: the completed bill this sale adds items to (docs/domain/sale-add-on-bill.md). */
     parentSaleId?: string;
+    /** Reorder: the earlier bill this sale was started from — audit link only
+     *  (docs/domain/sale-reorder.md). */
+    reorderSourceSaleId?: string;
     doctorName?: string;
     customerId?: string;
     patientName?: string;
@@ -849,6 +852,7 @@ export interface SaleDetail {
   doctorName: string | null;
   items: Array<{
     saleItemId: string;
+    productId: string;
     productName: string;
     batchNumber: string | null;
     expiryDate: string | null;
@@ -879,6 +883,42 @@ export interface SaleDetail {
 
 export function getSale(token: string, saleId: string) {
   return apiRequest<SaleDetail>(`/v1/sales/${encodeURIComponent(saleId)}`, { token });
+}
+
+/** Why a reorder line cannot be added as suggested (docs/domain/sale-reorder.md BR-RO-008). */
+export type ReorderIssue = 'INACTIVE' | 'OUT_OF_STOCK' | 'PARTIAL_STOCK';
+
+export interface ReorderPreviewLine {
+  productId: string;
+  /** Name as printed on the source bill. */
+  productName: string;
+  /** Today's product (price, sellable stock); null when it no longer exists in this shop. */
+  product: ProductSearchResult | null;
+  previousQuantity: number;
+  /** Sold minus returned (base units). */
+  suggestedQuantity: number;
+  issue: ReorderIssue | null;
+}
+
+export interface ReorderPreview {
+  source: {
+    id: string;
+    invoiceNumber: string;
+    createdAt: string;
+    customerId: string | null;
+    patientName: string | null;
+    patientPhone: string | null;
+    patientAge: number | null;
+    patientAddress: string | null;
+    doctorName: string | null;
+  };
+  lines: ReorderPreviewLine[];
+}
+
+/** Read-only: copies product + quantity from an earlier bill with today's price and stock.
+ *  Gated `sales.create` server-side. */
+export function getReorderPreview(token: string, saleId: string) {
+  return apiRequest<ReorderPreview>(`/v1/sales/${encodeURIComponent(saleId)}/reorder-preview`, { token });
 }
 
 export interface CatalogListResult {

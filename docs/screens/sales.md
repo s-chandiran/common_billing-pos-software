@@ -24,6 +24,7 @@ with per-row reprint (80mm thermal HTML) and invoice PDF download.
 | Sidebar entry | `canViewSales` in [AppShell.tsx](../../apps/web/src/components/AppShell.tsx) | `sales.view` |
 | List data | `GET /v1/sales` in [sales.routes.ts](../../apps/local-server/src/routes/sales.routes.ts) | `sales.view` |
 | Print / PDF | `GET /v1/sales/:id/invoice.html`, `GET /v1/sales/:id/invoice.pdf` | `sales.view` |
+| Reorder button + preview | `GET /v1/sales/:id/reorder-preview` | `sales.create` |
 
 The nav gate and the server guard now agree. **This is a change:** the entry was previously gated
 on `reports.view`, which hid the screen from the seeded `CASHIER` role even though that role holds
@@ -142,6 +143,15 @@ and a "Partially returned" note next to the status line when `hasReturns` is tru
 ## Add-on bills
 
 An add-on bill row shows "Add-on to INV-…" under its invoice number (`parentInvoiceNumber`). The bill detail modal (`SaleDetailModal`, shared with Dashboard Recent Sales, Customers → History and POS Find invoice) shows the parent link or the list of add-on bills, and a **+ Add items** button when `addOnEligible` (server-computed: `COMPLETED` and created today, shop-local) and the user holds `sales.create`. Clicking it dispatches `pos:start-add-on` (`lib/add-on-bill.ts`); `App.tsx` switches to POS Checkout. Nothing on this screen edits the original bill. See `docs/domain/sale-add-on-bill.md`.
+
+## Reorder (repeat purchase)
+
+- **Entry points:** a **↻ Reorder** button in the screen header (search first), and **↻ Reorder** in `SaleDetailModal` (opens straight on that bill). Both are shown only with `sales.create`; the server gate is the same (`GET /v1/sales/:id/reorder-preview`, `POST /v1/sales`).
+- **Search** (`ReorderModal.tsx`): debounced `GET /v1/sales?q=` (≥ 2 characters, 20 rows) matching invoice number, patient name or patient phone → **Select** a bill.
+- **Preview:** `GET /v1/sales/:id/reorder-preview`. One row per product with last-time quantity (and how much was returned), today's price (strip price `/N` for strip products), sellable stock, an editable quantity in base units (tablets) and an include box. `INACTIVE`/`OUT_OF_STOCK` rows are disabled; `PARTIAL_STOCK` defaults to the available quantity.
+- **Load into POS** dispatches `pos:start-reorder` (`lib/reorder.ts`); `App.tsx` switches to POS Checkout, and the bill-detail modal (if any) closes. Nothing is written until Charge. See `docs/screens/pos-checkout.md` § Reorder mode and `docs/domain/sale-reorder.md`.
+- The Search box placeholder now mentions phone, since `q` matches `patient_phone`.
+- Known gaps: the printed bill does not mention the source bill (audit row only, by decision); the Sales list does not mark reorder bills.
 
 ## Known gaps
 
