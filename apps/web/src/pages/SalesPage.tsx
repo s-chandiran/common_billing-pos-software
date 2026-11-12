@@ -307,11 +307,6 @@ export function SalesPage() {
                         <button type="button" className="link-button" onClick={() => setDetailId(sale.id)}>
                           {sale.invoiceNumber}
                         </button>
-                        {sale.parentInvoiceNumber ? (
-                          <div className="muted" style={{ fontSize: '0.75rem' }}>
-                            Add-on to {sale.parentInvoiceNumber}
-                          </div>
-                        ) : null}
                       </td>
                       <td data-label="Billed on" className="col-center">{formatBilledAt(sale.createdAt)}</td>
                       <td data-label="Patient">{sale.patientName ?? '—'}</td>

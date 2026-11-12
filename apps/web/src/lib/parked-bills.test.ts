@@ -88,9 +88,9 @@ describe('parked bill storage', () => {
   });
 
   it('round-trips an add-on link and drops a malformed one', () => {
-    const linked = bill('a', 101, { addOnParent: { saleId: 's-1', invoiceNumber: 'INV-20261111-001' } });
+    const linked = bill('a', 101, { addOnParent: { saleId: 's-1', invoiceNumber: 'INV-20261111-001', customerId: 'c-1' } });
     saveParkedBills('user-addon', [linked]);
-    expect(loadParkedBills('user-addon')[0]?.addOnParent).toEqual({ saleId: 's-1', invoiceNumber: 'INV-20261111-001' });
+    expect(loadParkedBills('user-addon')[0]?.addOnParent).toEqual({ saleId: 's-1', invoiceNumber: 'INV-20261111-001', customerId: 'c-1' });
 
     sessionStorage.setItem('pos.parkedBills.user-addon', JSON.stringify([{ ...linked, addOnParent: { saleId: 5 } }]));
     expect(loadParkedBills('user-addon')[0]?.addOnParent).toBeNull();

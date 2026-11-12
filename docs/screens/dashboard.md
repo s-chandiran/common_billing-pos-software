@@ -171,9 +171,9 @@ the same fact is already visible in the top-products table.
   `₹0 / 0%`, `trend` still has exactly `days` zero points, and the chart and tables show their
   empty-state lines.
 
-## Add-on bills from Recent Sales
+## Adding items from Recent Sales
 
-The eye icon on a Recent Sales row opens `SaleDetailModal`, which carries the **+ Add items** button for a same-day completed bill (see `docs/screens/sales.md` § Add-on bills). The Dashboard itself has no new data or API call.
+The eye icon on a Recent Sales row opens `SaleDetailModal`, which carries **+ Add items** for a same-day completed bill (see `docs/screens/sales.md`). No new data or API call on the Dashboard.
 
 ## Known gaps
 

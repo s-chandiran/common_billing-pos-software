@@ -2732,6 +2732,14 @@ button.icon-btn.done:active:not(:disabled) {
   width: min(420px, 100%);
   display: grid;
   gap: 16px;
+  /* Without this, a modal taller than the viewport (a long form, a big list, a results
+     table) overflowed past the top/bottom of the screen with no way to reach the rest of
+     it — .modal-overlay centers but does not scroll. Every modal now caps at the viewport
+     and scrolls its own content; a modal that wants its header/footer pinned outside the
+     scroll area (product-edit-modal, customer-history-modal, reorder-modal) overrides this
+     with display:flex + an inner scrolling div instead. */
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
 }
 
 .modal-header-row {
@@ -3432,6 +3440,27 @@ input[type='number']::-webkit-inner-spin-button {
   flex-direction: column;
 }
 
+/* The Reorder modal's preview table has 6 columns, including a long medicine-name column
+   and a quantity input — the shared .modal-wide (560px) squeezed the name column down to a
+   near-vertical sliver and clipped the Qty input at the modal's right edge. Widen it and let
+   the table scroll internally instead of the whole modal growing past the viewport. */
+.modal.reorder-modal {
+  width: min(900px, 100%);
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+}
+
+.reorder-modal .table-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.reorder-modal td {
+  white-space: normal;
+}
+
 .customer-history-scroll {
   display: grid;
   align-content: start;
@@ -3865,6 +3894,21 @@ select {
 
 .modal-wide {
   width: min(560px, 100%);
+}
+
+/* Bill detail: wider, never taller than the viewport; long bills scroll inside the dialog
+   so the footer (totals, + Add items) is always reachable. */
+.modal.sale-detail-modal {
+  width: min(820px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+}
+
+.sale-detail-modal .modal-header-row {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: inherit;
 }
 
 .picker-list {

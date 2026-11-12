@@ -63,14 +63,16 @@ export interface CreateSaleRequest {
    *  `payments + storeCredit + this = total`. */
   loyaltyDiscountPaise?: Paise;
   customerId?: string | null;
-  /** Add-on bill: the completed sale this one adds items to. The repository verifies it
-   *  (same shop, COMPLETED, same shop-local day, same customer) under a row lock and links
-   *  the new sale to that sale's root. docs/domain/sale-add-on-bill.md. */
-  parentSaleId?: string | null;
   /** Reorder (repeat purchase): the earlier sale this one was started from. Verified
    *  shop-scoped inside the sale transaction and recorded only as a `SALE_REORDER_CREATED`
    *  audit row — never copied into prices, batches or payments. docs/domain/sale-reorder.md. */
   reorderSourceSaleId?: string | null;
+  /** Add items to an existing bill: the completed sale these items are APPENDED to (same
+   *  invoice number). The repository verifies it (same shop, COMPLETED, same shop-local day,
+   *  same customer) under a row lock, adds the items and the payment collected for them, and
+   *  bumps the sale's totals. `payments` must cover only the new items. Replaces the older
+   *  add-on-as-new-sale approach (`parentSaleId`), which is removed. */
+  appendToSaleId?: string | null;
   notes?: string | null;
   doctorName?: string | null;
   patientName?: string | null;
@@ -168,8 +170,9 @@ export interface SaleResult {
   loyaltyPointsRedeemed: number;
   loyaltyDiscountPaise: Paise;
   loyaltyPointsEarned: number;
-  /** Root sale this add-on bill is linked to; null for an ordinary sale. */
-  parentSaleId?: string | null;
+  /** True when the items were appended to an existing bill: `id`/`invoiceNumber` are that
+   *  bill's, while `items`/`totalPaise`/`payments` describe only what was just added. */
+  appendedToExisting?: boolean;
   items: Array<{
     id: string;
     productId: string;

@@ -276,16 +276,17 @@ describe.skipIf(!hasDb)('tenant isolation', () => {
       expect(res.statusCode).toBe(404);
     });
 
-    it('add an add-on bill to an A sale from B till', async () => {
+    it('append items to an A sale from B till', async () => {
+      const before = (await inject('GET', `/v1/sales/${a.saleId}`, a)).json().data.totalPaise;
       const res = await inject('POST', '/v1/sales', b, {
         clientTransactionId: randomUUID(),
-        parentSaleId: a.saleId,
+        appendToSaleId: a.saleId,
         items: [{ productId: b.productId, quantity: 1 }],
         payments: [{ method: 'CASH', amountPaise: 1000 }],
       });
       expect(res.statusCode).toBe(404);
       const own = await inject('GET', `/v1/sales/${a.saleId}`, a);
-      expect(own.json().data.addOns).toEqual([]);
+      expect(own.json().data.totalPaise).toBe(before);
     });
 
     it('reorder from an A sale on the B till', async () => {

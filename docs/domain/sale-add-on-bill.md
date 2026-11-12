@@ -1,3 +1,5 @@
+> **SUPERSEDED.** The new-linked-bill design below was replaced: items are now appended to the same bill and the extra amount is collected as another payment on it (see `docs/BUSINESS_RULES.md` § Adding items to an existing bill). Kept for history.
+
 # Sale Add-on Bill — Domain Design
 
 **Module:** Sales / POS

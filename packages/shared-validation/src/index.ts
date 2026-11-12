@@ -250,12 +250,13 @@ export const createSaleSchema = z.object({
   /** Loyalty points to redeem. Only the point count travels: the rupee value is derived on the
    *  server from the shop's point value. Requires `customerId`. docs/domain/customer-loyalty.md. */
   loyaltyPointsRedeemed: z.number().int().nonnegative().max(1_000_000).optional(),
-  /** Makes this sale an add-on bill of a completed sale from the same shop and shop-local day.
-   *  Verified server-side inside the sale transaction. docs/domain/sale-add-on-bill.md. */
-  parentSaleId: uuidSchema.optional(),
   /** Reorder: the earlier sale of the same shop this one was started from. Audit link only —
    *  prices, batches and payments are always today's. docs/domain/sale-reorder.md. */
   reorderSourceSaleId: uuidSchema.optional(),
+  /** Appends these items to an existing COMPLETED sale of the same shop and shop-local day
+   *  (same invoice number); `payments` then covers only the new items. Verified server-side
+   *  inside the sale transaction. Replaces the older add-on-as-new-sale `parentSaleId`. */
+  appendToSaleId: uuidSchema.optional(),
   notes: z.string().max(500).optional(),
   doctorName: z.string().max(200).optional().nullable(),
   patientName: z.string().max(200).optional().nullable(),
