@@ -148,7 +148,7 @@ export function ReorderModal({ saleId, onClose, onLoaded }: ReorderModalProps) {
   return (
     <div className="modal-overlay" role="presentation" onClick={onClose}>
       <div
-        className="modal modal-wide"
+        className="modal reorder-modal"
         role="dialog"
         aria-modal="true"
         aria-label="Reorder"
@@ -178,7 +178,15 @@ export function ReorderModal({ saleId, onClose, onLoaded }: ReorderModalProps) {
             ) : null}
             {results.length > 0 ? (
               <div className="table-wrap">
-                <table className="dashboard-table">
+                <table className="dashboard-table reorder-table table-card-mobile">
+                  <colgroup>
+                    <col style={{ width: '18%' }} />
+                    <col style={{ width: '14%' }} />
+                    <col style={{ width: '28%' }} />
+                    <col style={{ width: '12%' }} />
+                    <col style={{ width: '14%' }} />
+                    <col style={{ width: '14%' }} />
+                  </colgroup>
                   <thead>
                     <tr>
                       <th>Invoice</th>
@@ -192,12 +200,18 @@ export function ReorderModal({ saleId, onClose, onLoaded }: ReorderModalProps) {
                   <tbody>
                     {results.map((row) => (
                       <tr key={row.id}>
-                        <td>{row.invoiceNumber}</td>
-                        <td className="col-center">{new Date(row.createdAt).toLocaleDateString()}</td>
-                        <td>{row.patientName ?? '—'}</td>
-                        <td className="col-num">{row.itemCount}</td>
-                        <td className="col-num">{formatPaise(row.totalPaise)}</td>
-                        <td className="col-center">
+                        <td data-label="Invoice">{row.invoiceNumber}</td>
+                        <td className="col-center" data-label="Date">
+                          {new Date(row.createdAt).toLocaleDateString()}
+                        </td>
+                        <td data-label="Customer">{row.patientName ?? '—'}</td>
+                        <td className="col-num" data-label="Items">
+                          {row.itemCount}
+                        </td>
+                        <td className="col-num" data-label="Total">
+                          {formatPaise(row.totalPaise)}
+                        </td>
+                        <td className="col-center" data-label="">
                           <button type="button" className="ghost" onClick={() => setSelectedId(row.id)}>
                             Select
                           </button>
@@ -222,7 +236,15 @@ export function ReorderModal({ saleId, onClose, onLoaded }: ReorderModalProps) {
               {' · '}Prices and stock are today&apos;s. The old bill is not changed.
             </p>
             <div className="table-wrap">
-              <table className="dashboard-table">
+              <table className="dashboard-table reorder-table table-card-mobile label-stack">
+                <colgroup>
+                  <col style={{ width: '8%' }} />
+                  <col style={{ width: '38%' }} />
+                  <col style={{ width: '12%' }} />
+                  <col style={{ width: '16%' }} />
+                  <col style={{ width: '12%' }} />
+                  <col style={{ width: '14%' }} />
+                </colgroup>
                 <thead>
                   <tr>
                     <th className="col-center">Add</th>
@@ -238,9 +260,10 @@ export function ReorderModal({ saleId, onClose, onLoaded }: ReorderModalProps) {
                     const d = draft[index];
                     const addable = line.product != null && line.issue !== 'INACTIVE' && line.issue !== 'OUT_OF_STOCK';
                     const prices = line.product ? searchSuggestionPrices(line.product) : null;
+                    const name = line.product?.name ?? line.productName;
                     return (
                       <tr key={line.productId}>
-                        <td className="col-center">
+                        <td className="col-center" data-label="Add">
                           <input
                             type="checkbox"
                             aria-label={`Include ${line.productName}`}
@@ -249,15 +272,17 @@ export function ReorderModal({ saleId, onClose, onLoaded }: ReorderModalProps) {
                             onChange={(event) => updateDraft(index, { include: event.target.checked })}
                           />
                         </td>
-                        <td>
-                          {line.product?.name ?? line.productName}
+                        <td data-label="Medicine">
+                          <span className="medicine-name" title={name}>
+                            {name}
+                          </span>
                           {line.issue ? (
                             <div className={line.issue === 'PARTIAL_STOCK' ? 'muted' : 'error'} style={{ fontSize: '0.75rem', margin: 0 }}>
                               {ISSUE_LABELS[line.issue]}
                             </div>
                           ) : null}
                         </td>
-                        <td className="col-num">
+                        <td className="col-num" data-label="Last time">
                           {line.previousQuantity}
                           {line.suggestedQuantity < line.previousQuantity ? (
                             <div className="muted" style={{ fontSize: '0.75rem' }}>
@@ -265,16 +290,18 @@ export function ReorderModal({ saleId, onClose, onLoaded }: ReorderModalProps) {
                             </div>
                           ) : null}
                         </td>
-                        <td className="col-num">
+                        <td className="col-num" data-label="Price today">
                           {prices ? `${formatPaise(prices.primaryPaise)}${prices.unitsPerPack ? ` /${prices.unitsPerPack}` : ''}` : '—'}
                         </td>
-                        <td className="col-num">{line.product ? Math.max(0, line.product.availableQuantity ?? 0) : '—'}</td>
-                        <td className="col-num">
+                        <td className="col-num" data-label="In stock">
+                          {line.product ? Math.max(0, line.product.availableQuantity ?? 0) : '—'}
+                        </td>
+                        <td className="col-num" data-label="Qty">
                           <input
                             type="number"
                             min={0}
                             step={1}
-                            style={{ width: 80, textAlign: 'right' }}
+                            style={{ width: '100%', maxWidth: 90, textAlign: 'right' }}
                             aria-label={`Quantity of ${line.productName}`}
                             value={d?.quantity ?? '0'}
                             disabled={!addable}
