@@ -469,11 +469,12 @@ export function createSale(
     storeCreditAppliedPaise?: number;
     /** Points to redeem; the server derives the rupee value. Requires customerId. */
     loyaltyPointsRedeemed?: number;
-    /** Add-on bill: the completed bill this sale adds items to (docs/domain/sale-add-on-bill.md). */
-    parentSaleId?: string;
     /** Reorder: the earlier bill this sale was started from — audit link only
      *  (docs/domain/sale-reorder.md). */
     reorderSourceSaleId?: string;
+    /** Appends these items to this completed same-day bill (same invoice number). Replaces
+     *  the older add-on-as-new-sale `parentSaleId`. */
+    appendToSaleId?: string;
     doctorName?: string;
     customerId?: string;
     patientName?: string;
@@ -872,13 +873,9 @@ export interface SaleDetail {
   /** True once any line on this sale has a return. Gates the Void button — void is refused
    *  server-side once this is true (see the voidSaleAtomic guard). */
   hasReturns: boolean;
-  /** Root bill this one is an add-on to; null for an ordinary bill. */
-  parentSale: { id: string; invoiceNumber: string } | null;
-  /** Add-on bills linked to this one (only a root bill has any). */
-  addOns: Array<{ id: string; invoiceNumber: string; totalPaise: number; status: string; createdAt: string }>;
   /** Server-computed: COMPLETED and created on today's shop-local day. Gates "+ Add items";
    *  the sale transaction re-checks it. */
-  addOnEligible: boolean;
+  canAppendItems: boolean;
 }
 
 export function getSale(token: string, saleId: string) {
@@ -1113,8 +1110,6 @@ export interface SaleListItem {
   doctorName: string | null;
   itemCount: number;
   paymentMethods: string[];
-  /** Root bill's invoice number when this row is an add-on bill. */
-  parentInvoiceNumber: string | null;
 }
 
 export interface SaleListResult {

@@ -1,19 +1,20 @@
 /**
- * Add-on bills (docs/domain/sale-add-on-bill.md): a new sale for extra items, linked to a
- * completed bill of the same day. The bill detail modal starts one from any screen; App.tsx
- * listens for the event, switches to POS Checkout and hands the target to PosPage.
+ * Add items to an existing bill: the bill detail modal starts it from any screen; App.tsx
+ * listens for the event, switches to POS Checkout and hands the target to PosPage, which
+ * charges only the new items and appends them to that same bill (same invoice number).
  * There is no router, so a window event avoids threading a callback through every screen
  * that shows the modal (Dashboard, Sales, Customers, POS).
  */
 
-/** The bill the add-on links to. The server always links to the root bill, so the UI
- *  passes the root too. */
+/** The bill the new items are appended to. */
 export interface AddOnParent {
   saleId: string;
   invoiceNumber: string;
+  /** The bill's customer; the server requires the append to carry the same one (or none). */
+  customerId: string | null;
 }
 
-/** What POS pre-fills when an add-on starts. Customer fields come from the original bill. */
+/** What POS pre-fills when an append starts. Customer fields come from the original bill. */
 export interface AddOnTarget extends AddOnParent {
   customerName: string;
   customerPhone: string;
@@ -33,6 +34,10 @@ export function parseAddOnParent(value: unknown): AddOnParent | null {
   if (typeof value !== 'object' || value === null) return null;
   const v = value as Partial<AddOnParent>;
   return typeof v.saleId === 'string' && typeof v.invoiceNumber === 'string'
-    ? { saleId: v.saleId, invoiceNumber: v.invoiceNumber }
+    ? {
+        saleId: v.saleId,
+        invoiceNumber: v.invoiceNumber,
+        customerId: typeof v.customerId === 'string' ? v.customerId : null,
+      }
     : null;
 }

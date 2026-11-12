@@ -50,7 +50,6 @@ type SaleListDbRow = {
   doctor_name: string | null;
   item_count: number;
   payment_methods: string | null;
-  parent_invoice_number: string | null;
 };
 
 /** One row of the Sales screen bill list. */
@@ -64,18 +63,16 @@ export type SaleListRow = {
   doctorName: string | null;
   itemCount: number;
   paymentMethods: string[];
-  /** Invoice number of the root bill when this row is an add-on bill. */
-  parentInvoiceNumber: string | null;
 };
 
 /**
- * Whether a sale may receive an add-on bill right now (docs/domain/sale-add-on-bill.md):
- * still `COMPLETED` (a partial return keeps that status; `CANCELLED` = fully returned and
- * `VOID` are excluded) and created on the current shop-local calendar day. The day comes
- * from `shopLocalClock()`, the single shop-time seam — never the server process's zone.
- * Used by both the sale transaction (authoritative) and the detail view (UI gate).
+ * Whether items may still be appended to a sale: still `COMPLETED` (a partial return keeps
+ * that status; `CANCELLED` = fully returned and `VOID` are excluded) and created on the
+ * current shop-local calendar day. The day comes from `shopLocalClock()`, the single
+ * shop-time seam — never the server process's zone. Used by both the sale transaction
+ * (authoritative) and the detail view (UI gate).
  */
-export function isAddOnEligible(status: string, createdAt: string, now: Date): boolean {
+export function isAppendEligible(status: string, createdAt: string, now: Date): boolean {
   if (status !== 'COMPLETED') return false;
   const created = new Date(createdAt);
   if (Number.isNaN(created.getTime())) return false;
@@ -160,11 +157,11 @@ export class SqliteSalesRepository implements SalesRepository {
 
       let itemCounter = 0;
 
-      // Add-on bill (docs/domain/sale-add-on-bill.md): verified before anything else is
-      // written, under a row lock so a concurrent void/full return of the parent serializes
-      // with this sale. The parent row is only read — never updated.
-      const parentLink = request.parentSaleId
-        ? await this.resolveAddOnParent(tx, request, createdAt)
+      // Edit-existing-invoice: the target bill is verified before anything else is written,
+      // under a row lock so a concurrent void/return of it serializes with this transaction.
+      // The new items, their payment and the totals bump all land on THIS sale row.
+      const appendTarget = request.appendToSaleId
+        ? await this.resolveAppendTarget(tx, request, createdAt)
         : null;
 
       // Reorder (docs/domain/sale-reorder.md, BR-RO-010): the source bill is only a
@@ -238,7 +235,7 @@ export class SqliteSalesRepository implements SalesRepository {
           context,
           allocateFefo,
           {
-            saleId: crypto.randomUUID(),
+            saleId: appendTarget?.id ?? crypto.randomUUID(),
             createdAt,
             nextItemId: () => {
               itemCounter += 1;
@@ -247,12 +244,14 @@ export class SqliteSalesRepository implements SalesRepository {
           },
         );
 
-        const sequenceNumber = await this.nextInvoiceSequence(tx, request.shopId, commit.sequenceDate);
-        const invoiceNumber = formatInvoiceNumber(
-          commit.invoicePrefix,
-          commit.sequenceDate,
-          sequenceNumber,
-        );
+        // An append keeps the bill's own number and consumes no sequence number.
+        const invoiceNumber = appendTarget
+          ? appendTarget.invoiceNumber
+          : formatInvoiceNumber(
+              commit.invoicePrefix,
+              commit.sequenceDate,
+              await this.nextInvoiceSequence(tx, request.shopId, commit.sequenceDate),
+            );
 
         // Earned on what the customer actually settled after redeeming points, as in NodeDR POS.
         // Walk-ins (no customer) and shops with the programme off earn nothing.
@@ -261,14 +260,38 @@ export class SqliteSalesRepository implements SalesRepository {
             ? loyaltyPointsEarned(commit.totalPaise - commit.loyaltyDiscountPaise, pointsPer100)
             : 0;
 
-        await tx.run(
+        if (appendTarget) {
+          // Every money column is additive: the new items' figures join the existing totals.
+          await tx.run(
+            `UPDATE sales SET
+               subtotal_paise = subtotal_paise + ?, tax_paise = tax_paise + ?,
+               discount_paise = discount_paise + ?, total_paise = total_paise + ?,
+               mrp_total_paise = mrp_total_paise + ?,
+               store_credit_applied_paise = store_credit_applied_paise + ?,
+               loyalty_points_redeemed = loyalty_points_redeemed + ?,
+               loyalty_discount_paise = loyalty_discount_paise + ?,
+               loyalty_points_earned = loyalty_points_earned + ?
+             WHERE shop_id = ? AND id = ?`,
+            commit.subtotalPaise,
+            commit.taxPaise ?? 0,
+            commit.discountPaise ?? 0,
+            commit.totalPaise,
+            commit.mrpTotalPaise ?? 0,
+            commit.storeCreditAppliedPaise ?? 0,
+            commit.loyaltyPointsRedeemed,
+            commit.loyaltyDiscountPaise,
+            loyaltyPointsEarnedNow,
+            commit.shopId,
+            appendTarget.id,
+          );
+        } else await tx.run(
           `INSERT INTO sales (
             id, shop_id, terminal_id, client_transaction_id, invoice_number, status,
             subtotal_paise, tax_paise, discount_paise, total_paise, mrp_total_paise,
             store_credit_applied_paise, loyalty_points_redeemed, loyalty_discount_paise, loyalty_points_earned,
             customer_id, notes, doctor_name, patient_name, patient_age, patient_address, patient_phone,
-            user_id, created_at, parent_sale_id
-          ) VALUES (?, ?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            user_id, created_at
+          ) VALUES (?, ?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           commit.saleId,
           commit.shopId,
           commit.terminalId,
@@ -292,32 +315,23 @@ export class SqliteSalesRepository implements SalesRepository {
           commit.patientPhone ?? null,
           commit.createdBy ?? null,
           commit.createdAt,
-          parentLink?.rootSaleId ?? null,
         );
 
         await writeAuditLog(tx, {
           shopId: commit.shopId,
           userId: commit.createdBy ?? null,
-          action: 'SALE_CREATED',
+          action: appendTarget ? 'SALE_ITEMS_ADDED' : 'SALE_CREATED',
           entityType: 'sale',
           entityId: commit.saleId,
-          metadata: { invoiceNumber, totalPaise: commit.totalPaise },
+          metadata: appendTarget
+            ? {
+                invoiceNumber,
+                addedTotalPaise: commit.totalPaise,
+                addedItemCount: commit.items.length,
+                newBillTotalPaise: appendTarget.totalPaise + commit.totalPaise,
+              }
+            : { invoiceNumber, totalPaise: commit.totalPaise },
         });
-
-        if (parentLink) {
-          await writeAuditLog(tx, {
-            shopId: commit.shopId,
-            userId: commit.createdBy ?? null,
-            action: 'SALE_ADDON_CREATED',
-            entityType: 'sale',
-            entityId: commit.saleId,
-            metadata: {
-              invoiceNumber,
-              parentSaleId: parentLink.rootSaleId,
-              parentInvoiceNumber: parentLink.rootInvoiceNumber,
-            },
-          });
-        }
 
         if (reorderSource) {
           await writeAuditLog(tx, {
@@ -333,6 +347,7 @@ export class SqliteSalesRepository implements SalesRepository {
             },
           });
         }
+
 
         // Spending store credit is a pure payment-method substitute (R5) — the balance was
         // already locked and range-checked above, under the same transaction, so this can
@@ -404,7 +419,8 @@ export class SqliteSalesRepository implements SalesRepository {
         // The actual send happens post-commit via the dispatcher; see
         // application/notification-dispatcher.ts. A null recipient means no row at all:
         // a walk-in with no phone number simply gets no message.
-        const notifyRecipient = normalizePhone(commit.patientPhone);
+        // An append sends nothing: the customer already got this bill's message.
+        const notifyRecipient = appendTarget ? null : normalizePhone(commit.patientPhone);
         if (notifyRecipient) {
           await enqueueNotification(tx, {
             shopId: commit.shopId,
@@ -484,7 +500,7 @@ export class SqliteSalesRepository implements SalesRepository {
           loyaltyPointsRedeemed: commit.loyaltyPointsRedeemed,
           loyaltyDiscountPaise: commit.loyaltyDiscountPaise,
           loyaltyPointsEarned: loyaltyPointsEarnedNow,
-          parentSaleId: parentLink?.rootSaleId ?? null,
+          appendedToExisting: Boolean(appendTarget),
           items: commit.items.map((item) => ({
             id: item.id,
             productId: item.productId,
@@ -1200,8 +1216,6 @@ export class SqliteSalesRepository implements SalesRepository {
     patientAge: number | null;
     patientAddress: string | null;
     patientPhone: string | null;
-    /** Root sale this bill is an add-on to; null for an ordinary sale. Shop-scoped join. */
-    parentSale: { id: string; invoiceNumber: string } | null;
     items: Array<{
       saleItemId: string;
       /** Product identity, for the reorder preview (docs/domain/sale-reorder.md). */
@@ -1239,14 +1253,10 @@ export class SqliteSalesRepository implements SalesRepository {
       patient_age: number | null;
       patient_address: string | null;
       patient_phone: string | null;
-      parent_sale_id: string | null;
-      parent_invoice_number: string | null;
     }>(
       `SELECT s.id, s.invoice_number, s.created_at, s.total_paise, s.mrp_total_paise, s.customer_id,
-              s.doctor_name, s.patient_name, s.patient_age, s.patient_address, s.patient_phone,
-              s.parent_sale_id, ps.invoice_number AS parent_invoice_number
+              s.doctor_name, s.patient_name, s.patient_age, s.patient_address, s.patient_phone
        FROM sales s
-       LEFT JOIN sales ps ON ps.id = s.parent_sale_id AND ps.shop_id = s.shop_id
        WHERE s.shop_id = ? AND s.id = ?`,
       shopId,
       saleId,
@@ -1303,10 +1313,6 @@ export class SqliteSalesRepository implements SalesRepository {
       patientAge: saleRow.patient_age,
       patientAddress: saleRow.patient_address,
       patientPhone: saleRow.patient_phone,
-      parentSale:
-        saleRow.parent_sale_id && saleRow.parent_invoice_number
-          ? { id: saleRow.parent_sale_id, invoiceNumber: saleRow.parent_invoice_number }
-          : null,
       items: itemRows.map((r) => ({
         saleItemId: r.sale_item_id,
         productId: r.product_id,
@@ -1357,21 +1363,6 @@ export class SqliteSalesRepository implements SalesRepository {
       base.id,
     );
 
-    // Add-on bills linked to this one (always to the root, so only a root has any).
-    const addOnRows = await this.db.all<{
-      id: string;
-      invoice_number: string;
-      total_paise: number | string;
-      status: string;
-      created_at: string;
-    }>(
-      `SELECT id, invoice_number, total_paise, status, created_at
-       FROM sales WHERE shop_id = ? AND parent_sale_id = ?
-       ORDER BY created_at, id`,
-      shopId,
-      base.id,
-    );
-
     return {
       ...base,
       status: head.status,
@@ -1383,15 +1374,8 @@ export class SqliteSalesRepository implements SalesRepository {
       // no second query needed. Gates the Void button: void is refused once any line has a
       // return (see the voidSaleAtomic guard), so the UI can disable it without a round trip.
       hasReturns: base.items.some((item) => item.returnedQuantity > 0),
-      addOns: addOnRows.map((row) => ({
-        id: row.id,
-        invoiceNumber: row.invoice_number,
-        totalPaise: Number(row.total_paise),
-        status: row.status,
-        createdAt: row.created_at,
-      })),
       // UI gate for "+ Add items" — the sale transaction re-checks it authoritatively.
-      addOnEligible: isAddOnEligible(head.status, base.createdAt, new Date()),
+      canAppendItems: isAppendEligible(head.status, base.createdAt, new Date()),
     };
   }
 
@@ -1453,10 +1437,8 @@ export class SqliteSalesRepository implements SalesRepository {
               s.patient_name, s.doctor_name,
               (SELECT COUNT(*) FROM sale_items si WHERE si.sale_id = s.id) AS item_count,
               (SELECT GROUP_CONCAT(DISTINCT p.method ORDER BY p.method SEPARATOR ',')
-                 FROM payments p WHERE p.sale_id = s.id) AS payment_methods,
-              ps.invoice_number AS parent_invoice_number
+                 FROM payments p WHERE p.sale_id = s.id) AS payment_methods
        FROM sales s
-       LEFT JOIN sales ps ON ps.id = s.parent_sale_id AND ps.shop_id = s.shop_id
        WHERE ${whereSql}
        ORDER BY s.created_at DESC, s.id DESC
        LIMIT ? OFFSET ?`,
@@ -1481,68 +1463,60 @@ export class SqliteSalesRepository implements SalesRepository {
         doctorName: r.doctor_name,
         itemCount: Number(r.item_count),
         paymentMethods: r.payment_methods ? r.payment_methods.split(',') : [],
-        parentInvoiceNumber: r.parent_invoice_number,
       })),
       total: Number(countRow?.total ?? 0),
     };
   }
 
   /**
-   * Verifies an add-on bill's parent and returns the root sale to link to
-   * (docs/domain/sale-add-on-bill.md, BR-AO-004…008). Runs inside the sale transaction:
-   * the requested parent is locked `FOR UPDATE` so a concurrent void/return of it cannot
-   * slip between this check and the commit. Every lookup is `shop_id = ?` — a foreign or
-   * unknown id is a 404, never another pharmacy's bill.
+   * Verifies the bill that items are being appended to. Runs inside the sale transaction:
+   * the row is locked `FOR UPDATE` so a concurrent void/return of it cannot slip between
+   * this check and the commit. Every lookup is `shop_id = ?` — a foreign or unknown id is a
+   * 404, never another pharmacy's bill.
    */
-  private async resolveAddOnParent(
+  private async resolveAppendTarget(
     tx: DbClient,
     request: CreateSaleRequest,
     now: string,
-  ): Promise<{ rootSaleId: string; rootInvoiceNumber: string }> {
-    type ParentRow = {
+  ): Promise<{ id: string; invoiceNumber: string; totalPaise: number }> {
+    const target = await tx.get<{
       id: string;
       invoice_number: string;
       status: string;
       created_at: string;
       customer_id: string | null;
-      parent_sale_id: string | null;
-    };
-    const parent = await tx.get<ParentRow>(
-      `SELECT id, invoice_number, status, created_at, customer_id, parent_sale_id
+      total_paise: number | string;
+    }>(
+      `SELECT id, invoice_number, status, created_at, customer_id, total_paise
        FROM sales WHERE shop_id = ? AND id = ? FOR UPDATE`,
       request.shopId,
-      request.parentSaleId,
+      request.appendToSaleId,
     );
-    if (!parent) throw new DomainError('NOT_FOUND', 'Original bill not found');
+    if (!target) throw new DomainError('NOT_FOUND', 'Bill not found');
 
-    if (!isAddOnEligible(parent.status, parent.created_at, new Date(now))) {
+    if (!isAppendEligible(target.status, target.created_at, new Date(now))) {
       throw new DomainError(
         'CONFLICT',
-        parent.status !== 'COMPLETED'
-          ? `Bill ${parent.invoice_number} is ${parent.status === 'VOID' ? 'voided' : 'fully returned'} — items cannot be added to it`
-          : `Bill ${parent.invoice_number} is from an earlier day — items can only be added on the same day`,
+        target.status !== 'COMPLETED'
+          ? `Bill ${target.invoice_number} is ${target.status === 'VOID' ? 'voided' : 'fully returned'} — items cannot be added to it`
+          : `Bill ${target.invoice_number} is from an earlier day — items can only be added on the same day`,
       );
     }
 
-    // AO-5: a walk-in parent (no customer) accepts any customer or none.
-    if (parent.customer_id && (request.customerId ?? null) !== parent.customer_id) {
+    // The bill's customer cannot change after the fact: the points and credit rules of the
+    // original bill were applied to that customer.
+    if ((request.customerId ?? null) !== target.customer_id) {
       throw new DomainError(
         'CONFLICT',
-        `An add-on bill must be for the same customer as ${parent.invoice_number}`,
+        `Items must be added for the same customer as bill ${target.invoice_number}`,
       );
     }
 
-    // BR-AO-007: always link to the root, never chain add-on → add-on.
-    if (!parent.parent_sale_id) {
-      return { rootSaleId: parent.id, rootInvoiceNumber: parent.invoice_number };
-    }
-    const root = await tx.get<{ id: string; invoice_number: string }>(
-      'SELECT id, invoice_number FROM sales WHERE shop_id = ? AND id = ?',
-      request.shopId,
-      parent.parent_sale_id,
-    );
-    if (!root) throw new DomainError('NOT_FOUND', 'Original bill not found');
-    return { rootSaleId: root.id, rootInvoiceNumber: root.invoice_number };
+    return {
+      id: target.id,
+      invoiceNumber: target.invoice_number,
+      totalPaise: Number(target.total_paise),
+    };
   }
 
   /** Assigns the next sequence number, row-locking the (shop, date) row for the

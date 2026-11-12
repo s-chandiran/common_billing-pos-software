@@ -41,9 +41,6 @@ export interface InvoicePdfPatient {
 export interface InvoicePdfBill {
   invoiceNumber: string;
   createdAt: string;
-  /** Root bill this one is an add-on to (docs/domain/sale-add-on-bill.md, BR-AO-011).
-   *  All three renderers print it as one "Add-on to Bill" line when present. */
-  parentInvoiceNumber?: string | null;
 }
 
 export interface InvoicePdfItem {
@@ -60,6 +57,32 @@ export interface InvoicePdfItem {
   sgstRatePercent: number;
   sgstPaise: number;
   lineTotalPaise: number;
+  /** Tablets per strip; null/absent when the product has no strip pricing. */
+  unitsPerPack?: number | null;
+}
+
+/**
+ * What the A4 item row prints for MRP / Qty / Price-per-Strip. `sale_items.mrp_paise` is the
+ * line's TOTAL MRP and `quantity` is base tablets, so printing them raw gave "MRP 1008.00,
+ * Qty 100" for 10 strips. For a strip-priced line that divides into whole strips, print per
+ * strip (MRP 100.80, Qty 10, Price/Strip = line total / strips). Otherwise print per base
+ * unit. The Total MRP and Sub Total figures are unchanged. Shared by the PDF and HTML twin.
+ */
+export function invoiceItemDisplay(item: InvoicePdfItem): {
+  mrpPaise: number;
+  quantity: number;
+  pricePaise: number;
+} {
+  const upp = item.unitsPerPack ?? 0;
+  const units = upp > 1 && item.quantity % upp === 0 ? item.quantity / upp : item.quantity;
+  if (units <= 0) {
+    return { mrpPaise: item.mrpPaise, quantity: item.quantity, pricePaise: item.unitPricePaise };
+  }
+  return {
+    mrpPaise: Math.round(item.mrpPaise / units),
+    quantity: units,
+    pricePaise: Math.round(item.lineTotalPaise / units),
+  };
 }
 
 export interface InvoicePdfTotals {
@@ -206,16 +229,6 @@ function buildMetaGrid(bill: InvoicePdfBill, patient: InvoicePdfPatient, totals:
 
   const rows = [
     [...cell('Bill No.', bill.invoiceNumber), ...cell('Order Date', formatDateTime(bill.createdAt))],
-    ...(bill.parentInvoiceNumber
-      ? [
-          [
-            { text: 'Add-on to Bill', style: 'metaLabel' },
-            { text: bill.parentInvoiceNumber, style: 'metaValue', colSpan: 3 },
-            {},
-            {},
-          ],
-        ]
-      : []),
     ...(showPatientBlock
       ? [
           [...cell('Patient Name', patient.name ?? '-'), ...cell('Patient Contact Number', patient.phone ?? '-')],
@@ -266,29 +279,30 @@ export async function buildInvoicePdf(data: InvoicePdfData): Promise<Buffer> {
     [
       { text: '#', style: 'tableHeader' },
       { text: 'Product Name', style: 'tableHeader' },
-      { text: 'MRP', style: 'tableHeader' },
-      { text: 'Qty', style: 'tableHeader' },
-      { text: 'Price/Strip', style: 'tableHeader' },
-      { text: 'CGST %', style: 'tableHeader' },
-      { text: 'CGST Amt', style: 'tableHeader' },
-      { text: 'SGST %', style: 'tableHeader' },
-      { text: 'SGST Amt', style: 'tableHeader' },
-      { text: 'Sub Total', style: 'tableHeader' },
+      { text: 'MRP', style: 'tableHeader', alignment: 'right' },
+      { text: 'Qty', style: 'tableHeader', alignment: 'right' },
+      { text: 'Price/Strip', style: 'tableHeader', alignment: 'right' },
+      { text: 'CGST %', style: 'tableHeader', alignment: 'right' },
+      { text: 'CGST Amt', style: 'tableHeader', alignment: 'right' },
+      { text: 'SGST %', style: 'tableHeader', alignment: 'right' },
+      { text: 'SGST Amt', style: 'tableHeader', alignment: 'right' },
+      { text: 'Sub Total', style: 'tableHeader', alignment: 'right' },
     ],
   ];
 
   items.forEach((item, index) => {
+    const shown = invoiceItemDisplay(item);
     itemTableBody.push([
       { text: String(index + 1) },
       { text: wrappableName(item.productName), noWrap: false },
-      { text: amount(item.mrpPaise), alignment: 'center' },
-      { text: String(item.quantity), alignment: 'center' },
-      { text: amount(item.unitPricePaise), alignment: 'center' },
-      { text: item.cgstRatePercent.toFixed(1), alignment: 'center' },
-      { text: amount(item.cgstPaise), alignment: 'center' },
-      { text: item.sgstRatePercent.toFixed(1), alignment: 'center' },
-      { text: amount(item.sgstPaise), alignment: 'center' },
-      { text: amount(item.lineTotalPaise), alignment: 'center' },
+      { text: amount(shown.mrpPaise), alignment: 'right' },
+      { text: String(shown.quantity), alignment: 'right' },
+      { text: amount(shown.pricePaise), alignment: 'right' },
+      { text: item.cgstRatePercent.toFixed(1), alignment: 'right' },
+      { text: amount(item.cgstPaise), alignment: 'right' },
+      { text: item.sgstRatePercent.toFixed(1), alignment: 'right' },
+      { text: amount(item.sgstPaise), alignment: 'right' },
+      { text: amount(item.lineTotalPaise), alignment: 'right' },
     ]);
     itemTableBody.push([
       {
@@ -408,14 +422,14 @@ export async function buildInvoicePdf(data: InvoicePdfData): Promise<Buffer> {
           widths: ['*', 'auto', 'auto', 'auto', 'auto'],
           body: [
             [
-              { text: 'Taxable Amount', style: 'tableHeader' },
-              { text: 'CGST %', style: 'tableHeader' },
-              { text: 'CGST Amount', style: 'tableHeader' },
-              { text: 'SGST %', style: 'tableHeader' },
-              { text: 'SGST Amount', style: 'tableHeader' },
+              { text: 'Taxable Amount', style: 'tableHeader', alignment: 'right' },
+              { text: 'CGST %', style: 'tableHeader', alignment: 'right' },
+              { text: 'CGST Amount', style: 'tableHeader', alignment: 'right' },
+              { text: 'SGST %', style: 'tableHeader', alignment: 'right' },
+              { text: 'SGST Amount', style: 'tableHeader', alignment: 'right' },
             ],
             [
-              amount(totals.taxableTotalPaise),
+              { text: amount(totals.taxableTotalPaise), alignment: 'right' },
               { text: `${gstRatePercent(totals.cgstTotalPaise, totals.taxableTotalPaise)} %`, alignment: 'right' },
               { text: amount(totals.cgstTotalPaise), alignment: 'right' },
               { text: `${gstRatePercent(totals.sgstTotalPaise, totals.taxableTotalPaise)} %`, alignment: 'right' },

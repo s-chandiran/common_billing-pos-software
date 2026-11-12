@@ -140,9 +140,9 @@ Each row for a `COMPLETED` bill gets two extra action buttons, each gated on its
 and a "Partially returned" note next to the status line when `hasReturns` is true on a still-
 `COMPLETED` bill.
 
-## Add-on bills
+## Adding items to a bill
 
-An add-on bill row shows "Add-on to INV-…" under its invoice number (`parentInvoiceNumber`). The bill detail modal (`SaleDetailModal`, shared with Dashboard Recent Sales, Customers → History and POS Find invoice) shows the parent link or the list of add-on bills, and a **+ Add items** button when `addOnEligible` (server-computed: `COMPLETED` and created today, shop-local) and the user holds `sales.create`. Clicking it dispatches `pos:start-add-on` (`lib/add-on-bill.ts`); `App.tsx` switches to POS Checkout. Nothing on this screen edits the original bill. See `docs/domain/sale-add-on-bill.md`.
+The bill detail modal (`SaleDetailModal`, shared with Dashboard Recent Sales, Customers → History and POS Find invoice) shows **+ Add items** when `canAppendItems` (same-day `COMPLETED`) and the user has `sales.create`. It opens POS Checkout in append mode; see `docs/screens/pos-checkout.md` § Add items to an existing bill. The bill list and detail no longer show any "add-on" link.
 
 ## Reorder (repeat purchase)
 

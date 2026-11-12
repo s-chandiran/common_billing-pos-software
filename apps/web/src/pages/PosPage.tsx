@@ -40,14 +40,11 @@ import {
   clearCart,
   createCart,
   distributeBillDiscount,
-  lineDiscountPaise,
   lineGst,
   lineMrpUnitPaise,
   lineTotalPaise,
   pendingAddQuantity,
   sellableQuantity,
-  setLineDiscountPaise,
-  setLineDiscountPercent,
   setUnitMode,
   unitStep,
   updateQuantity,
@@ -250,8 +247,12 @@ export function PosPage({
     setCustomerAddress(addOnFor.customerAddress);
     setDoctorName(addOnFor.doctorName);
     setAttachedCustomer(null);
-    setAddOnParent({ saleId: addOnFor.saleId, invoiceNumber: addOnFor.invoiceNumber });
-    setStatus(`Add-on to ${addOnFor.invoiceNumber} — scan the extra items and Charge.${heldNote}`);
+    setAddOnParent({
+      saleId: addOnFor.saleId,
+      invoiceNumber: addOnFor.invoiceNumber,
+      customerId: addOnFor.customerId,
+    });
+    setStatus(`Adding items to ${addOnFor.invoiceNumber} — scan the extra items and Charge.${heldNote}`);
     onAddOnStarted?.();
     barcodeRef.current?.focus();
     // Runs once per request; the handlers it calls read current state at call time.
@@ -864,8 +865,10 @@ export function PosPage({
       checkoutInFlight.current = false;
       return;
     }
-    let customerId: string | undefined;
-    if (name && phone) {
+    // Appending to an existing bill: the bill's own customer is the only valid one (the
+    // server rejects any other), so never find-or-create from the typed fields here.
+    let customerId: string | undefined = addOnParent?.customerId ?? undefined;
+    if (!addOnParent && name && phone) {
       try {
         customerId = await ensureCustomerRecord(
           name,
@@ -918,8 +921,8 @@ export function PosPage({
         phone,
         age,
         address,
-        parentSaleId: addOnParent?.saleId ?? null,
         reorderSourceSaleId: reorderSource?.saleId ?? null,
+        appendToSaleId: addOnParent?.saleId ?? null,
       });
       if (pendingSale.current?.key !== key) {
         pendingSale.current = { key, id: crypto.randomUUID() };
@@ -935,8 +938,8 @@ export function PosPage({
         ...(age !== null ? { patientAge: age } : {}),
         ...(address !== null ? { patientAddress: address } : {}),
         ...(customerId ? { customerId, patientName: name, patientPhone: phone } : {}),
-        ...(addOnParent ? { parentSaleId: addOnParent.saleId } : {}),
         ...(reorderSource ? { reorderSourceSaleId: reorderSource.saleId } : {}),
+        ...(addOnParent ? { appendToSaleId: addOnParent.saleId } : {}),
       });
       pendingSale.current = null;
       setAddOnParent(null);
@@ -1509,7 +1512,7 @@ export function PosPage({
               <div className="keys-group">
                 <h4>Lines</h4>
                 <ul className="keys-list">
-                  <li><kbd>Enter</kbd> Qty → Dis% → next medicine</li>
+                  <li><kbd>Enter</kbd> Qty → next medicine</li>
                   <li><kbd>Ctrl</kbd> <kbd>Del</kbd> Remove the line</li>
                 </ul>
               </div>
@@ -1764,8 +1767,8 @@ export function PosPage({
           {addOnParent ? (
             <div className="status pos-addon-banner" role="status">
               <span>
-                Add-on to bill <strong>{addOnParent.invoiceNumber}</strong> — this charges only the
-                items below; the original bill is not changed.
+                Adding items to bill <strong>{addOnParent.invoiceNumber}</strong> — only the items
+                below are charged now; they are added to that same bill.
               </span>
               <button
                 type="button"
@@ -1773,10 +1776,10 @@ export function PosPage({
                 onClick={() => {
                   setAddOnParent(null);
                   pendingSale.current = null;
-                  setStatus('Add-on cancelled — this is now an ordinary bill');
+                  setStatus('Cancelled — this is now a new, separate bill');
                 }}
               >
-                ✕ Not an add-on
+                ✕ Make it a new bill
               </button>
             </div>
           ) : null}
@@ -1844,14 +1847,12 @@ export function PosPage({
                       <th className="col-center">Expiry</th>
                       <th className="col-center">Unit</th>
                       <th className="col-center">Qty</th>
-                      <th className="num">Amount</th>
+                      <th className="num">MRP</th>
                       <th className="num">Strip Rate (excl. GST)</th>
                       <th className="num">Tablet Rate (excl. GST)</th>
-                      <th className="num">MRP</th>
-                      <th className="num col-num">Dis%</th>
-                      <th className="num col-num">Dis ₹</th>
                       <th className="num">GST %</th>
                       <th className="num">GST Amt</th>
+                      <th className="num">Amount (incl. GST)</th>
                       <th className="col-center" />
                     </tr>
                   </thead>
@@ -1943,7 +1944,7 @@ export function PosPage({
                                   setError(null);
                                   setStatus(null);
                                 }}
-                                onKeyDown={(e) => handleCartRowKeyDown(e, cartLineKey(line), 'dis')}
+                                onKeyDown={(e) => handleCartRowKeyDown(e, cartLineKey(line), 'search')}
                               />
                               <TooltipButton
                                 type="button"
@@ -1965,49 +1966,16 @@ export function PosPage({
                               </TooltipButton>
                             </div>
                           </td>
-                          <td className="num line-amount" data-label="Amount">{formatPaise(lineTotalPaise(line))}</td>
+                          <td className="num" data-label="MRP">{formatPaise(lineMrpUnitPaise(line))}</td>
                           <td className="num" data-label="Strip Rate">
                             {formatPaise(lineStripRatePaise(line))}
                           </td>
                           <td className="num" data-label="Tablet Rate">
                             {line.tabletPricePaise != null ? formatPaise(line.tabletPricePaise) : '—'}
                           </td>
-                          <td className="num" data-label="MRP">{formatPaise(lineMrpUnitPaise(line))}</td>
-                          <td className="num" data-label="Dis%">
-                            <input
-                              type="number"
-                              className="dis-input"
-                              min={0}
-                              max={100}
-                              step={0.1}
-                              value={Number(line.discountPercent.toFixed(2))}
-                              aria-label={`${line.name} discount percent`}
-                              onChange={(e) => {
-                                const percent = e.target.valueAsNumber;
-                                setCart((current) =>
-                                  setLineDiscountPercent(current, cartLineKey(line), Number.isFinite(percent) ? percent : 0),
-                                );
-                              }}
-                              onKeyDown={(e) => handleCartRowKeyDown(e, cartLineKey(line), 'search')}
-                            />
-                          </td>
-                          <td className="num" data-label="Dis ₹">
-                            <input
-                              type="number"
-                              className="dis-input"
-                              min={0}
-                              step={0.01}
-                              value={(lineDiscountPaise(line) / 100).toFixed(2)}
-                              aria-label={`${line.name} discount amount`}
-                              onChange={(e) => {
-                                const rupees = e.target.valueAsNumber;
-                                const paise = Number.isFinite(rupees) ? Math.round(rupees * 100) : 0;
-                                setCart((current) => setLineDiscountPaise(current, cartLineKey(line), paise));
-                              }}
-                            />
-                          </td>
                           <td className="num" data-label="GST %">{gst.cgstRatePercent + gst.sgstRatePercent}%</td>
                           <td className="num" data-label="GST Amt">{formatPaise(gst.cgstPaise + gst.sgstPaise)}</td>
+                          <td className="num line-amount" data-label="Amount (incl. GST)">{formatPaise(lineTotalPaise(line))}</td>
                           <td className="col-center" data-label="Remove">
                             <TooltipButton
                               type="button"

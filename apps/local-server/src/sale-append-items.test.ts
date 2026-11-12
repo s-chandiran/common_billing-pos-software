@@ -2,36 +2,36 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { createConnection } from 'mysql2/promise';
 import { buildApp } from './app.js';
-import { isAddOnEligible } from './infrastructure/database/repositories/sales.repository.js';
+import { isAppendEligible } from './infrastructure/database/repositories/sales.repository.js';
 
-/** Add-on bills (docs/domain/sale-add-on-bill.md). The eligibility rule always runs; the API
+/** Edit existing invoice: append items to the same bill. The eligibility rule always runs; the API
  *  cases are DB-backed and skip without DB_*. Run serially against a scratch database. */
 
-describe('isAddOnEligible', () => {
+describe('isAppendEligible', () => {
   // 2026-11-11 10:00 IST = 04:30Z.
   const now = new Date('2026-11-11T04:30:00.000Z');
 
   it('allows a COMPLETED bill from the same shop-local day', () => {
-    expect(isAddOnEligible('COMPLETED', '2026-11-11T03:00:00.000Z', now)).toBe(true);
+    expect(isAppendEligible('COMPLETED', '2026-11-11T03:00:00.000Z', now)).toBe(true);
   });
 
   it('uses the shop day, not the UTC day (00:30 IST is still today)', () => {
     // 2026-11-10T19:00Z = 2026-11-11 00:30 IST.
-    expect(isAddOnEligible('COMPLETED', '2026-11-10T19:00:00.000Z', now)).toBe(true);
+    expect(isAppendEligible('COMPLETED', '2026-11-10T19:00:00.000Z', now)).toBe(true);
     // 2026-11-10T18:00Z = 2026-11-10 23:30 IST — yesterday.
-    expect(isAddOnEligible('COMPLETED', '2026-11-10T18:00:00.000Z', now)).toBe(false);
+    expect(isAppendEligible('COMPLETED', '2026-11-10T18:00:00.000Z', now)).toBe(false);
   });
 
   it('refuses VOID, CANCELLED (fully returned) and unparseable dates', () => {
-    expect(isAddOnEligible('VOID', '2026-11-11T03:00:00.000Z', now)).toBe(false);
-    expect(isAddOnEligible('CANCELLED', '2026-11-11T03:00:00.000Z', now)).toBe(false);
-    expect(isAddOnEligible('COMPLETED', 'not-a-date', now)).toBe(false);
+    expect(isAppendEligible('VOID', '2026-11-11T03:00:00.000Z', now)).toBe(false);
+    expect(isAppendEligible('CANCELLED', '2026-11-11T03:00:00.000Z', now)).toBe(false);
+    expect(isAppendEligible('COMPLETED', 'not-a-date', now)).toBe(false);
   });
 });
 
 const dbConfigured = Boolean(process.env.DB_USER && process.env.DB_PASSWORD && process.env.DB_NAME);
 
-describe.skipIf(!dbConfigured)('add-on bills via POST /v1/sales', () => {
+describe.skipIf(!dbConfigured)('append items via POST /v1/sales', () => {
   let app: Awaited<ReturnType<typeof buildApp>>['app'];
   let accessToken: string;
   let terminalKey: string;
@@ -122,77 +122,63 @@ describe.skipIf(!dbConfigured)('add-on bills via POST /v1/sales', () => {
     await app.close();
   });
 
-  it('creates a separate, linked bill and leaves the original untouched', async () => {
+  it('appends items to the same bill: same number, totals, one more payment', async () => {
     const customerId = await newCustomer();
-    const parent = (await sell({ customerId }, 2)).json().data;
+    const original = (await sell({ customerId }, 2)).json().data;
 
-    const addOnRes = await sell({ customerId, parentSaleId: parent.id }, 1);
-    expect(addOnRes.statusCode).toBe(201);
-    const addOn = addOnRes.json().data;
-    expect(addOn.invoiceNumber).not.toBe(parent.invoiceNumber);
-    expect(addOn.totalPaise).toBe(price);
-    expect(addOn.parentSaleId).toBe(parent.id);
-
-    const parentDetail = (await app.inject({ method: 'GET', url: `/v1/sales/${parent.id}`, headers: headers() })).json().data;
-    expect(parentDetail.totalPaise).toBe(price * 2);
-    expect(parentDetail.items).toHaveLength(1);
-    expect(parentDetail.items[0].quantity).toBe(2);
-    expect(parentDetail.addOnEligible).toBe(true);
-    expect(parentDetail.addOns.map((a: { id: string }) => a.id)).toEqual([addOn.id]);
-
-    const addOnDetail = (await app.inject({ method: 'GET', url: `/v1/sales/${addOn.id}`, headers: headers() })).json().data;
-    expect(addOnDetail.parentSale).toEqual({ id: parent.id, invoiceNumber: parent.invoiceNumber });
-
-    const html = await app.inject({ method: 'GET', url: `/v1/sales/${addOn.id}/invoice.html`, headers: headers() });
-    expect(html.body).toContain('Add-on to Bill');
-    expect(html.body).toContain(parent.invoiceNumber);
-  });
-
-  it('links an add-on of an add-on to the root bill', async () => {
-    const parent = (await sell()).json().data;
-    const first = (await sell({ parentSaleId: parent.id })).json().data;
-    const second = await sell({ parentSaleId: first.id });
-    expect(second.statusCode).toBe(201);
-    expect(second.json().data.parentSaleId).toBe(parent.id);
-  });
-
-  it('allows any customer on a walk-in parent (AO-5)', async () => {
-    const parent = (await sell()).json().data;
-    const customerId = await newCustomer();
-    const res = await sell({ customerId, parentSaleId: parent.id });
+    const res = await sell({ customerId, appendToSaleId: original.id }, 1);
     expect(res.statusCode).toBe(201);
+    const added = res.json().data;
+    expect(added.id).toBe(original.id);
+    expect(added.invoiceNumber).toBe(original.invoiceNumber);
+    expect(added.appendedToExisting).toBe(true);
+    expect(added.totalPaise).toBe(price);
+
+    const detail = (await app.inject({ method: 'GET', url: `/v1/sales/${original.id}`, headers: headers() })).json().data;
+    expect(detail.totalPaise).toBe(price * 3);
+    expect(detail.items.reduce((n: number, i: { quantity: number }) => n + i.quantity, 0)).toBe(3);
+    expect(detail.payments.reduce((n: number, p: { amountPaise: number }) => n + p.amountPaise, 0)).toBe(price * 3);
+    expect(detail.canAppendItems).toBe(true);
   });
 
-  it('rejects a different customer than the original bill', async () => {
-    const parent = (await sell({ customerId: await newCustomer() })).json().data;
-    const res = await sell({ customerId: await newCustomer(), parentSaleId: parent.id });
+  it('rejects payments that do not cover only the new items', async () => {
+    const original = (await sell()).json().data;
+    const res = await sell({ appendToSaleId: original.id, payments: [{ method: 'CASH', amountPaise: price * 5 }] });
+    expect(res.statusCode).toBeGreaterThanOrEqual(400);
+    const detail = (await app.inject({ method: 'GET', url: `/v1/sales/${original.id}`, headers: headers() })).json().data;
+    expect(detail.totalPaise).toBe(price);
+  });
+
+  it('rejects a different customer than the bill', async () => {
+    const original = (await sell({ customerId: await newCustomer() })).json().data;
+    const res = await sell({ customerId: await newCustomer(), appendToSaleId: original.id });
     expect(res.statusCode).toBe(409);
   });
 
-  it('rejects an unknown parent with 404 and writes no sale', async () => {
-    const res = await sell({ parentSaleId: randomUUID() });
+  it('rejects an unknown bill with 404', async () => {
+    const res = await sell({ appendToSaleId: randomUUID() });
     expect(res.statusCode).toBe(404);
   });
 
-  it('rejects a voided parent', async () => {
-    const parent = (await sell()).json().data;
+  it('rejects a voided bill', async () => {
+    const original = (await sell()).json().data;
     const voided = await app.inject({
       method: 'POST',
-      url: `/v1/sales/${parent.id}/void`,
+      url: `/v1/sales/${original.id}/void`,
       headers: headers(),
       payload: { clientTransactionId: randomUUID(), reason: 'test' },
     });
     expect(voided.statusCode).toBe(201);
-    const res = await sell({ parentSaleId: parent.id });
+    const res = await sell({ appendToSaleId: original.id });
     expect(res.statusCode).toBe(409);
   });
 
-  it("rejects a parent from an earlier shop-local day", async () => {
-    const parent = (await sell()).json().data;
-    await sql('UPDATE sales SET created_at = ? WHERE id = ?', ['2020-01-15T06:00:00.000Z', parent.id]);
-    const detail = (await app.inject({ method: 'GET', url: `/v1/sales/${parent.id}`, headers: headers() })).json().data;
-    expect(detail.addOnEligible).toBe(false);
-    const res = await sell({ parentSaleId: parent.id });
+  it('rejects a bill from an earlier shop-local day', async () => {
+    const original = (await sell()).json().data;
+    await sql('UPDATE sales SET created_at = ? WHERE id = ?', ['2020-01-15T06:00:00.000Z', original.id]);
+    const detail = (await app.inject({ method: 'GET', url: `/v1/sales/${original.id}`, headers: headers() })).json().data;
+    expect(detail.canAppendItems).toBe(false);
+    const res = await sell({ appendToSaleId: original.id });
     expect(res.statusCode).toBe(409);
   });
 });

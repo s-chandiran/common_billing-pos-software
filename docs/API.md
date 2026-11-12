@@ -738,14 +738,12 @@ See `docs/domain/customer-loyalty.md`. Source of truth: `routes/sales.routes.ts`
 - `GET /v1/customers/:id/loyalty-ledger?page=&pageSize=` (`customers.view`) — `{ items: [{ id, entryType, pointsChange, balanceAfter, saleId, invoiceNumber, createdAt }], total }`, newest first; `404` for a foreign customer.
 - `POST /v1/sales/:id/returns` and `POST /v1/sales/:id/void` — also reverse earned points / restore redeemed points (no API shape change).
 
-## Add-on bills (migration 067)
+## Add items to an existing bill
 
-See `docs/domain/sale-add-on-bill.md`. Source of truth: `routes/sales.routes.ts`, `sales.repository.ts`.
+Replaces the earlier new-bill "add-on" flow (migration `067`'s `parent_sale_id` column is now unused). Source of truth: `routes/sales.routes.ts`, `sales.repository.ts`.
 
-- `POST /v1/sales` — optional `parentSaleId` (uuid). Makes the sale an add-on bill of a completed bill: otherwise an ordinary sale (same permission `sales.create`, terminal key, idempotency, pricing, stock, payments, loyalty). Inside the sale transaction the parent is locked and checked: `404 NOT_FOUND` unknown/foreign id; `409 CONFLICT` parent `VOID` or `CANCELLED` (fully returned), parent created on an earlier shop-local day, or parent has a customer and `customerId` differs. A walk-in parent accepts any customer or none. An add-on of an add-on links to the root. Response adds `parentSaleId` (the root id, or `null`). Writes an extra `SALE_ADDON_CREATED` audit row.
-- `GET /v1/sales/:id` — adds `parentSale: { id, invoiceNumber } | null`, `addOns: [{ id, invoiceNumber, totalPaise, status, createdAt }]` (non-empty only on a root bill), and `addOnEligible: boolean` (`COMPLETED` and created today, shop-local; a UI gate — the POST re-checks).
-- `GET /v1/sales` — each row adds `parentInvoiceNumber: string | null`.
-- `invoice.pdf`, `invoice.html`, `receipt.html` print one "Add-on to Bill INV-…" line on an add-on.
+- `POST /v1/sales` — optional `appendToSaleId` (uuid). The items are **appended to that bill** (same invoice number) instead of creating a new sale. `payments` (plus store credit / loyalty) must cover only the new items. Inside the sale transaction the target is locked `FOR UPDATE` and checked: same shop (`404` otherwise), `COMPLETED` (`409` if void / fully returned), created today shop-local (`409` otherwise), and `customerId` equal to the bill's (`409`). Then: new `sale_items` rows, new `payments` rows, `SALE` stock movements, and `sales.subtotal/tax/discount/total/mrp_total/store_credit/loyalty_*` increased by the new figures; audit `SALE_ITEMS_ADDED`. No invoice number is consumed and no WhatsApp message is sent. Response: `id`/`invoiceNumber` of the bill, `appendedToExisting: true`, while `items`/`totalPaise`/`payments` describe only what was added.
+- `GET /v1/sales/:id` — `canAppendItems: boolean` (`COMPLETED` and created today, shop-local; UI gate only).
 
 ## Reorder / repeat purchase (no migration)
 

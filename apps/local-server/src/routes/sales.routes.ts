@@ -133,8 +133,8 @@ export async function registerSalesRoutes(
           ? { loyaltyPointsRedeemed: body.loyaltyPointsRedeemed }
           : {}),
         ...(body.customerId !== undefined ? { customerId: body.customerId } : {}),
-        ...(body.parentSaleId !== undefined ? { parentSaleId: body.parentSaleId } : {}),
         ...(body.reorderSourceSaleId !== undefined ? { reorderSourceSaleId: body.reorderSourceSaleId } : {}),
+        ...(body.appendToSaleId !== undefined ? { appendToSaleId: body.appendToSaleId } : {}),
         ...(body.notes !== undefined ? { notes: body.notes } : {}),
         ...(body.doctorName !== undefined ? { doctorName: body.doctorName } : {}),
         ...(body.patientName !== undefined ? { patientName: body.patientName } : {}),

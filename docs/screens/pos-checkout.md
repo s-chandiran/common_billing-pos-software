@@ -139,8 +139,14 @@ table scrolls internally, so the checkout panel is never pushed off screen by a 
 - Status line (green) and error line (red) sit under the bar.
 
 **Cart table** (`.cart-table`) — header with live item count and **Clear**; columns
-`# | Product | Batch | Expiry | Unit | Qty (input + stepper) | Strip Rate | Tablet Rate | MRP |
-Dis% | Dis ₹ | CGST % | CGST Amt | SGST % | SGST Amt | Amount | ✕`.
+`# | Product | Batch | Expiry | Unit | Qty (input + stepper) | MRP | Strip Rate (excl. GST) |
+Tablet Rate (excl. GST) | GST % | GST Amt | Amount (incl. GST) | ✕`.
+The per-line Dis% / Dis ₹ inputs were removed from the cart row (only the bill-level Bill Discount ₹
+remains); `Enter` in Qty now returns focus straight to the search box. `CartLine.discountPercent`
+and the cart helpers are unchanged, so parked bills with a stored line discount still price the same.
+(Reordered: MRP and our rates first, then GST, then discount, with the GST-included line Amount last.
+Display order only — no pricing change. The older text below that lists CGST/SGST columns or the
+Dis% keyboard step is superseded.)
 Batch/Expiry moved out of a Medicine-column subtitle into their own columns. The old **Pack**
 column (tablets-per-strip count) was dropped once Strip Rate/Tablet Rate shipped, as redundant.
 **Strip Rate / Tablet Rate / CGST %/Amt / SGST %/Amt are all plain, read-only columns**, matching
@@ -564,9 +570,9 @@ shows the exact strip MRP. Retail products keep GST-inclusive pricing. Known gap
 splits across batches with different prices can still disagree with the preview (the server rejects
 the bill with a payment-total error); same-price splits match exactly.
 
-## Add-on bill mode
+## Add items to an existing bill
 
-Started by **+ Add items** in any bill-detail modal (`pos:start-add-on` → `App.tsx` → `PosPage` `addOnFor` prop). On start: an open cart is **held as a parked bill** (never overwritten), the bill is reset, and the original bill's patient name/phone/age/address/doctor are pre-filled. A banner "Add-on to bill INV-…" sits above the status line with **✕ Not an add-on** to turn it back into an ordinary bill. Charge sends `parentSaleId` (also part of the retry key, so a changed link gets a new `clientTransactionId`); the server rejects a different customer, an earlier-day or voided/fully returned parent, and the message is shown as the usual checkout error. Parking keeps the link (`ParkedBill.addOnParent`, validated by `parseAddOnParent()` on load) and resuming restores it. New Bill / Clear and a successful Charge clear add-on mode. Known gap: if the cashier edits the pre-filled customer phone of a bill that had a customer, Charge fails with `409` rather than warning earlier. See `docs/domain/sale-add-on-bill.md`.
+Started by **+ Add items** in a bill-detail modal (`pos:start-add-on` → `App.tsx` → `PosPage` `addOnFor` prop). An open cart is held as a parked bill, the customer fields are pre-filled from the bill and a banner names the bill. Charge sends `appendToSaleId` plus the bill's own `customerId` (never find-or-create from the typed fields) and collects only the new items; the server appends them to the same bill. **✕ Make it a new bill** drops the link. The payment dialog's receipt Print/PDF load the whole updated bill. Parked bills keep the link (`ParkedBill.addOnParent`, now with `customerId`).
 
 ## Reorder mode
 

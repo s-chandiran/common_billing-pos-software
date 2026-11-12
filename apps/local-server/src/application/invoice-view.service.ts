@@ -81,7 +81,6 @@ export async function loadInvoiceView(
     bill: {
       invoiceNumber: sale.invoiceNumber,
       createdAt: sale.createdAt,
-      parentInvoiceNumber: sale.parentSale?.invoiceNumber ?? null,
     },
     patient: {
       name: sale.patientName,

@@ -1,6 +1,6 @@
 import { formatPaise } from '@retail-pos/shared-utils';
 import { buildHeaderLines, DEFAULT_RECEIPT_HEADER, type ReceiptHeaderConfig } from './header-config.js';
-import type { InvoicePdfData } from '../pdf/invoice-pdf.js';
+import { invoiceItemDisplay, type InvoicePdfData } from '../pdf/invoice-pdf.js';
 
 // The A4 invoice as a printable HTML document — the same page the PDF renderer
 // produces (same header block, meta grid, item columns, totals and GST summary),
@@ -94,9 +94,6 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
 
   const metaRows = [
     `<tr class="patientdetails">${cell('Bill No.', bill.invoiceNumber)}${cell('Order Date', formatDateTime(bill.createdAt))}</tr>`,
-    ...(bill.parentInvoiceNumber
-      ? [`<tr class="patientdetails"><th>Add-on to Bill</th><td colspan="3">${esc(bill.parentInvoiceNumber)}</td></tr>`]
-      : []),
     ...(showPatientBlock
       ? [
           `<tr class="patientdetails">${cell('Patient Name', patient.name ?? '-')}${cell('Patient Contact Number', patient.phone ?? '-')}</tr>`,
@@ -119,18 +116,19 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
 
   const itemRows = items
     .map((item, index) => {
+      const shown = invoiceItemDisplay(item);
       return `
         <tr>
           <td>${index + 1}</td>
           <td class="name" style="text-align: left;">${esc(item.productName)}</td>
-          <td class="c">${esc(amount(item.mrpPaise))}</td>
-          <td class="c">${esc(item.quantity)}</td>
-          <td class="c">${esc(amount(item.unitPricePaise))}</td>
-          <td class="c">${esc(item.cgstRatePercent.toFixed(1))}</td>
-          <td class="c">${esc(amount(item.cgstPaise))}</td>
-          <td class="c">${esc(item.sgstRatePercent.toFixed(1))}</td>
-          <td class="c">${esc(amount(item.sgstPaise))}</td>
-          <td class="c">${esc(amount(item.lineTotalPaise))}</td>
+          <td class="r">${esc(amount(shown.mrpPaise))}</td>
+          <td class="r">${esc(shown.quantity)}</td>
+          <td class="r">${esc(amount(shown.pricePaise))}</td>
+          <td class="r">${esc(item.cgstRatePercent.toFixed(1))}</td>
+          <td class="r">${esc(amount(item.cgstPaise))}</td>
+          <td class="r">${esc(item.sgstRatePercent.toFixed(1))}</td>
+          <td class="r">${esc(amount(item.sgstPaise))}</td>
+          <td class="r">${esc(amount(item.lineTotalPaise))}</td>
         </tr>`;
         //  <tr class="batch-row">
         //   <td colspan="10">Batch: ${esc(item.batchNumber ?? '-')}    Exp: ${esc(item.expiryDate ?? '-')}</td>
@@ -208,9 +206,12 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
   .items td { padding: 2px 3px; border: 0.5px solid #eef2f6; vertical-align: top;text-align: center;  }
   /* Medicine Name is the only column that may wrap; it takes every point the
      numeric columns give back, so long tablet names print in full. */
-  .items td.name, .items th.name { overflow-wrap: anywhere; }
+  .items td.name, .items th.name { overflow-wrap: anywhere; white-space: normal; text-align: left; }
+  .items th.name { text-align: center; }
   .items .r { text-align: right; white-space: nowrap; }
   .items .c { text-align: center; white-space: nowrap; }
+  .items th.r { text-align: right; }
+  .items td.r { padding-right: 4px; }
   /* The Batch/Exp/Pack line belongs to the priced row above it: no rule between
      the two, so a wrapped name can't be misread as part of the previous item. */
   .items .batch-row td { font-size: 8pt; font-style: italic; color: #555; border-top: none; }
@@ -222,13 +223,14 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
   .items thead { display: table-header-group; }
   .totals { width: 45%; margin-left: auto; }
   .totals td { padding: 2px 0; }
-  .totals td.r { text-align: right; }
+  .totals td.r { text-align: right; padding-right: 6px; white-space: nowrap; }
   .totals tr.grand td { font-weight: 700; }
   .section-title { font-size: 10pt; font-weight: 700; margin: 12px 0 4px; }
+  .gst th.r { text-align: right; }
   .gst th { text-align: left; font-weight: 700; background: #eeeeee; padding: 3px 4px; border: 0.5px solid #e2e8f0; }
   .totals th, .totals td{ border: 0.5px solid #e2e8f0;}
   .gst td { padding: 3px 4px; border: 0.5px solid #eef2f6; }
-  .gst .r { text-align: right; }
+  .gst td.r, .gst th.r { text-align: right; }
   .savings { margin-top: 8px; font-style: italic; }
   .signatory { text-align: right; margin-top: 40px; }
   .footer-note { text-align: center; font-size: 8.5pt; color: #64748b; margin-top: 16px; }
@@ -269,43 +271,43 @@ export function buildInvoiceHtml(data: InvoicePdfData): string {
       <tr>
         <th>#</th>
         <th class="name">Product Name</th>
-        <th>MRP</th>
-        <th>Qty</th>
-        <th>Price/Strip</th>
-        <th>CGST %</th>
-        <th>CGST Amt</th>
-        <th>SGST %</th>
-        <th>SGST Amt</th>
-        <th>Sub Total</th>
+        <th class="r">MRP</th>
+        <th class="r">Qty</th>
+        <th class="r">Price/Strip</th>
+        <th class="r">CGST %</th>
+        <th class="r">CGST Amt</th>
+        <th class="r">SGST %</th>
+        <th class="r">SGST Amt</th>
+        <th class="r">Sub Total</th>
       </tr>
     </thead>
     <tbody>${itemRows}</tbody>
   </table>
 
   <table class="totals">
-    <tr><td>Total MRP</td><td class="c">${esc(amount(totals.mrpTotalPaise))}</td></tr>
-    <tr><td>Discount / Savings</td><td class="c">${esc(amount(discountPaise))}</td></tr>
-    <tr class="grand"><td>Total</td><td class="c">${esc(formatPaise(totals.totalPaise))}</td></tr>
+    <tr><td>Total MRP</td><td class="r">${esc(amount(totals.mrpTotalPaise))}</td></tr>
+    <tr><td>Discount / Savings</td><td class="r">${esc(amount(discountPaise))}</td></tr>
+    <tr class="grand"><td>Total</td><td class="r">${esc(formatPaise(totals.totalPaise))}</td></tr>
   </table>
 
   <div class="section-title">GST Summary</div>
   <table class="gst">
     <thead>
       <tr>
-        <th>Taxable Amount</th>
-        <th>CGST %</th>
-        <th>CGST Amount</th>
-        <th>SGST %</th>
-        <th>SGST Amount</th>
+        <th class="r">Taxable Amount</th>
+        <th class="r">CGST %</th>
+        <th class="r">CGST Amount</th>
+        <th class="r">SGST %</th>
+        <th class="r">SGST Amount</th>
       </tr>
     </thead>
     <tbody>
       <tr>
-        <td>${esc(amount(totals.taxableTotalPaise))}</td>
-        <td class="c">${esc(gstRatePercent(totals.cgstTotalPaise, totals.taxableTotalPaise))} %</td>
-        <td class="c">${esc(amount(totals.cgstTotalPaise))}</td>
-        <td class="c">${esc(gstRatePercent(totals.sgstTotalPaise, totals.taxableTotalPaise))} %</td>
-        <td class="c">${esc(amount(totals.sgstTotalPaise))}</td>
+        <td class="r">${esc(amount(totals.taxableTotalPaise))}</td>
+        <td class="r">${esc(gstRatePercent(totals.cgstTotalPaise, totals.taxableTotalPaise))} %</td>
+        <td class="r">${esc(amount(totals.cgstTotalPaise))}</td>
+        <td class="r">${esc(gstRatePercent(totals.sgstTotalPaise, totals.taxableTotalPaise))} %</td>
+        <td class="r">${esc(amount(totals.sgstTotalPaise))}</td>
       </tr>
     </tbody>
   </table>

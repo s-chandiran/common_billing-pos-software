@@ -663,11 +663,11 @@ A cashier's open, movement, and close reuse `sales.create` and the terminal on t
 
 See `DATABASE.md` §14 for the full sale-commit transaction sequence and `API.md` for the request/response shapes.
 
-## Add-on bills
+## Adding items to an existing bill
 
-**Status:** Implemented (migration `067`). Domain doc: `docs/domain/sale-add-on-bill.md`.
+**Status:** Implemented. Supersedes the earlier "add-on = new linked bill" design (`docs/domain/sale-add-on-bill.md`).
 
-A completed bill is **never edited**. When a customer wants more items after paying, the cashier opens the bill and clicks **+ Add items**, which starts a **new sale** linked to the original (`sales.parent_sale_id`). The customer pays only for the new items; the original bill, its stock movements, payments, loyalty and audit rows are untouched. Rules (enforced in `createSaleAtomic()` under a `FOR UPDATE` lock on the parent): the parent must belong to the caller's shop (`404` otherwise), be `COMPLETED` (a partial return keeps that status; `CANCELLED`/`VOID` → `409`), and have been created on the **current shop-local day** (`shopLocalClock()`, → `409`). If the parent has a customer, the add-on must use the same customer (`409`); a walk-in parent accepts any customer or none. Add-ons always link to the **root** bill (no chains). The add-on is an ordinary sale in every other way: own invoice number, FEFO stock, GST, payments, loyalty earn/redeem, and its own return/void lifecycle. It prints "Add-on to Bill INV-…" on all three renderers.
+On a same-day `COMPLETED` bill the cashier clicks **+ Add items**, scans the extra items and charges. The items are **appended to the same bill** (same invoice number): totals/GST/discount increase, the extra amount is recorded as an additional `payments` row, stock is deducted per item, and a `SALE_ITEMS_ADDED` audit row is written — all in one transaction. Only the new items' amount is collected. Rules: same shop, `COMPLETED` (not void / fully returned), same shop-local day, same customer as the bill. Loyalty points for the added amount are earned on the same bill. Existing lines are never changed or removed (use a return for that). Printed bills show all items and all payments.
 
 **Before Charge** there is nothing to add-on to: the POS cart stays editable and the invoice number is issued only inside the sale transaction (`nextInvoiceSequence()`), so every item added before Charge lands on one invoice. The number is deliberately not reserved earlier — an abandoned or parked cart would leave a gap in the per-shop daily sequence. POS shows "Invoice no. assigned on Charge" while the cart has items.
 

@@ -19,7 +19,7 @@ interface SaleDetailModalProps {
 }
 
 /** Bill detail: line items, tax split and tenders. Fetches on open. Its one action is
- *  "+ Add items" — an add-on bill (docs/domain/sale-add-on-bill.md), never an edit. */
+ *  "+ Add items" — appends items to THIS bill and collects the extra amount. */
 export function SaleDetailModal({ saleId, onClose }: SaleDetailModalProps) {
   const token = getAccessToken();
   const [sale, setSale] = useState<SaleDetail | null>(null);
@@ -58,18 +58,16 @@ export function SaleDetailModal({ saleId, onClose }: SaleDetailModalProps) {
   }, [onClose, reorderOpen]);
 
   // Server-computed eligibility (COMPLETED + today's shop-local day); POST /v1/sales re-checks.
-  const canAddItems = Boolean(sale?.addOnEligible) && userHasPermission('sales.create');
+  const canAddItems = Boolean(sale?.canAppendItems) && userHasPermission('sales.create');
   // Reorder works from any bill (RO-3) — the source is only a reference.
   const canReorder = Boolean(sale && sale.items.length > 0) && userHasPermission('sales.create');
 
   function handleAddItems() {
     if (!sale) return;
-    // Link to the root bill: the server would resolve it anyway, and the banner/print
-    // should name the bill the customer was first given.
-    const root = sale.parentSale ?? { id: sale.id, invoiceNumber: sale.invoiceNumber };
     requestAddOn({
-      saleId: root.id,
-      invoiceNumber: root.invoiceNumber,
+      saleId: sale.id,
+      invoiceNumber: sale.invoiceNumber,
+      customerId: sale.customerId,
       customerName: sale.patientName ?? '',
       customerPhone: sale.patientPhone ?? '',
       customerAge: sale.patientAge != null ? String(sale.patientAge) : '',
@@ -82,7 +80,7 @@ export function SaleDetailModal({ saleId, onClose }: SaleDetailModalProps) {
   return (
     <div className="modal-overlay" role="presentation" onClick={onClose}>
       <div
-        className="modal modal-wide"
+        className="modal modal-wide sale-detail-modal"
         role="dialog"
         aria-modal="true"
         aria-label="Bill detail"
@@ -106,19 +104,6 @@ export function SaleDetailModal({ saleId, onClose }: SaleDetailModalProps) {
               {sale.patientName ? ` · ${sale.patientName}` : ''}
               {sale.doctorName ? ` · Dr. ${sale.doctorName}` : ''}
             </p>
-            {sale.parentSale ? (
-              <p className="muted" style={{ margin: 0 }}>
-                Add-on to bill <strong>{sale.parentSale.invoiceNumber}</strong>
-              </p>
-            ) : null}
-            {sale.addOns.length > 0 ? (
-              <p className="muted" style={{ margin: 0 }}>
-                Add-on bills:{' '}
-                {sale.addOns
-                  .map((a) => `${a.invoiceNumber} (${formatPaise(a.totalPaise)}${a.status === 'COMPLETED' ? '' : `, ${STATUS_LABELS[a.status] ?? a.status}`})`)
-                  .join(', ')}
-              </p>
-            ) : null}
             <div className="table-wrap">
               <table className="dashboard-table">
                 <thead>
