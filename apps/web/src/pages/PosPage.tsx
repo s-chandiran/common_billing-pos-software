@@ -464,7 +464,6 @@ export function PosPage({
     setShowSuggestions(false);
     setActiveSuggestionIndex(-1);
     setError(null);
-    setStatus(`Added ${product.name}`);
     barcodeRef.current?.focus();
   }
 
@@ -1760,8 +1759,13 @@ export function PosPage({
             >
               Hold
             </button>
-            <button type="button" className="ghost" onClick={() => setKeysOpen(true)}>
-              ⌨ Keys
+            <button
+              type="button"
+              className="ghost"
+              onClick={handleClearCart}
+              disabled={cart.lines.length === 0}
+            >
+              Clear
             </button>
           </div>
           {addOnParent ? (
@@ -1802,11 +1806,6 @@ export function PosPage({
               </button>
             </div>
           ) : null}
-          {cart.lines.length > 0 ? (
-            <p className="muted pos-invoice-hint" style={{ margin: 0, fontSize: '0.8rem' }}>
-              Invoice no. assigned on Charge — keep adding items until then; they all go on one bill.
-            </p>
-          ) : null}
           {status ? <p className="status">{status}</p> : null}
           {error ? <p className="error">{error}</p> : null}
           {needsTerminal ? (
@@ -1822,14 +1821,6 @@ export function PosPage({
           <div className="panel pos-cart">
             <div className="pos-cart-title">
               <span>Cart ({cartItemCount(cart)})</span>
-              <button
-                type="button"
-                className="ghost"
-                onClick={handleClearCart}
-                disabled={cart.lines.length === 0}
-              >
-                Clear
-              </button>
             </div>
             <div className="pos-cart-scroll">
               {cart.lines.length === 0 ? (
