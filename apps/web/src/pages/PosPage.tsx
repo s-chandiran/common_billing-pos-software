@@ -252,7 +252,9 @@ export function PosPage({
       invoiceNumber: addOnFor.invoiceNumber,
       customerId: addOnFor.customerId,
     });
-    setStatus(`Adding items to ${addOnFor.invoiceNumber} — scan the extra items and Charge.${heldNote}`);
+    // The addOnParent banner above already states "Adding items to bill ...", so the
+    // status line here would just repeat it — only show held-bill info when there is any.
+    setStatus(heldNote ? heldNote.trim() : null);
     onAddOnStarted?.();
     barcodeRef.current?.focus();
     // Runs once per request; the handlers it calls read current state at call time.

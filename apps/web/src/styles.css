@@ -71,7 +71,7 @@ textarea {
   position: sticky;
   top: 0;
   z-index: 30;
-  height: 56px;
+  height: 48px;
   padding: 0 20px;
   background: #1e293b;
   flex-shrink: 0;
@@ -1494,7 +1494,7 @@ textarea {
 .pos-content {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
   flex: 1 1 auto;
   min-height: 0;
 }
@@ -1513,7 +1513,7 @@ textarea {
 .app-main-pos {
   min-height: 0;
   overflow: hidden;
-  padding: 12px 16px;
+  padding: 8px 16px;
   display: flex;
   flex-direction: column;
 }
@@ -1818,7 +1818,7 @@ button.icon-btn.done:active:not(:disabled) {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 6px 10px;
+  padding: 4px 10px;
   border: 1px solid var(--primary);
   border-radius: 6px;
   background: var(--primary-tint);
@@ -2160,7 +2160,7 @@ button.icon-btn.done:active:not(:disabled) {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 10px 16px;
+  padding: 8px 16px;
   border-bottom: 1px solid var(--border);
   font-weight: 600;
 }
