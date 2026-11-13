@@ -107,8 +107,9 @@ table scrolls internally, so the checkout panel is never pushed off screen by a 
   (or the operator types manually there) is relayed to `POST /v1/scanner/sessions/:id/scan`; the
   desktop polls `GET /v1/scanner/sessions/:id/events` every ~1.5s and feeds each relayed code
   through the same `handleScannedCode()` lookup the keyboard-wedge path uses, so cart-add
-  behaviour (stock checks, "Added <name>", the not-found message) is identical across every input
-  method. The status line reads "Waiting for scan…" until the phone's first hit, then "LIVE".
+  behaviour (stock checks, the not-found message) is identical across every input method — a
+  successful add no longer surfaces an "Added `<name>`" confirmation anywhere (see "Invoice
+  number hint" below). The status line reads "Waiting for scan…" until the phone's first hit, then "LIVE".
   Closing the modal calls `POST /v1/scanner/sessions/:id/close`. There is no websocket/SSE
   anywhere in this codebase — this is deliberately polling, the same "near-live" pattern as the
   Dashboard's 60s refresh, just faster because it needs to feel live mid-bill.
@@ -125,20 +126,24 @@ table scrolls internally, so the checkout panel is never pushed off screen by a 
   uses — invoice number or patient name) and lists matches; **View** opens the read-only
   `SaleDetailModal` for that sale. This is lookup-only — there is no way to load a past sale back
   into the active cart for editing.
-- **New Bill** clears the active cart — same guarded path as **Clear** in the cart title bar and
+- **New Bill** clears the active cart — same guarded path as **Clear** and
   the `F2` shortcut (`handleClearCart()`: parks-or-discards if the cart isn't empty).
 - **Hold** is a single merged button (previously two: "Hold" and a separate "Parked (n)"): with
   items in the cart it parks the active bill (`handleParkBill()`, same as the `F5` shortcut); with
   an empty cart it opens the parked-bills list instead (same modal the old **Parked (n)** button
   opened). Disabled only when the cart is empty *and* there are no parked bills. Moved here (next
   to New Bill) from the bill bar so the bar's own actions stay charge-only.
-- **Keys** opens a modal listing the keyboard shortcuts, grouped into **The Bill** (F1/F2/F3/F5/F6/F9)
-  and **Lines** (the row-level Enter/Ctrl+Delete behaviour) — previously a flat list, restyled into
-  two cards to match the reference's grouped layout; also reachable from the bill bar's `?` icon.
+- **Clear** was moved out of the cart title bar into this toolbar row (same spot the **Keys**
+  button used to occupy), disabled when the cart is empty, so the title bar no longer competes
+  with the cart table for vertical space. The keyboard-shortcuts modal (grouped into **The Bill**
+  F1/F2/F3/F5/F6/F9 and **Lines** — row-level Enter/Ctrl+Delete) lost its dedicated **Keys**
+  toolbar button; it is reachable only from the bill bar's round `?` icon now. `keysOpen` state
+  and the modal itself are unchanged.
 - Suggestion dropdown (max 10) showing the name and the ex-GST price of what Enter will add. A strip-priced medicine shows the strip price (`₹30.00 / strip`) with the per-tablet price smaller beside it (`₹1.50 / tab`). A product with no strip shows its single unit price. Both figures are ex-GST, the same numbers the cart's Strip Rate and the per-tablet charge basis use.
 - Status line (green) and error line (red) sit under the bar.
 
-**Cart table** (`.cart-table`) — header with live item count and **Clear**; columns
+**Cart table** (`.cart-table`) — header with just the live item count (**Clear** moved to the
+toolbar above, see "Top toolbar"); columns
 `# | Product | Batch | Expiry | Unit | Qty (input + stepper) | MRP | Strip Rate (excl. GST) |
 Tablet Rate (excl. GST) | GST % | GST Amt | Amount (incl. GST) | ✕`.
 The per-line Dis% / Dis ₹ inputs were removed from the cart row (only the bill-level Bill Discount ₹
@@ -243,8 +248,9 @@ pinned to the right edge via `margin-left: auto`) holding **Total** (what the cu
 computed the same, GST-inclusive way as before this reconciliation was added) immediately before
 the action **Go & Print Bill (F9)** (same handler as the old "Charge" button — renamed to match
 the printed-bill workflow; it still opens the existing Payment Received popup with explicit
-Print/Download, there is no silent auto-print) plus a round **`?`** icon that opens the same Keys
-modal as the toolbar's **Keys** button. **Park Bill** was moved out of this bar to the top toolbar
+Print/Download, there is no silent auto-print) plus a round **`?`** icon that opens the
+keyboard-shortcuts modal — the only way to reach it now that the toolbar's **Keys** button is
+gone. **Park Bill** was moved out of this bar to the top toolbar
 (**Hold**, next to New Bill) so the bar's own action stays charge-only, matching the reference
 layout at `docs`-referenced `nexcodpos.in/billing`. Total previously sat inline among the stat
 chips with its own `margin-left: auto`; it was pulled out into the dedicated trailing group so it
@@ -580,7 +586,7 @@ Started by **Load into POS** in `ReorderModal` (Sales header or bill detail → 
 
 ## Invoice number hint
 
-While the cart has items, a muted line reads "Invoice no. assigned on Charge — keep adding items until then; they all go on one bill." The number is issued inside the sale transaction only (no reservation, so no sequence gaps).
+There is no longer an on-screen hint for this — the former "Invoice no. assigned on Charge — keep adding items until then; they all go on one bill." line and the "Added `<name>`" confirmation after each add were both removed (they ate into the cart's vertical space on the fixed-height POS layout; see `.claude/CLAUDE.md` "POS Checkout owns the viewport"). The invoice number is still issued inside the sale transaction only (no reservation, so no sequence gaps). The shared `status`/`error` line above the cart is unchanged for everything else (stock errors, no-match messages, park/resume/add-on/reorder/terminal-registration confirmations).
 
 ## Layout note: banners above the bill
 The subscription-expiry and licence-grace banners render above the POS content inside the same flex column (`.app-main-pos`). The bill bar always stays on screen: the cart/customer area shrinks instead. See `.claude/CLAUDE.md` (POS Checkout owns the viewport).
