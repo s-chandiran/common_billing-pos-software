@@ -126,10 +126,10 @@ export function ExpiryBanner({ onRenew }: { onRenew: () => void }) {
       style={{
         background: '#fef3c7',
         color: '#92400e',
-        padding: '10px 16px',
+        padding: '6px 16px',
         borderRadius: 8,
-        marginBottom: 16,
-        fontSize: 14,
+        marginBottom: 10,
+        fontSize: 13,
         display: 'flex',
         gap: 12,
         alignItems: 'center',
