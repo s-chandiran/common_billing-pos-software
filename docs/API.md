@@ -598,7 +598,10 @@ The shop is always taken from the access token via `requireShopId(request)`. The
 |--------|------|-----------|-------|
 | GET | `/v1/settings/integrations/:group` | role + `settings.integrations` | Masked. A secret returns `{ key, isSecret: true, isSet, hint }` — never a value |
 | PUT | `/v1/settings/integrations/:group` | role + `settings.integrations` | Partial patch. An omitted key is untouched; an explicit `null` clears it |
-| POST | `/v1/settings/integrations/whatsapp/test` | role + `settings.integrations` | Rate-limited 5 per 15 min, keyed `wa-test:<shopId>:<userId>` |
+| POST | `/v1/settings/integrations/whatsapp/test` | role + `settings.integrations` | Rate-limited 5 per 15 min, keyed `wa-test:<shopId>:<userId>`. On success also writes a `whatsapp_message_status` row (`source: 'test'`) |
+| GET | `/v1/settings/integrations/whatsapp/delivery-status` | role + `settings.integrations` | `{ webhookPath, messages: [{ providerMessageId, source, recipient, status, errorCode, errorTitle, errorHint, statusAt, createdAt, updatedAt }] }` — last 20, caller's shop only |
+| GET | `/v1/webhooks/whatsapp/:shopId` | **public** | Meta handshake: `hub.mode=subscribe` + `hub.verify_token` equal to the shop's token (constant-time) → `200 text/plain` echoing `hub.challenge`; otherwise `403`. Needs an App Secret saved |
+| POST | `/v1/webhooks/whatsapp/:shopId` | **public** — `X-Hub-Signature-256` = HMAC-SHA256(raw body, shop's App Secret) | `401` bad signature, `404` unknown shop / no App Secret, otherwise always `200` (ignored events are logged, not rejected, so Meta doesn't retry). Updates only existing rows of that shop whose `phone_number_id` matches; status never moves backwards. Raw-body parser scoped to these two routes, body ≤ 256 KB, 600/min per IP. See `docs/domain/whatsapp-delivery-status.md` |
 | GET | `/v1/settings/integrations/email/report` | role + `settings.integrations` | Latest `email_report_runs` row for this shop, or `null` |
 | POST | `/v1/settings/integrations/email/test-connection` | role + `settings.integrations` | Logs in, then sends one message from the saved From address to the saved MD address. Rate-limited 5 per 15 min, keyed `email-test:<shopId>:<userId>` |
 

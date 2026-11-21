@@ -21,6 +21,7 @@ import { registerHealthRoutes } from './routes/health.routes.js';
 import { registerPurchasesRoutes } from './routes/purchases.routes.js';
 import { registerIntegrationSettingsRoutes } from './routes/integration-settings.routes.js';
 import { registerUsersRoutes } from './routes/users.routes.js';
+import { registerWhatsappWebhookRoutes } from './routes/whatsapp-webhook.routes.js';
 import { registerSubscriptionRoutes } from './routes/subscription.routes.js';
 import { startLicenseReminderSchedule } from './application/license-reminders.service.js';
 import { startRefillReminderSchedule } from './application/refill-reminders.service.js';
@@ -172,6 +173,7 @@ export async function buildApp() {
   await registerQrRoutes(app, db, config, config.jwtSecret);
   await registerPhoneScanRoutes(app, db, config, config.jwtSecret);
   await registerUsersRoutes(app, db, config.jwtSecret, config.licenseEnforcementDisabled);
+  await registerWhatsappWebhookRoutes(app, db);
 
   app.get('/v1', async (request) => ({
     success: true,

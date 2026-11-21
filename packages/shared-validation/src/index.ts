@@ -685,10 +685,14 @@ export const whatsappSettingsPatchSchema = z
     provider: z.enum(['meta_cloud']).optional().nullable(),
     phone_number_id: z.string().max(64).optional().nullable(),
     access_token: z.string().min(1).max(1024).optional().nullable(),
+    // Meta App Secret (32 hex chars today). webhook_verify_token is server-generated and
+    // deliberately absent here, so a client can never set it.
+    app_secret: z.string().min(1).max(256).optional().nullable(),
     template_name: z.string().max(120).optional().nullable(),
     template_lang: z.string().max(12).optional().nullable(),
     refill_template_name: z.string().max(120).optional().nullable(),
     attach_pdf: z.boolean().optional(),
+    message_format: z.enum(['bill_number', 'savings']).optional().nullable(),
     // e.g. "v26.0" — Meta's Graph version, kept configurable so a deprecation is an
     // ops action rather than a code release.
     graph_version: z

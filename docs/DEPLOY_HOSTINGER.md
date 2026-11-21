@@ -45,14 +45,16 @@ system with zero review).
 
 ## What CI/CD does *not* cover
 
-- **Database migrations are never automatic.** `npm run db:migrate` (`apps/local-server`)
-  is a manual step an operator runs deliberately after a merge that changes schema. The
-  repo has a documented history of migration failures specifically on Hostinger's MariaDB
-  (non-transactional per-statement DDL, `VALUES(col)` vs. the MySQL-8-only row-alias upsert
-  syntax — see the relevant gotchas in `.claude/CLAUDE.md`). Auto-running migrations on
-  every deploy risks landing in exactly the partial-failure state migration `007` once hit
-  in production. Treat a schema-changing release as: merge code → manually run the
-  migration against the live DB → confirm → only then consider the release done.
+- **Database migrations run automatically when the API starts.** `buildApp()` (`app.ts`)
+  calls `runMigrations()` before anything else, so a redeploy (which restarts the Node app)
+  applies every new `.sql` file not yet in `_schema_migrations`, and logs
+  `Migrations applied: …`. (An earlier version of this note said migrations were manual;
+  the code never worked that way — the `007` retry-on-every-restart incident is proof.)
+  `npm run db:migrate` still exists for running them by hand. The risk is real: Hostinger's
+  "MySQL" is MariaDB (non-transactional per-statement DDL, no MySQL-8 row-alias upsert —
+  see the gotchas in `.claude/CLAUDE.md`), and a failing migration blocks API startup until
+  fixed. So keep every migration single-statement or idempotent per statement, and after a
+  schema-changing deploy check the API log for `Migrations applied` or a startup error.
 - **No staging environment exists.** Every merge to `main` goes straight to the one live
   deployment. There is no second hPanel app pair to rehearse a release against. `TBD —
   needs confirmation` whether this is acceptable long-term; flagged here as a known gap,

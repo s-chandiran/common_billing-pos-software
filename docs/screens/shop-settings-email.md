@@ -58,3 +58,7 @@ and writes `email_report_runs` (migration `036`).
 - Password and SMTP errors are redacted before they are stored on the run row, the audit row, or
   returned to the UI.
 - Rate limit on Test connection: 5 per 15 minutes, keyed by shop and user.
+
+## Browser autofill
+
+The SMTP password input is `type="text"` with the `.secret-input` mask, not `type="password"`, for the same reason as the WhatsApp access token (see `shop-settings-whatsapp.md` § Browser autofill). Firefox shows it unmasked.

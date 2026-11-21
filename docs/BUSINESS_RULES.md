@@ -864,11 +864,17 @@ Screen doc: `docs/screens/shop-settings-whatsapp.md`.
   number, the corrected number gets its own message and the original keeps the one it already had.
   Making this "one message per sale regardless of number" is a schema change (drop `recipient` from
   the key), not a code tweak.
-- **Template contract is frozen.** `invoice_generated`, UTILITY category: one `document` header (the
-  invoice PDF, omitted when `attach_pdf` is off) and three body variables in this order — **shop
-  name, bill number, total**. The provider never sends free-form text: a business-initiated WhatsApp
-  message outside an open 24-hour session must use a pre-approved template. Changing the parameter
-  order means re-approving the template with Meta.
+- **Template contract: two fixed formats, chosen per pharmacy (`whatsapp.message_format`).** UTILITY
+  category, one `document` header (the invoice PDF, omitted when `attach_pdf` is off) and three body
+  variables. `bill_number` (default, the original contract): **shop name, bill number, total**.
+  `savings`: **amount saved, shop name, total**, where amount saved = bill MRP total − bill total
+  (floored at 0, the same figure the printed bill shows as Discount / Savings), e.g. "You have saved
+  {{1}} on your Bill at {{2}} and now your transaction value is {{3}}". Amounts are sent with `₹`.
+  The setting must match the approved template — Meta rejects a variable count mismatch and a wrong
+  order silently prints the wrong values. The parameters are built in one place,
+  `invoiceTemplateParams()` (`whatsapp-meta-cloud.ts`), used by both the dispatcher and the test send.
+  The provider never sends free-form text: a business-initiated WhatsApp message outside an open
+  24-hour session must use a pre-approved template.
 - **`NOTIFY_MODE` is a global kill switch that outranks everything**, including a fully configured
   and enabled pharmacy. It defaults to `sandbox`; only `live` sends. The server logs
   `WhatsApp notifications: SANDBOX|LIVE` once at startup so a silently-skipping deployment is never

@@ -1,3 +1,4 @@
+import { formatPaise } from '@retail-pos/shared-utils';
 import {
   PermanentError,
   RetryableError,
@@ -42,6 +43,29 @@ export const FALLBACK_SHOP_NAME = 'Pharmacy';
 export function templateShopName(name: string | null | undefined): string {
   const trimmed = (name ?? '').trim();
   return trimmed === '' ? FALLBACK_SHOP_NAME : trimmed;
+}
+
+export type InvoiceMessageFormat = 'bill_number' | 'savings';
+
+export function invoiceMessageFormat(value: string | null | undefined): InvoiceMessageFormat {
+  return value === 'savings' ? 'savings' : 'bill_number';
+}
+
+/**
+ * Body parameters for the invoice template, in the order the approved template expects.
+ *   bill_number: {{1}} shop name, {{2}} bill number, {{3}} total
+ *   savings:     {{1}} amount saved, {{2}} shop name, {{3}} total
+ * Amounts already carry the rupee sign, so the template text must not add one.
+ */
+export function invoiceTemplateParams(
+  format: InvoiceMessageFormat,
+  values: { shopName: string; invoiceNumber: string; totalPaise: number; savingsPaise: number },
+): string[] {
+  const total = formatPaise(values.totalPaise);
+  if (format === 'savings') {
+    return [formatPaise(Math.max(0, values.savingsPaise)), values.shopName, total];
+  }
+  return [values.shopName, values.invoiceNumber, total];
 }
 
 /**

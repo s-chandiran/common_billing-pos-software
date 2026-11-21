@@ -319,9 +319,15 @@ export function EmailSettingsSection({ shopName }: EmailSettingsSectionProps) {
             </label>
             <label>
               SMTP password
+              {/* Not type="password" — see WhatsappSettingsSection: Chrome would save this form
+                  as a login credential and autofill it on the sign-in page. */}
               <input
-                type="password"
+                type="text"
+                className="secret-input"
                 autoComplete="off"
+                spellCheck={false}
+                data-lpignore="true"
+                data-1p-ignore="true"
                 value={form.smtpPassword}
                 placeholder={
                   passwordSet ? `${passwordHint ?? '••••'} (saved — leave blank to keep)` : 'Not set'

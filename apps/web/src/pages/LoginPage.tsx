@@ -19,6 +19,11 @@ export function LoginPage({ onLoggedIn, onRenewalOnly, onSignUp, sessionExpired 
   // prefill lives on the legacy (Pharmacy Code + Username) form below, not here.
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  // Fields start read-only so the browser cannot silently prefill them on page load (it once
+  // filled a saved WhatsApp Phone number ID/token here). The first focus unlocks them; the
+  // browser's saved-login dropdown still appears on click for a deliberate pick.
+  const [fieldsUnlocked, setFieldsUnlocked] = useState(false);
+  const unlockFields = () => setFieldsUnlocked(true);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   // Set only for an ALREADY_LOGGED_IN failure that carried a retryAfterSeconds — the deadline
@@ -211,6 +216,8 @@ export function LoginPage({ onLoggedIn, onRenewalOnly, onSignUp, sessionExpired 
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               autoComplete="email"
+              readOnly={!fieldsUnlocked}
+              onFocus={unlockFields}
               disabled={loading}
             />
           </label>
@@ -222,6 +229,8 @@ export function LoginPage({ onLoggedIn, onRenewalOnly, onSignUp, sessionExpired 
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               autoComplete="current-password"
+              readOnly={!fieldsUnlocked}
+              onFocus={unlockFields}
               disabled={loading}
             />
           </label>
@@ -266,6 +275,8 @@ export function LoginPage({ onLoggedIn, onRenewalOnly, onSignUp, sessionExpired 
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   autoComplete="username"
+                  readOnly={!fieldsUnlocked}
+                  onFocus={unlockFields}
                   disabled={legacyLoading}
                 />
               </label>
@@ -277,6 +288,8 @@ export function LoginPage({ onLoggedIn, onRenewalOnly, onSignUp, sessionExpired 
                   value={legacyPassword}
                   onChange={(e) => setLegacyPassword(e.target.value)}
                   autoComplete="current-password"
+                  readOnly={!fieldsUnlocked}
+                  onFocus={unlockFields}
                   disabled={legacyLoading}
                 />
               </label>
