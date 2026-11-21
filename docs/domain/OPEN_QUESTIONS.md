@@ -118,3 +118,12 @@ Decided 2026-11-12: invoice number stays assigned on Charge (no pre-reservation)
 - **OQ-QR-2.** Digital PDFs only, or also scanned/photographed invoices? *Assumed:* digital PDFs only.
 - **OQ-QR-3.** Should a QR mismatch (total, buyer GSTIN) ever block Confirm? *Assumed:* warning only, never blocks.
 - **OQ-QR-4.** Keep the invoice's IRN (e-invoice reference number) on the purchase record for audit? *Assumed:* not stored in v1.
+
+## WhatsApp delivery status (`docs/domain/whatsapp-delivery-status.md`) — approved 2026-11-21 with the proposed answers; WH-6 answered: test on Hostinger. Implemented.
+
+- **WH-1.** Does every pharmacy use its own Meta app (own App Secret, own webhook URL), or will the vendor run one shared Meta app for all pharmacies? *Assumed:* own app per pharmacy, matching today's per-shop phone number id and token.
+- **WH-2.** Show delivery status only in Settings → WhatsApp, or also as a badge on each bill (Sales / bill detail)? *Proposed:* Settings only in v1.
+- **WH-3.** How long to keep delivery records? *Proposed:* no cleanup in v1; decide a retention period later.
+- **WH-4.** Customer replies (including "STOP") arrive on the same webhook. Handle them now, for example to turn off refill reminders automatically? *Proposed:* ignore in v1; opt-out stays a staff toggle.
+- **WH-5.** Should a delivery failure ever be retried automatically? *Proposed:* no; show the reason so the pharmacy can fix it.
+- **WH-6.** Meta can only reach a public HTTPS address. There is no staging environment, so the webhook can be tested either on the Hostinger production API or locally through a tunnel (ngrok/cloudflared). Which one? *Proposed:* tunnel for development, then production.

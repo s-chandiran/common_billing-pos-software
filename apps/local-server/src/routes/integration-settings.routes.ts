@@ -11,7 +11,11 @@ import { SqlTenantRepository } from '../infrastructure/database/repositories/ten
 import { createTokenSigner } from '../infrastructure/auth/token-signer.js';
 import { writeAuditLog } from '../infrastructure/database/audit-log.js';
 import { getProvider, shouldSend } from '../infrastructure/notifications/channels/index.js';
-import { templateShopName } from '../infrastructure/notifications/channels/whatsapp-meta-cloud.js';
+import {
+  invoiceMessageFormat,
+  invoiceTemplateParams,
+  templateShopName,
+} from '../infrastructure/notifications/channels/whatsapp-meta-cloud.js';
 import { normalizePhone } from '../infrastructure/notifications/phone.js';
 import { buildTestInvoicePdf } from '../infrastructure/notifications/templates/test-invoice.js';
 import {
@@ -27,6 +31,11 @@ import {
 } from '../application/email-report.service.js';
 import { getRefillStatus } from '../application/refill-reminders.service.js';
 import { getShopSettings } from '../application/settings.service.js';
+import {
+  ensureVerifyToken,
+  listRecentStatuses,
+  recordAccepted,
+} from '../application/whatsapp-delivery-status.service.js';
 import { isGroup } from '../infrastructure/config/settings-registry.js';
 import { AppError } from '../shared/errors/app-error.js';
 import {
@@ -87,6 +96,21 @@ export async function registerIntegrationSettingsRoutes(
     reply.send({ success: true, data, requestId: request.id });
   });
 
+  // Last 20 WhatsApp messages of THIS shop with Meta's delivery status (test sends included).
+  app.get(
+    '/v1/settings/integrations/whatsapp/delivery-status',
+    { preHandler: gate },
+    async (request, reply) => {
+      const shopId = requireShopId(request);
+      // The path only; the browser prefixes its own API origin (the API may sit behind a proxy).
+      const data = {
+        webhookPath: `/v1/webhooks/whatsapp/${encodeURIComponent(shopId)}`,
+        messages: await listRecentStatuses(db.db, shopId, 20),
+      };
+      reply.send({ success: true, data, requestId: request.id });
+    },
+  );
+
   app.get('/v1/settings/integrations/:group', { preHandler: gate }, async (request, reply) => {
     const group = assertGroupParam((request.params as { group: string }).group);
     // Masked: a secret is reported as set-or-not with a 4-character hint. The value is
@@ -119,6 +143,10 @@ export async function registerIntegrationSettingsRoutes(
         }
       }
       await setGroup(db.db, shopId, group, patch, request.auth?.sub ?? null);
+      // The webhook verify token is created the first time an App Secret is saved.
+      if (group === 'whatsapp' && typeof patch.app_secret === 'string') {
+        await ensureVerifyToken(db.db, shopId, request.auth?.sub ?? null);
+      }
     }
 
     reply.send({
@@ -210,11 +238,28 @@ export async function registerIntegrationSettingsRoutes(
               mediaId,
               filename: 'test-invoice.pdf',
               // Same positional contract as a real bill, with obviously-synthetic values.
-              bodyParams: [templateShopName(shopSettings?.name), 'TEST-0001', '0.00'],
+              bodyParams: invoiceTemplateParams(invoiceMessageFormat(config.message_format), {
+                shopName: templateShopName(shopSettings?.name),
+                invoiceNumber: 'TEST-0001',
+                totalPaise: 0,
+                savingsPaise: 0,
+              }),
             },
             config,
           );
           result = { ok: true, providerMessageId: sendResult.providerMessageId };
+          try {
+            await recordAccepted(db.db, {
+              shopId,
+              providerMessageId: sendResult.providerMessageId,
+              source: 'test',
+              outboxId: null,
+              recipient,
+            });
+          } catch (err) {
+            // The message is already on its way; a missing status row must not report failure.
+            request.log.warn({ err }, 'whatsapp_status_record_failed');
+          }
         } catch (err) {
           result = { ok: false, reason: 'send_failed', detail: (err as Error).message };
         }

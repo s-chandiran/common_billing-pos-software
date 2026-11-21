@@ -192,3 +192,38 @@ describe('whatsapp classify + shop-name fallback', () => {
     expect(templateShopName(' Banu Pharmacy ')).toBe('Banu Pharmacy');
   });
 });
+
+describe('invoice template parameters', () => {
+  const values = {
+    shopName: 'Banu Pharmacy',
+    invoiceNumber: 'INV-20261119-001',
+    totalPaise: 22482,
+    savingsPaise: 22624,
+  };
+
+  it('bill_number format: shop, bill number, total', async () => {
+    const { invoiceTemplateParams } = await import('./infrastructure/notifications/channels/whatsapp-meta-cloud.js');
+    expect(invoiceTemplateParams('bill_number', values)).toEqual([
+      'Banu Pharmacy',
+      'INV-20261119-001',
+      '₹224.82',
+    ]);
+  });
+
+  it('savings format: amount saved, shop, total', async () => {
+    const { invoiceTemplateParams } = await import('./infrastructure/notifications/channels/whatsapp-meta-cloud.js');
+    expect(invoiceTemplateParams('savings', values)).toEqual(['₹226.24', 'Banu Pharmacy', '₹224.82']);
+  });
+
+  it('never sends a negative saving (bill above MRP total)', async () => {
+    const { invoiceTemplateParams } = await import('./infrastructure/notifications/channels/whatsapp-meta-cloud.js');
+    expect(invoiceTemplateParams('savings', { ...values, savingsPaise: -500 })[0]).toBe('₹0.00');
+  });
+
+  it('treats an unset or unknown format as bill_number', async () => {
+    const { invoiceMessageFormat } = await import('./infrastructure/notifications/channels/whatsapp-meta-cloud.js');
+    expect(invoiceMessageFormat(null)).toBe('bill_number');
+    expect(invoiceMessageFormat('other')).toBe('bill_number');
+    expect(invoiceMessageFormat('savings')).toBe('savings');
+  });
+});

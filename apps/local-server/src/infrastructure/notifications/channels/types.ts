@@ -10,6 +10,8 @@ export interface WhatsappConfig {
   /** Approved template for the monthly refill reminder; null until the pharmacy sets it. */
   refill_template_name?: string | null;
   attach_pdf: boolean;
+  /** 'bill_number' (default) or 'savings' — which body variables the invoice template takes. */
+  message_format?: string | null;
   graph_version: string | null;
 }
 
@@ -19,8 +21,7 @@ export interface WhatsappMessage {
   /** Meta media id for the invoice PDF, or null when the template has no document header. */
   mediaId: string | null;
   filename: string;
-  /** Positional template body parameters, in the frozen order documented in
-   *  docs/BUSINESS_RULES.md: shop name, invoice number, formatted total. */
+  /** Positional template body parameters, built by invoiceTemplateParams() for invoices. */
   bodyParams: string[];
   /** Parameter for the template's first URL button. Meta AUTHENTICATION (one-time-code)
    *  templates require it to repeat the code; invoice templates leave it undefined. */

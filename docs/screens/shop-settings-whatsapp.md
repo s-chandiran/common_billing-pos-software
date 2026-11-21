@@ -46,6 +46,8 @@ role that can edit the print header still cannot see a WhatsApp token.
 | Save WhatsApp settings | `PUT /v1/settings/integrations/whatsapp` |
 | Clear stored token | `PUT /v1/settings/integrations/whatsapp` with `{ "access_token": null }` |
 | Send test message | `POST /v1/settings/integrations/whatsapp/test` with `{ "recipient": "..." }` |
+| Section mount, Refresh, and every 3 s for ~60 s after a test send | `GET /v1/settings/integrations/whatsapp/delivery-status` |
+| Clear stored App Secret | `PUT /v1/settings/integrations/whatsapp` with `{ "app_secret": null }` |
 
 The shop is **never** sent: it comes from the access token via `requireShopId(request)`. There is
 no `:shopId` parameter and no `shopId` body field, and the request schemas are `.strict()`, so an
@@ -61,6 +63,7 @@ attempt to smuggle one in returns `400` rather than being ignored.
 | Access token | `whatsapp.access_token` | **Secret.** Encrypted at rest, never returned |
 | Template name | `whatsapp.template_name` | Must be approved in Meta |
 | Template language | `whatsapp.template_lang` | Default `en` |
+| Message format | `whatsapp.message_format` | `bill_number` (default): {{1}} shop, {{2}} bill no., {{3}} total. `savings`: {{1}} amount saved (MRP total − total), {{2}} shop, {{3}} total. Must match the approved template; the hint under the fields changes with the choice |
 | Graph API version | `whatsapp.graph_version` | Default `v26.0` (Meta, Jul 2026); configuration so a Meta deprecation is an ops action, not a release. A shop that saved an older value keeps it until edited |
 
 ### How the secret behaves
@@ -89,8 +92,10 @@ attempt to smuggle one in returns `400` rather than being ignored.
 - **`SETTINGS_ENCRYPTION_KEY` is required to store a secret.** Absent, saving the access token
   returns `503 ENCRYPTION_NOT_CONFIGURED` and the channel never sends. Malformed, the server
   refuses to start.
-- **Template contract is frozen** (`docs/BUSINESS_RULES.md`): one document header plus three body
-  variables — shop name, bill number, total. The provider never sends free-form text, because a
+- **Template contract** (`docs/BUSINESS_RULES.md`): one document header plus three body
+  variables, in the order set by **Message format** — shop name, bill number, total; or amount
+  saved, shop name, total. The shop name is the pharmacy's saved name (Pharmacy Info), never text
+  typed into the template. The provider never sends free-form text, because a
   business-initiated WhatsApp message outside a 24-hour session must use an approved template.
 - **The test send exercises the real path**: same template, and a *synthetic* one-line PDF when
   `attach_pdf` is on. It reads no sale, no customer and no invoice; the recipient is typed by the
@@ -109,6 +114,7 @@ attempt to smuggle one in returns `400` rather than being ignored.
 | Invalid Graph version string | `400` — must match `v<major>.<minor>` |
 | Test recipient not a usable phone number | `400` with a plain-language message |
 | Test send while sandboxed or disabled | `200` with `ok: false` and a reason the UI explains in words |
+| Browser autofilled the login email into Phone number ID | Meta answers "Object with ID '<email>' does not exist". The field now has `autoComplete="off"` and the token field `autoComplete="new-password"`; a value saved before that fix must be retyped and saved |
 | Encryption key absent | Saving the token returns `503`; non-secret fields still save |
 | Two pharmacies, one enabled | Only the enabled one's bills are sent, with its own credentials |
 
@@ -119,9 +125,9 @@ attempt to smuggle one in returns `400` rather than being ignored.
   The section states this on screen, and `docs/BUSINESS_RULES.md` carries the full warning — this
   must be replaced with recorded consent before deployment anywhere applicable law or Meta's
   policy requires it, and **before any MARKETING-category template is used**.
-- **No delivery status.** `sent` means Meta accepted the message, not that the customer received
-  it. Real receipts need a public HTTPS webhook, which a LAN-deployed API does not have;
-  `provider_message_id` is stored so a future callback can be correlated.
+- **Delivery status needs a public HTTPS API.** See *Delivery reports (webhook)* below. On a
+  LAN-only or localhost install Meta cannot reach the webhook, so every message stays
+  "Accepted by Meta — waiting for delivery report".
 - **No UI for the failed queue.** Triage is
   `SELECT * FROM notification_outbox WHERE status = 'failed'`.
 - **No per-message cost display or spend cap.** Meta bills per conversation; each pharmacy pays
@@ -140,6 +146,35 @@ The tab now also edits the `notifications` group (previously API-only): *Send a 
 
 ## Client onboarding checklist and delivery semantics
 - Ask the pharmacy for: **Phone Number ID** (not the phone number, not the WABA ID), a **permanent System User access token** (never the 24-hour temporary token), the **approved invoice template name** and its exact **language code** (`en` / `en_US` / `en_GB`), and optionally the refill template name.
-- Invoice template: UTILITY, Document header (only while Attach PDF is on), body with exactly three **numbered** variables `{{1}}` shop, `{{2}}` invoice no., `{{3}}` total (sent as `₹450.00`). Named variables and buttons are not supported.
-- Templates only — no plain-text/24h-window sending, no inbound or delivery webhook (future enhancement). `sent` in `notification_outbox` means Meta **accepted** the message, not that it was delivered.
+- Invoice template: UTILITY, Document header (only while Attach PDF is on), body with exactly three **numbered** variables — `{{1}}` shop, `{{2}}` invoice no., `{{3}}` total for the default format, or `{{1}}` amount saved, `{{2}}` shop, `{{3}}` total for the savings format. Amounts are sent as `₹450.00`. Named variables and buttons are not supported. The test send uses ₹0.00 for amounts.
+- Templates only — no plain-text/24h-window sending, no inbound-message handling. A delivery-status webhook exists (below) but is optional. `sent` in `notification_outbox` means Meta **accepted** the message, not that it was delivered.
 - Meta throttling codes 130429/131056/131048 are retried even when returned as HTTP 400. A blank shop name is sent as `Pharmacy`, because Meta rejects an empty template parameter.
+
+## Delivery reports (webhook)
+
+Added 2026-11-21 (migration `069`). Domain doc: `docs/domain/whatsapp-delivery-status.md`.
+Optional — messages send without it.
+
+- **App Secret** (`whatsapp.app_secret`, secret, same masking/clear behaviour as the access
+  token). From Meta for Developers → your app → App settings → Basic.
+- **Callback URL** (read-only, Copy): API origin + `/v1/webhooks/whatsapp/<shopId>`. The server
+  returns the path; the browser prefixes `VITE_API_BASE_URL` (or the page origin when that is
+  relative). On Hostinger this is the API app's domain.
+- **Verify token** (read-only, Copy): `whatsapp.webhook_verify_token`, generated by the server the
+  first time an App Secret is saved and never changed afterwards. Not in the patch schema.
+- In Meta: WhatsApp → Configuration → Webhook → paste both → Verify and save → subscribe
+  **messages**.
+- After **Send test message** the screen shows "Last test message to …: <status>" and refreshes
+  every 3 s for up to 60 s until it is Delivered, Read or Failed. A failure shows Meta's code and a
+  plain-words hint (`131042` → add a payment method, `131026` → not on WhatsApp, `131030` → test
+  number allow list, `132001` → template name/language).
+- **Recent messages** table: the last 20 bill, refill and test messages with their status.
+
+Edge cases: an install without migration `069` shows an error above the table and the rest of the
+screen still works. Meta can't reach localhost or the self-signed `:3443` certificate, so locally
+every row stays "Accepted by Meta". A message accepted before migration `069`, or one sent from
+Meta's own tools, has no row and is never shown.
+
+## Browser autofill
+
+The Access token input is `type="text"` masked with the `.secret-input` CSS class (`-webkit-text-security: disc`), not `type="password"`. A password field made Chrome treat this settings form as a login and save Phone number ID + token as a credential, which it then autofilled into the sign-in page. Known gap: Firefox does not support `-webkit-text-security`, so the token is shown in clear text there while typing.

@@ -1,14 +1,20 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   getIntegrationSettings,
   getRefillReminderStatus,
+  getWhatsappDeliveryStatus,
   sendWhatsappTest,
   updateIntegrationSettings,
   type IntegrationSetting,
   type NotificationsSettingsPatch,
   type RefillReminderStatus,
+  type WhatsappDeliveryReport,
+  type WhatsappDeliveryState,
+  type WhatsappDeliveryStatus,
+  type WhatsappMessageFormat,
   type WhatsappSettingsPatch,
 } from '../api/pos-api.js';
+import { API_BASE } from '../api/api-base.js';
 import { ApiError } from '../api/client.js';
 import { getAccessToken, getStoredUser, userHasPermission } from '../lib/session.js';
 
@@ -42,11 +48,13 @@ interface FormState {
   enabled: boolean;
   phoneNumberId: string;
   accessToken: string;
+  appSecret: string;
   templateName: string;
   templateLang: string;
   refillTemplateName: string;
   graphVersion: string;
   attachPdf: boolean;
+  messageFormat: WhatsappMessageFormat;
 }
 
 /** `notifications` group. Bill message and refill reminder are independent settings. */
@@ -62,11 +70,13 @@ const EMPTY_FORM: FormState = {
   enabled: false,
   phoneNumberId: '',
   accessToken: '',
+  appSecret: '',
   templateName: '',
   templateLang: 'en',
   refillTemplateName: '',
   graphVersion: '',
   attachPdf: true,
+  messageFormat: 'bill_number',
 };
 
 // Defaults mirror settings-registry.ts: bill message on, no minimum, refill off, 25th at 10:00.
@@ -105,6 +115,35 @@ function readSecretState(
   return { isSet: found.isSet, hint: found.hint };
 }
 
+const DELIVERY_LABEL: Record<WhatsappDeliveryState, string> = {
+  accepted: 'Accepted by Meta — waiting for delivery report',
+  sent: 'Sent — not delivered yet',
+  delivered: 'Delivered',
+  read: 'Read',
+  failed: 'Failed',
+};
+
+const POLL_INTERVAL_MS = 3000;
+const POLL_ATTEMPTS = 20;
+
+/** Full webhook address for Meta. API_BASE is absolute in production, relative behind nginx. */
+function webhookUrl(path: string): string {
+  const base = /^https?:\/\//i.test(API_BASE) ? API_BASE : `${window.location.origin}${API_BASE}`;
+  return `${base.replace(/\/+$/, '')}${path}`;
+}
+
+function latestTest(report: WhatsappDeliveryReport | null): WhatsappDeliveryStatus | null {
+  return report?.messages.find((m) => m.source === 'test') ?? null;
+}
+
+function deliveryText(message: WhatsappDeliveryStatus): string {
+  const label = DELIVERY_LABEL[message.status];
+  if (message.status !== 'failed') return label;
+  const code = message.errorCode != null ? ` (${message.errorCode})` : '';
+  const reason = message.errorHint ?? message.errorTitle ?? 'Meta gave no reason.';
+  return `${label}${code}: ${reason}`;
+}
+
 /** Text field -> stored value. Blank means null, i.e. "print/send nothing". */
 function textOrNull(value: string): string | null {
   const trimmed = value.trim();
@@ -127,6 +166,58 @@ export function WhatsappSettingsSection({ shopName }: WhatsappSettingsSectionPro
   const [testing, setTesting] = useState(false);
   const [notify, setNotify] = useState<NotifyFormState>(EMPTY_NOTIFY);
   const [refillStatus, setRefillStatus] = useState<RefillReminderStatus | null>(null);
+  const [appSecretState, setAppSecretState] = useState<{ isSet: boolean; hint: string | null }>({
+    isSet: false,
+    hint: null,
+  });
+  const [verifyToken, setVerifyToken] = useState('');
+  const [delivery, setDelivery] = useState<WhatsappDeliveryReport | null>(null);
+  const [deliveryError, setDeliveryError] = useState<string | null>(null);
+  const [polling, setPolling] = useState(false);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  // Loaded on its own so a server without migration 069 still shows the rest of the screen.
+  async function refreshDelivery(): Promise<WhatsappDeliveryReport | null> {
+    if (!token) return null;
+    try {
+      const report = await getWhatsappDeliveryStatus(token);
+      if (mounted.current) {
+        setDelivery(report);
+        setDeliveryError(null);
+      }
+      return report;
+    } catch (err) {
+      if (mounted.current) {
+        setDeliveryError(err instanceof ApiError ? err.message : 'Could not load delivery status.');
+      }
+      return null;
+    }
+  }
+
+  /** Refreshes until the newest test message has a final status, or ~60 seconds pass. */
+  async function pollTestDelivery(messageId: string | null | undefined): Promise<void> {
+    if (!messageId) return;
+    setPolling(true);
+    try {
+      for (let attempt = 0; attempt < POLL_ATTEMPTS && mounted.current; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+        const report = await refreshDelivery();
+        const row = report?.messages.find((m) => m.providerMessageId === messageId);
+        if (row && (row.status === 'delivered' || row.status === 'read' || row.status === 'failed')) {
+          return;
+        }
+      }
+    } finally {
+      if (mounted.current) setPolling(false);
+    }
+  }
 
   function applyNotifications(settings: IntegrationSetting[]): void {
     const found = settings.find((s) => s.key === 'on_sale_completed');
@@ -145,13 +236,17 @@ export function WhatsappSettingsSection({ shopName }: WhatsappSettingsSectionPro
       phoneNumberId: readString(settings, 'phone_number_id'),
       // Never populated from the server — the value is not returned, by design.
       accessToken: '',
+      appSecret: '',
       templateName: readString(settings, 'template_name'),
       templateLang: readString(settings, 'template_lang') || 'en',
       refillTemplateName: readString(settings, 'refill_template_name'),
       graphVersion: readString(settings, 'graph_version'),
       attachPdf: readBool(settings, 'attach_pdf'),
+      messageFormat: readString(settings, 'message_format') === 'savings' ? 'savings' : 'bill_number',
     });
     setTokenState(readSecretState(settings, 'access_token'));
+    setAppSecretState(readSecretState(settings, 'app_secret'));
+    setVerifyToken(readString(settings, 'webhook_verify_token'));
   }
 
   useEffect(() => {
@@ -177,6 +272,7 @@ export function WhatsappSettingsSection({ shopName }: WhatsappSettingsSectionPro
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
+    void refreshDelivery();
     return () => {
       cancelled = true;
     };
@@ -197,11 +293,15 @@ export function WhatsappSettingsSection({ shopName }: WhatsappSettingsSectionPro
       refill_template_name: textOrNull(form.refillTemplateName),
       graph_version: textOrNull(form.graphVersion),
       attach_pdf: form.attachPdf,
+      message_format: form.messageFormat,
     };
     // A blank token field means "keep what is stored", so the key is omitted entirely
     // rather than sent as null (which would clear it).
     if (form.accessToken.trim() !== '') {
       patch.access_token = form.accessToken.trim();
+    }
+    if (form.appSecret.trim() !== '') {
+      patch.app_secret = form.appSecret.trim();
     }
 
     const day = Number(notify.refillSendDay);
@@ -259,6 +359,30 @@ export function WhatsappSettingsSection({ shopName }: WhatsappSettingsSectionPro
     }
   }
 
+  async function handleClearAppSecret(): Promise<void> {
+    if (!token) return;
+    setSaving(true);
+    setStatus(null);
+    setError(null);
+    try {
+      applySettings(await updateIntegrationSettings(token, 'whatsapp', { app_secret: null }));
+      setStatus('App Secret cleared. Meta delivery reports will be rejected until a new one is saved.');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not clear the App Secret.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function copyText(text: string, what: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+      setStatus(`${what} copied.`);
+    } catch {
+      setError(`Could not copy. Select the ${what.toLowerCase()} and copy it by hand.`);
+    }
+  }
+
   async function handleTestSend(): Promise<void> {
     if (!token) return;
     setTesting(true);
@@ -267,7 +391,13 @@ export function WhatsappSettingsSection({ shopName }: WhatsappSettingsSectionPro
     try {
       const result = await sendWhatsappTest(token, testRecipient);
       if (result.ok) {
-        setStatus(`Test message sent to ${testRecipient}.`);
+        setStatus(
+          appSecretState.isSet
+            ? `Meta accepted the test message to ${testRecipient}. Waiting for the delivery report…`
+            : `Meta accepted the test message to ${testRecipient}. Set up the delivery webhook below to see whether it was delivered.`,
+        );
+        await refreshDelivery();
+        void pollTestDelivery(result.providerMessageId);
       } else if (result.reason === 'sandbox_mode') {
         setStatus(
           'Nothing was sent: this server runs in sandbox mode. Set NOTIFY_MODE=live to deliver messages.',
@@ -328,7 +458,12 @@ export function WhatsappSettingsSection({ shopName }: WhatsappSettingsSectionPro
           <div className="settings-grid-2">
             <label>
               Phone number ID
+              {/* Next to a password-type field, browsers autofill this as the login
+                  username (the operator's email), which Meta then rejects as an object id. */}
               <input
+                name="whatsapp-phone-number-id"
+                autoComplete="off"
+                inputMode="numeric"
                 value={form.phoneNumberId}
                 placeholder="From Meta → WhatsApp → API setup"
                 onChange={(e) => setForm({ ...form, phoneNumberId: e.target.value })}
@@ -337,9 +472,17 @@ export function WhatsappSettingsSection({ shopName }: WhatsappSettingsSectionPro
             </label>
             <label>
               Access token
+              {/* Deliberately NOT type="password": a password field makes Chrome treat this form
+                  as a login and save Phone number ID + token as a credential, which it then
+                  autofills into the sign-in page. Masked with CSS (.secret-input) instead. */}
               <input
-                type="password"
+                type="text"
+                className="secret-input"
+                name="whatsapp-access-token"
                 autoComplete="off"
+                spellCheck={false}
+                data-lpignore="true"
+                data-1p-ignore="true"
                 value={form.accessToken}
                 placeholder={
                   tokenState.isSet
@@ -387,11 +530,25 @@ export function WhatsappSettingsSection({ shopName }: WhatsappSettingsSectionPro
                 disabled={busy}
               />
             </label>
+            <label>
+              Message format
+              <select
+                value={form.messageFormat}
+                onChange={(e) =>
+                  setForm({ ...form, messageFormat: e.target.value as WhatsappMessageFormat })
+                }
+                disabled={busy}
+              >
+                <option value="bill_number">Shop name, bill number, total</option>
+                <option value="savings">Amount saved, shop name, total</option>
+              </select>
+            </label>
           </div>
 
           <p className="settings-section-hint">
-            The template must be approved in Meta with one document header and three body
-            variables, in this order: shop name, bill number, total.
+            {form.messageFormat === 'savings'
+              ? 'The template must be approved in Meta with one document header and three body variables, in this order: amount saved (MRP total minus bill total), shop name, total. Example body: "You have saved {{1}} on your Bill at {{2}} and now your transaction value is {{3}}". Amounts already include ₹, so do not type ₹ in the template.'
+              : 'The template must be approved in Meta with one document header and three body variables, in this order: shop name, bill number, total. Amounts already include ₹, so do not type ₹ in the template.'}
           </p>
 
           <div className="settings-grid-2">
@@ -519,6 +676,78 @@ export function WhatsappSettingsSection({ shopName }: WhatsappSettingsSectionPro
             </>
           ) : null}
 
+          <h3 className="settings-section-title">Delivery reports (webhook)</h3>
+          <p className="settings-section-hint">
+            Optional. Messages are sent without this. With it, Meta tells the POS whether each
+            message was delivered, read or failed, and why. In Meta for Developers → your app →
+            WhatsApp → Configuration → Webhook, paste the Callback URL and Verify token below,
+            press Verify and save, then subscribe to the <strong>messages</strong> field. Meta can
+            only reach a public https address, not localhost.
+          </p>
+          <div className="settings-grid-2">
+            <label>
+              App Secret
+              <input
+                type="text"
+                className="secret-input"
+                name="whatsapp-app-secret"
+                autoComplete="off"
+                spellCheck={false}
+                data-lpignore="true"
+                data-1p-ignore="true"
+                value={form.appSecret}
+                placeholder={
+                  appSecretState.isSet
+                    ? `${appSecretState.hint ?? '••••'} (saved — leave blank to keep)`
+                    : 'Meta → App settings → Basic → App secret'
+                }
+                onChange={(e) => setForm({ ...form, appSecret: e.target.value })}
+                disabled={busy}
+              />
+              {appSecretState.isSet ? (
+                <button
+                  type="button"
+                  className="link-button"
+                  onClick={() => void handleClearAppSecret()}
+                  disabled={busy}
+                >
+                  Clear stored App Secret
+                </button>
+              ) : null}
+            </label>
+            <div />
+            <label>
+              Callback URL
+              <input readOnly value={delivery ? webhookUrl(delivery.webhookPath) : ''} placeholder="Loading…" />
+              {delivery ? (
+                <button
+                  type="button"
+                  className="link-button"
+                  onClick={() => void copyText(webhookUrl(delivery.webhookPath), 'Callback URL')}
+                >
+                  Copy
+                </button>
+              ) : null}
+            </label>
+            <label>
+              Verify token
+              <input
+                readOnly
+                value={verifyToken}
+                placeholder="Created when you save an App Secret"
+              />
+              {verifyToken ? (
+                <button
+                  type="button"
+                  className="link-button"
+                  onClick={() => void copyText(verifyToken, 'Verify token')}
+                >
+                  Copy
+                </button>
+              ) : null}
+            </label>
+          </div>
+
           <div className="settings-grid-2">
             <label>
               Send a test message to
@@ -542,6 +771,53 @@ export function WhatsappSettingsSection({ shopName }: WhatsappSettingsSectionPro
 
           {status ? <p className="status">{status}</p> : null}
           {error ? <p className="error">{error}</p> : null}
+
+          {(() => {
+            const test = latestTest(delivery);
+            if (!test) return null;
+            return (
+              <p className={test.status === 'failed' ? 'error' : 'status'}>
+                Last test message to {test.recipient}: {deliveryText(test)}
+                {polling ? ' (checking…)' : ''}
+              </p>
+            );
+          })()}
+
+          {deliveryError ? <p className="error">{deliveryError}</p> : null}
+          {delivery && delivery.messages.length > 0 ? (
+            <>
+              <h3 className="settings-section-title">Recent messages</h3>
+              <div className="table-wrap">
+                <table className="table-card-mobile">
+                  <thead>
+                    <tr>
+                      <th className="col-center">Sent at</th>
+                      <th className="col-center">Type</th>
+                      <th>Phone</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {delivery.messages.map((m) => (
+                      <tr key={m.providerMessageId}>
+                        <td className="col-center" data-label="Sent at">
+                          {new Date(m.createdAt).toLocaleString()}
+                        </td>
+                        <td className="col-center" data-label="Type">
+                          {m.source}
+                        </td>
+                        <td data-label="Phone">{m.recipient}</td>
+                        <td data-label="Status">{deliveryText(m)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <button type="button" className="ghost" onClick={() => void refreshDelivery()} disabled={polling}>
+                Refresh delivery status
+              </button>
+            </>
+          ) : null}
 
           <div className="settings-footer">
             <button type="submit" disabled={busy}>

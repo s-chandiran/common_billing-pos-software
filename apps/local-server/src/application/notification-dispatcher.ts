@@ -1,4 +1,3 @@
-import { formatPaise } from '@retail-pos/shared-utils';
 import type { DbClient } from '../infrastructure/database/connection.js';
 import { writeAuditLog } from '../infrastructure/database/audit-log.js';
 import {
@@ -15,11 +14,16 @@ import type {
   NotificationProvider,
   WhatsappConfig,
 } from '../infrastructure/notifications/channels/types.js';
-import { templateShopName } from '../infrastructure/notifications/channels/whatsapp-meta-cloud.js';
+import {
+  invoiceMessageFormat,
+  invoiceTemplateParams,
+  templateShopName,
+} from '../infrastructure/notifications/channels/whatsapp-meta-cloud.js';
 import { normalizePhone } from '../infrastructure/notifications/phone.js';
 import { buildInvoicePdf } from '../infrastructure/pdf/invoice-pdf.js';
 import { getGroupResolved, getWhatsappConfig } from './integration-settings.service.js';
 import { getShopSettings } from './settings.service.js';
+import { recordAccepted, type DeliverySource } from './whatsapp-delivery-status.service.js';
 import type { InvoiceView } from './invoice-view.service.js';
 
 /**
@@ -35,6 +39,26 @@ import type { InvoiceView } from './invoice-view.service.js';
  */
 
 const BACKOFF_SECONDS = [60, 300, 1800, 7200];
+
+/** Starts Meta delivery tracking for an accepted message. Swallowed: the message already left. */
+async function recordDeliveryRow(
+  db: DbClient,
+  row: ClaimedRow,
+  source: DeliverySource,
+  providerMessageId: string | null,
+): Promise<void> {
+  try {
+    await recordAccepted(db, {
+      shopId: row.shop_id,
+      providerMessageId,
+      source,
+      outboxId: row.id,
+      recipient: row.recipient,
+    });
+  } catch {
+    // A missing status row only means "no delivery report"; the outbox row is already 'sent'.
+  }
+}
 const MAX_ATTEMPTS = 5;
 const DRAIN_INTERVAL_MS = 60_000;
 const BATCH_SIZE = 10;
@@ -138,11 +162,17 @@ async function deliver(deps: DispatcherDeps, row: ClaimedRow): Promise<void> {
   try {
     const payload = parsedPayload;
 
+    const format = invoiceMessageFormat(config.message_format);
+    // Loaded once for both the PDF and the savings figure.
+    const view =
+      row.sale_id && (config.attach_pdf || format === 'savings')
+        ? await deps.loadInvoiceView(row.shop_id, row.sale_id)
+        : null;
+
     let mediaId: string | null = null;
-    if (config.attach_pdf && row.sale_id) {
+    if (config.attach_pdf && view) {
       // Regenerated at send time rather than stored: a COMPLETED sale is immutable, so
       // the bytes are identical, and no PDFs are parked in the database.
-      const view = await deps.loadInvoiceView(row.shop_id, row.sale_id);
       mediaId = await provider.uploadPdf(
         await buildInvoicePdf(view),
         `${row.invoice_number ?? 'invoice'}.pdf`,
@@ -159,19 +189,21 @@ async function deliver(deps: DispatcherDeps, row: ClaimedRow): Promise<void> {
         to: row.recipient,
         mediaId,
         filename: `${row.invoice_number ?? 'invoice'}.pdf`,
-        // Frozen template contract: shop name, invoice number, total. Presentation is
-        // applied here, at the edge — the stored payload keeps integer paise.
-        bodyParams: [
+        // Presentation is applied here, at the edge — the stored payload keeps integer
+        // paise. Savings matches the printed bill: MRP total minus bill total.
+        bodyParams: invoiceTemplateParams(format, {
           shopName,
-          payload.invoiceNumber ?? row.invoice_number ?? '',
-          formatPaise(payload.totalPaise ?? 0),
-        ],
+          invoiceNumber: payload.invoiceNumber ?? row.invoice_number ?? '',
+          totalPaise: payload.totalPaise ?? 0,
+          savingsPaise: view ? view.totals.mrpTotalPaise - view.totals.totalPaise : 0,
+        }),
       },
       config,
     );
     sendAccepted = true;
 
     await markSent(deps.db, row.id, provider.id, result.providerMessageId);
+    await recordDeliveryRow(deps.db, row, 'bill', result.providerMessageId);
     try {
       await writeAuditLog(deps.db, {
         shopId: row.shop_id,
@@ -316,6 +348,7 @@ async function deliverRefill(
     );
     sendAccepted = true;
     await markSent(deps.db, row.id, provider.id, result.providerMessageId);
+    await recordDeliveryRow(deps.db, row, 'refill', result.providerMessageId);
     try {
       await writeAuditLog(deps.db, {
         shopId: row.shop_id,

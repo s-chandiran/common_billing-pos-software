@@ -153,3 +153,7 @@ checkout will fail with `409 NO_ACTIVE_TERMINAL`; nothing on this screen surface
   so a multi-counter shop cannot tell its counters apart in `sales.terminal_id`. The server side is
   ready for one (`TerminalRepository.findDefaultTerminalForShop()` becomes the fallback); the UI is
   not. A shop with zero active terminals logs in fine and only discovers the problem at checkout.
+
+## Browser autofill
+
+The Email/Password (and legacy Username/Password) inputs render `readOnly` until the first focus on any of them (`fieldsUnlocked` in `LoginPage.tsx`), so the browser cannot silently prefill them on page load. The browser's saved-login dropdown still appears once a field is clicked. Added after Chrome filled a saved WhatsApp Phone number ID + access token into this page (see `shop-settings-whatsapp.md` § Browser autofill). A wrongly saved entry must still be deleted from the browser's password manager (Chrome: Settings → Passwords) — the code cannot remove it.

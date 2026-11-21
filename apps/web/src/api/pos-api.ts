@@ -610,12 +610,17 @@ export interface WhatsappSettingsPatch {
   provider?: 'meta_cloud' | null;
   phone_number_id?: string | null;
   access_token?: string | null;
+  app_secret?: string | null;
   template_name?: string | null;
   template_lang?: string | null;
   refill_template_name?: string | null;
   attach_pdf?: boolean;
+  message_format?: WhatsappMessageFormat | null;
   graph_version?: string | null;
 }
+
+/** Which body variables the approved invoice template takes. */
+export type WhatsappMessageFormat = 'bill_number' | 'savings';
 
 /** `notifications` group. Bill message (on_sale_completed / min_total_paise) and monthly
  *  refill reminder are independent. Send day is 1-28; hour is shop-local. */
@@ -699,6 +704,35 @@ export function updateIntegrationSettings(
     token,
     body: JSON.stringify(patch),
   });
+}
+
+export type WhatsappDeliveryState = 'accepted' | 'sent' | 'delivered' | 'read' | 'failed';
+
+/** One message's delivery status as reported by Meta's webhook. */
+export interface WhatsappDeliveryStatus {
+  providerMessageId: string;
+  source: 'bill' | 'refill' | 'test';
+  recipient: string;
+  status: WhatsappDeliveryState;
+  errorCode: number | null;
+  errorTitle: string | null;
+  errorHint: string | null;
+  statusAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WhatsappDeliveryReport {
+  /** `/v1/webhooks/whatsapp/<shopId>` — prefix with the API origin for Meta. */
+  webhookPath: string;
+  messages: WhatsappDeliveryStatus[];
+}
+
+export function getWhatsappDeliveryStatus(token: string) {
+  return apiRequest<WhatsappDeliveryReport>(
+    '/v1/settings/integrations/whatsapp/delivery-status',
+    { token },
+  );
 }
 
 /** Explicit recipient, typed by the operator. Never a customer's number. */

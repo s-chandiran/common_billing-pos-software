@@ -178,6 +178,7 @@ export async function getWhatsappConfig(db: DbClient, shopId: string): Promise<W
     template_lang: (resolved.template_lang as string | null) ?? null,
     refill_template_name: (resolved.refill_template_name as string | null) ?? null,
     attach_pdf: resolved.attach_pdf === true,
+    message_format: (resolved.message_format as string | null) ?? null,
     graph_version: (resolved.graph_version as string | null) ?? null,
   };
 }
