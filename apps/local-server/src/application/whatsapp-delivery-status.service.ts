@@ -181,6 +181,10 @@ interface WebhookSecrets {
 }
 
 async function loadSecrets(db: DbClient, shopId: string): Promise<WebhookSecrets> {
+  // The webhook is public: an unknown shop id must not reach getGroupResolved(), whose cache is
+  // keyed by shop and never pruned — random ids would grow it without bound.
+  const shop = await db.get<{ id: string }>('SELECT id FROM shops WHERE id = ?', shopId);
+  if (!shop) return { appSecret: null, verifyToken: null, phoneNumberId: null };
   const resolved = await getGroupResolved(db, shopId, 'whatsapp');
   const text = (value: unknown): string | null =>
     typeof value === 'string' && value.trim() !== '' ? value : null;
