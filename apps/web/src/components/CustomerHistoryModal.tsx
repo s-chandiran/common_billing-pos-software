@@ -252,6 +252,21 @@ const STATUS_LABELS: Record<SaleStatus, string> = {
   VOID: 'Void',
 };
 
+/** "On since 25 Nov 2026" / "Turned off on 26 Nov 2026", from the server-stamped consent dates. */
+export function refillSinceText(customer: Pick<Customer, 'refillOptIn' | 'refillOptInAt' | 'refillOptOutAt'>): string {
+  const iso = customer.refillOptIn ? customer.refillOptInAt : customer.refillOptOutAt;
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const day = date.toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'Asia/Kolkata',
+  });
+  return customer.refillOptIn ? `On since ${day}` : `Turned off on ${day}`;
+}
+
 interface CustomerHistoryModalProps {
   customer: Customer;
   onClose: () => void;
@@ -313,6 +328,14 @@ export function CustomerHistoryModal({ customer, onClose }: CustomerHistoryModal
           <p className="muted" style={{ margin: 0 }}>
             {customer.phone ?? 'No phone'}
             {result ? ` · ${result.total} bill${result.total === 1 ? '' : 's'}` : ''}
+          </p>
+          <p className="muted customer-refill-status" style={{ margin: 0 }}>
+            Monthly WhatsApp refill reminder:{' '}
+            <strong className={customer.refillOptIn ? 'refill-on' : 'refill-off'}>
+              {customer.refillOptIn ? 'On' : 'Off'}
+            </strong>
+            {refillSinceText(customer) ? ` · ${refillSinceText(customer)}` : ''}
+            {' '}— change it with Edit or the Refill reminder column.
           </p>
 
           {error ? <p className="error">{error}</p> : null}

@@ -779,7 +779,7 @@ Routes live in `routes/subscription.routes.ts`. **They are not behind the licenc
 |---|---|---|
 | GET | `/v1/settings/integrations/refill-reminders` | SUPER_ADMIN + `settings.integrations`. `{ counts: {pending,sending,sent,failed,skipped}, recent: [...50], configIssues: string[] }`, caller's shop only. |
 
-`POST /v1/customers` and `PATCH /v1/customers/:id` accept `refillOptIn` (boolean); customer responses include `refillOptIn`, `refillOptInAt`, `refillOptOutAt`. Group `notifications` accepts `refill_enabled`, `refill_send_day` (1–28), `refill_send_hour` (0–23); group `whatsapp` accepts `refill_template_name`. Enabling refill without a stored refill template name is `400`.
+`POST /v1/customers` and `PATCH /v1/customers/:id` accept `refillOptIn` (boolean); customer responses include `refillOptIn`, `refillOptInAt`, `refillOptOutAt`. Group `notifications` accepts `refill_enabled`, `refill_send_day` (1–28), `refill_send_hour` (0–23), `refill_send_minute` (0–59, default 0); group `whatsapp` accepts `refill_template_name`. Enabling refill without a stored refill template name is `400`.
 
 ### Manual refill reminders
 | Method | Path | Notes |

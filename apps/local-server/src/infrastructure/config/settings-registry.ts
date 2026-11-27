@@ -70,6 +70,7 @@ export const SETTING_DEFS: Record<string, SettingDef> = {
   'notifications.refill_enabled': { type: 'bool', default: false },
   'notifications.refill_send_day': { type: 'int', default: 25 },
   'notifications.refill_send_hour': { type: 'int', default: 10 },
+  'notifications.refill_send_minute': { type: 'int', default: 0 },
 
   // Daily sales email to the pharmacy's MD. Credentials are per shop, same rule as
   // WhatsApp: no environment fallback. `smtp_verified` and `md_verified` are written

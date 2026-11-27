@@ -286,7 +286,9 @@ interface RefillPayload {
  * Monthly refill reminder. Everything that can change between enqueue and send is re-checked
  * here: the shop's refill switch, and that the customer is still active, still opted in and
  * still has the same valid phone. A failed check settles the row as `skipped`, never `failed`.
- * Body parameters (frozen contract): {{1}} shop name, {{2}} customer name, {{3}} medicines.
+ * Body parameters (frozen contract): {{1}} shop name, {{2}} customer name — exactly two.
+ * The medicine list stays in the payload (and in the manual click-to-chat text) but is NOT
+ * sent: Meta rejects a parameter count that differs from the approved template.
  */
 async function deliverRefill(
   deps: DispatcherDeps,
@@ -338,11 +340,7 @@ async function deliverRefill(
         mediaId: null,
         filename: 'refill-reminder',
         templateName: config.refill_template_name,
-        bodyParams: [
-          shopName,
-          customer.name || payload.customerName || '',
-          payload.medicines || 'your regular medicines',
-        ],
+        bodyParams: [shopName, customer.name || payload.customerName || 'Customer'],
       },
       refillConfig,
     );
