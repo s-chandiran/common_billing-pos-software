@@ -1379,6 +1379,34 @@ textarea {
   white-space: nowrap;
 }
 
+.customers-table .customer-refill {
+  width: 9%;
+  white-space: nowrap;
+}
+
+.refill-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  cursor: pointer;
+  font-weight: 500;
+}
+
+.refill-toggle input {
+  width: auto;
+  margin: 0;
+}
+
+.refill-on {
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.refill-off {
+  color: var(--text-muted, #64748b);
+}
+
 .customers-table .row-actions {
   justify-content: flex-start;
   flex-wrap: nowrap;

@@ -711,6 +711,7 @@ export const notificationsSettingsPatchSchema = z
     // 1-28 so the day exists in every month.
     refill_send_day: z.number().int().min(1).max(28).optional(),
     refill_send_hour: z.number().int().min(0).max(23).optional(),
+    refill_send_minute: z.number().int().min(0).max(59).optional(),
   })
   .strict();
 

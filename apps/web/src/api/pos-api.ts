@@ -630,6 +630,7 @@ export interface NotificationsSettingsPatch {
   refill_enabled?: boolean;
   refill_send_day?: number;
   refill_send_hour?: number;
+  refill_send_minute?: number;
 }
 
 export interface RefillReminderStatus {

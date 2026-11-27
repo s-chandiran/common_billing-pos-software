@@ -39,7 +39,7 @@ const SHOP_TIME_ZONE = 'Asia/Kolkata';
 /** Shop-local calendar date and hour. `en-CA` dates are `YYYY-MM-DD`. Hour `24` (midnight
  *  on some engines) is folded back to `0`. This is the clock the daily MD email uses,
  *  so a report cannot be scheduled off the server process's own zone. */
-export function shopLocalClock(now = new Date()): { date: string; hour: number } {
+export function shopLocalClock(now = new Date()): { date: string; hour: number; minute: number } {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: SHOP_TIME_ZONE,
     hour12: false,
@@ -47,12 +47,14 @@ export function shopLocalClock(now = new Date()): { date: string; hour: number }
     month: '2-digit',
     day: '2-digit',
     hour: '2-digit',
+    minute: '2-digit',
   }).formatToParts(now);
   const at = (type: Intl.DateTimeFormatPartTypes) =>
     parts.find((part) => part.type === type)?.value ?? '';
   return {
     date: `${at('year')}-${at('month')}-${at('day')}`,
     hour: Number(at('hour')) % 24,
+    minute: Number(at('minute')) || 0,
   };
 }
 

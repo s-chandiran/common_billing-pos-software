@@ -64,6 +64,7 @@ interface NotifyFormState {
   refillEnabled: boolean;
   refillSendDay: string;
   refillSendHour: string;
+  refillSendMinute: string;
 }
 
 const EMPTY_FORM: FormState = {
@@ -86,6 +87,7 @@ const EMPTY_NOTIFY: NotifyFormState = {
   refillEnabled: false,
   refillSendDay: '25',
   refillSendHour: '10',
+  refillSendMinute: '0',
 };
 
 function readNumber(settings: IntegrationSetting[], key: string, fallback: number): number {
@@ -227,6 +229,7 @@ export function WhatsappSettingsSection({ shopName }: WhatsappSettingsSectionPro
       refillEnabled: readBool(settings, 'refill_enabled'),
       refillSendDay: String(readNumber(settings, 'refill_send_day', 25)),
       refillSendHour: String(readNumber(settings, 'refill_send_hour', 10)),
+      refillSendMinute: String(readNumber(settings, 'refill_send_minute', 0)),
     });
   }
 
@@ -306,6 +309,7 @@ export function WhatsappSettingsSection({ shopName }: WhatsappSettingsSectionPro
 
     const day = Number(notify.refillSendDay);
     const hour = Number(notify.refillSendHour);
+    const minute = Number(notify.refillSendMinute);
     const minRupees = Number(notify.minTotalRupees);
     if (!Number.isInteger(day) || day < 1 || day > 28) {
       setError('Refill send day must be a whole number from 1 to 28.');
@@ -314,6 +318,11 @@ export function WhatsappSettingsSection({ shopName }: WhatsappSettingsSectionPro
     }
     if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
       setError('Refill send hour must be a whole number from 0 to 23.');
+      setSaving(false);
+      return;
+    }
+    if (!Number.isInteger(minute) || minute < 0 || minute > 59) {
+      setError('Refill send minute must be a whole number from 0 to 59.');
       setSaving(false);
       return;
     }
@@ -328,6 +337,7 @@ export function WhatsappSettingsSection({ shopName }: WhatsappSettingsSectionPro
       refill_enabled: notify.refillEnabled,
       refill_send_day: day,
       refill_send_hour: hour,
+      refill_send_minute: minute,
     };
 
     try {
@@ -576,12 +586,13 @@ export function WhatsappSettingsSection({ shopName }: WhatsappSettingsSectionPro
 
           <h3 className="settings-section-title">Monthly refill reminders</h3>
           <p className="settings-section-hint">
-            Once a month, customers who agreed to refill reminders get a WhatsApp message naming
-            the medicines they bought recently. Customers opt in or out on the Customers screen or
-            at POS checkout; nobody is messaged without opting in. The medicine list comes from
-            purchase history and is a reminder, not medical advice. Uses its own approved Meta
-            template with three body variables, in this order: shop name, customer name,
-            medicines. Meta charges per message.
+            Once a month, customers who agreed to refill reminders get a WhatsApp reminder to
+            refill their medicines. Customers opt in or out on the Customers screen or at POS
+            checkout; nobody is messaged without opting in. Uses its own approved Meta template
+            with exactly two body variables, in this order: shop name, customer name. Example
+            body: "Dear {'{{2}}'}, This is a friendly monthly refill reminder from {'{{1}}'}.
+            Please visit us or call the pharmacy to keep your medicines ready. Thank you." Meta
+            charges per message.
           </p>
           <div className="settings-grid-2">
             <label className="settings-toggle">
@@ -614,18 +625,32 @@ export function WhatsappSettingsSection({ shopName }: WhatsappSettingsSectionPro
                 disabled={busy}
               />
             </label>
-            <label>
-              Send from hour (0–23, India time)
-              <input
-                type="number"
-                min="0"
-                max="23"
-                step="1"
-                value={notify.refillSendHour}
-                onChange={(e) => setNotify({ ...notify, refillSendHour: e.target.value })}
-                disabled={busy}
-              />
-            </label>
+            <div className="form-row-2">
+              <label>
+                Send from hour (0–23, India time)
+                <input
+                  type="number"
+                  min="0"
+                  max="23"
+                  step="1"
+                  value={notify.refillSendHour}
+                  onChange={(e) => setNotify({ ...notify, refillSendHour: e.target.value })}
+                  disabled={busy}
+                />
+              </label>
+              <label>
+                Minute (0–59)
+                <input
+                  type="number"
+                  min="0"
+                  max="59"
+                  step="1"
+                  value={notify.refillSendMinute}
+                  onChange={(e) => setNotify({ ...notify, refillSendMinute: e.target.value })}
+                  disabled={busy}
+                />
+              </label>
+            </div>
           </div>
 
           {refillStatus ? (

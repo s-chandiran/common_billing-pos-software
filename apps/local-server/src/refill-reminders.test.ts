@@ -30,6 +30,15 @@ describe('refill reminder scheduling logic', () => {
     expect(refillDue({ date: '2026-11-25', hour: 10 }, 25, 10)).toBe(true);
   });
 
+  it('honours the send minute on the send day only', () => {
+    expect(refillDue({ date: '2026-11-25', hour: 11, minute: 29 }, 25, 11, 30)).toBe(false);
+    expect(refillDue({ date: '2026-11-25', hour: 11, minute: 30 }, 25, 11, 30)).toBe(true);
+    expect(refillDue({ date: '2026-11-25', hour: 12, minute: 0 }, 25, 11, 30)).toBe(true);
+    expect(refillDue({ date: '2026-11-25', hour: 10, minute: 59 }, 25, 11, 30)).toBe(false);
+    // A later day still catches up whatever the minute.
+    expect(refillDue({ date: '2026-11-26', hour: 0, minute: 0 }, 25, 23, 59)).toBe(true);
+  });
+
   it('catches up after the send day regardless of the hour (server was down)', () => {
     expect(refillDue({ date: '2026-11-27', hour: 0 }, 25, 10)).toBe(true);
     expect(refillDue({ date: '2026-11-30', hour: 3 }, 25, 10)).toBe(true);
@@ -56,7 +65,7 @@ describe('refill reminder scheduling logic', () => {
   it('schedules on India time, not the server zone', () => {
     // 20:00Z on the 24th is 01:30 IST on the 25th.
     const clock = shopLocalClock(new Date('2026-11-24T20:00:00Z'));
-    expect(clock).toEqual({ date: '2026-11-25', hour: 1 });
+    expect(clock).toEqual({ date: '2026-11-25', hour: 1, minute: 30 });
   });
 
   it('reports every missing WhatsApp setting', () => {
@@ -328,7 +337,8 @@ describe.skipIf(!dbConfigured)('monthly refill reminders', () => {
     expect(call?.message.templateName).toBe('refill_reminder');
     expect(call?.message.mediaId).toBeNull();
     expect(call?.message.bodyParams[1]).toBe(`Refill ${customer.phone}`);
-    expect(call?.message.bodyParams[2]).toBe(REFILL_FALLBACK_MEDICINES);
+    // Two-variable template: shop, customer. The medicine list is not sent.
+    expect(call?.message.bodyParams).toHaveLength(2);
   });
 
   it('skips a reminder when the customer opts out after it was enqueued', async () => {

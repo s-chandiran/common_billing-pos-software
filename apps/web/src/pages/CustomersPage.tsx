@@ -10,7 +10,7 @@ import {
 } from '../api/pos-api.js';
 import { ApiError } from '../api/client.js';
 import { getAccessToken, userHasPermission } from '../lib/session.js';
-import { CustomerHistoryModal } from '../components/CustomerHistoryModal.js';
+import { CustomerHistoryModal, refillSinceText } from '../components/CustomerHistoryModal.js';
 import { RefillReminderModal } from '../components/RefillReminderModal.js';
 import { IconEye, IconPencil } from '../components/ActionIcons.js';
 import { TooltipButton } from '../components/TooltipButton.js';
@@ -193,6 +193,29 @@ export function CustomersPage() {
     }
   }
 
+  // Refill-reminder consent, toggled straight from the row. Sends only refillOptIn, so no other
+  // field of the customer is touched; the server stamps refill_opt_in_at / refill_opt_out_at.
+  const [refillSavingId, setRefillSavingId] = useState<string | null>(null);
+
+  async function handleRefillToggle(customer: Customer, optIn: boolean) {
+    if (!token) return;
+    setError(null);
+    setRefillSavingId(customer.id);
+    try {
+      await updateCustomer(token, customer.id, { refillOptIn: optIn });
+      setStatus(
+        optIn
+          ? `Refill reminders turned on for ${customer.name}`
+          : `Refill reminders turned off for ${customer.name}`,
+      );
+      await refresh();
+    } catch (err) {
+      setError(errorMessage(err, 'Could not change refill reminders'));
+    } finally {
+      setRefillSavingId(null);
+    }
+  }
+
   const formOpen = addOpen || editTarget !== null;
   // Optional columns stay out of the table when the current result has no
   // values for them, so a name-and-phone directory is not a row of dashes.
@@ -261,6 +284,7 @@ export function CustomersPage() {
                   {showAddress ? <th className="customer-address">Address</th> : null}
                   {showLoyalty ? <th className="customer-loyalty-earned col-num">Earned points</th> : null}
                   {showLoyalty ? <th className="customer-loyalty-balance col-num">Balance points</th> : null}
+                  <th className="customer-refill col-center">Refill reminder</th>
                   {showActions ? <th className="customer-actions col-center">Actions</th> : null}
                 </tr>
               </thead>
@@ -318,6 +342,33 @@ export function CustomersPage() {
                         {customer.loyaltyPoints}
                       </td>
                     ) : null}
+                    <td className="customer-refill col-center" data-label="Refill reminder">
+                      {canWrite ? (
+                        <label
+                          className="refill-toggle"
+                          title={
+                            customer.refillOptIn
+                              ? 'Customer agreed to monthly WhatsApp refill reminders. Untick to stop.'
+                              : 'Tick only after the customer agrees to monthly WhatsApp refill reminders.'
+                          }
+                        >
+                          <input
+                            type="checkbox"
+                            checked={customer.refillOptIn === true}
+                            disabled={refillSavingId === customer.id}
+                            onChange={(e) => void handleRefillToggle(customer, e.target.checked)}
+                            aria-label={`Refill reminders for ${customer.name}`}
+                          />
+                          <span className={customer.refillOptIn ? 'refill-on' : 'refill-off'}>
+                            {customer.refillOptIn ? 'On' : 'Off'}
+                          </span>
+                        </label>
+                      ) : (
+                        <span className={customer.refillOptIn ? 'refill-on' : 'refill-off'}>
+                          {customer.refillOptIn ? 'On' : 'Off'}
+                        </span>
+                      )}
+                    </td>
                     {showActions ? (
                       <td className="customer-actions col-center" data-label="Actions">
                         <div className="row-actions">
@@ -435,6 +486,12 @@ export function CustomersPage() {
                 />
                 Send monthly refill reminders on WhatsApp (customer has agreed)
               </label>
+              {editTarget && refillSinceText(editTarget) ? (
+                <p className="muted" style={{ margin: '-4px 0 0' }}>
+                  Currently {editTarget.refillOptIn ? 'On' : 'Off'} · {refillSinceText(editTarget)}. Untick or tick
+                  above and Save to change it.
+                </p>
+              ) : null}
               <label>
                 Email
                 <input

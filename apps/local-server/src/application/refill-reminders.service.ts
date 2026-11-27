@@ -32,6 +32,7 @@ export const REFILL_FALLBACK_MEDICINES = 'your regular medicines';
 
 export const DEFAULT_REFILL_SEND_DAY = 25;
 export const DEFAULT_REFILL_SEND_HOUR = 10;
+export const DEFAULT_REFILL_SEND_MINUTE = 0;
 
 export interface RefillLogger {
   info(obj: unknown, msg?: string): void;
@@ -40,18 +41,21 @@ export interface RefillLogger {
 }
 
 /**
- * Pure. Before the send day: not due. On the send day: due from the send hour. After the send
- * day: due immediately, so a server that was down on the 25th catches up on its next pass.
- * `clock.date` is shop-local `YYYY-MM-DD`.
+ * Pure. Before the send day: not due. On the send day: due from the send time (hour:minute).
+ * After the send day: due immediately, so a server that was down on the 25th catches up on its
+ * next pass. `clock.date` is shop-local `YYYY-MM-DD`; a missing minute (on either side) is 0.
  */
 export function refillDue(
-  clock: { date: string; hour: number },
+  clock: { date: string; hour: number; minute?: number },
   sendDay: number,
   sendHour: number,
+  sendMinute = 0,
 ): boolean {
   const day = Number(clock.date.slice(8, 10));
   if (day < sendDay) return false;
-  if (day === sendDay) return clock.hour >= sendHour;
+  if (day === sendDay) {
+    return clock.hour * 60 + (clock.minute ?? 0) >= sendHour * 60 + sendMinute;
+  }
   return true;
 }
 
@@ -99,16 +103,20 @@ interface RefillPolicy {
   enabled: boolean;
   sendDay: number;
   sendHour: number;
+  sendMinute: number;
 }
 
 async function getRefillPolicy(db: DbClient, shopId: string): Promise<RefillPolicy> {
   const resolved = await getGroupResolved(db, shopId, 'notifications');
   const day = Number(resolved.refill_send_day);
   const hour = Number(resolved.refill_send_hour);
+  const minute = Number(resolved.refill_send_minute);
   return {
     enabled: resolved.refill_enabled === true,
     sendDay: Number.isInteger(day) && day >= 1 && day <= 28 ? day : DEFAULT_REFILL_SEND_DAY,
     sendHour: Number.isInteger(hour) && hour >= 0 && hour <= 23 ? hour : DEFAULT_REFILL_SEND_HOUR,
+    sendMinute:
+      Number.isInteger(minute) && minute >= 0 && minute <= 59 ? minute : DEFAULT_REFILL_SEND_MINUTE,
   };
 }
 
@@ -213,13 +221,15 @@ const lastRunByShop = new Map<string, { at: string; outcome: string; enqueued: n
 export async function enqueueRefillsForShop(
   db: DbClient,
   shopId: string,
-  clock: { date: string; hour: number },
+  clock: { date: string; hour: number; minute?: number },
   now: Date,
   log: RefillLogger,
 ): Promise<ShopPassResult> {
   const policy = await getRefillPolicy(db, shopId);
   if (!policy.enabled) return { enqueued: 0, skipped: 'refill_disabled' };
-  if (!refillDue(clock, policy.sendDay, policy.sendHour)) return { enqueued: 0, skipped: 'not_due' };
+  if (!refillDue(clock, policy.sendDay, policy.sendHour, policy.sendMinute)) {
+    return { enqueued: 0, skipped: 'not_due' };
+  }
 
   const config = await getWhatsappConfig(db, shopId);
   const issues = refillConfigIssues(config);
