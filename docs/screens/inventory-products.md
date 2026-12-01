@@ -8,6 +8,11 @@ parser in [product-import.ts](../../apps/web/src/lib/product-import.ts) (unit-te
 labels in [ProductQrLabel.tsx](../../apps/web/src/components/ProductQrLabel.tsx) and
 [BarcodeLabelModal.tsx](../../apps/web/src/components/BarcodeLabelModal.tsx)
 
+**QR labels carry a 4-module white quiet zone (`margin: 4`) and pure black modules.** They used
+`margin: 1` until 2026-12-01, and phone cameras (Phone Scanner) could not decode them on a dark
+background or a crowded label, while barcodes scanned fine. QR images downloaded or printed before
+that fix still have the thin border: download or print them again.
+
 ## Entry and exit
 
 - `AppView = 'inventory'`. Sidebar entry **Inventory**, shown when the user has `inventory.view`

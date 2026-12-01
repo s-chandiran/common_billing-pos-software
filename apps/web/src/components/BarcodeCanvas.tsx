@@ -18,7 +18,10 @@ export function BarcodeCanvas({ value, format, canvasId }: BarcodeCanvasProps) {
     if (!canvas || !value) return;
 
     if (format === 'QR') {
-      void QRCode.toCanvas(canvas, value, { width: 220, margin: 1, color: { dark: '#102a43', light: '#ffffff' } });
+      // margin 4 = the QR standard's quiet zone. With 1 module, a QR shown on a dark screen or
+      // printed near other ink has its finder squares merge into the surroundings and phone
+      // cameras can't decode it (barcodes kept working because JsBarcode adds its own margin).
+      void QRCode.toCanvas(canvas, value, { width: 240, margin: 4, color: { dark: '#000000', light: '#ffffff' } });
       return;
     }
 

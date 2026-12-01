@@ -75,6 +75,14 @@ building a bill, not a standing admin feature.
 
 ## Camera
 
+**Decoder choice (2026-12-01).** `CameraScannerModal` prefers the browser's built-in
+`BarcodeDetector` (Chrome on Android) whenever it supports `qr_code`: its own `getUserMedia`
+stream plus a `detect()` call every 120 ms. Otherwise (e.g. iPhone Safari) it uses zxing,
+limited by `POSSIBLE_FORMATS` to QR, EAN-13/8, UPC-A/E, Code 128/39 and Data Matrix. Before this,
+zxing ran every format with `TRY_HARDER` on every frame: barcodes scanned, but product QR labels
+filmed from a phone (from a screen in particular) mostly did not, even though the same images
+decode fine from a still picture.
+
 Reuses [CameraScannerModal.tsx](../../apps/web/src/components/CameraScannerModal.tsx) with two
 new props rather than a second copy of the `@zxing/browser` integration:
 - `continuous`: keeps decoding after a hit (a 1.5s per-code debounce prevents the same held-up
