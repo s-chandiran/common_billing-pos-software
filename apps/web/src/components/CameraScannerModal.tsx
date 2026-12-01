@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { BrowserMultiFormatReader } from '@zxing/browser';
-import { DecodeHintType } from '@zxing/library';
+import { BarcodeFormat, DecodeHintType } from '@zxing/library';
 import { TooltipButton } from './TooltipButton.js';
 
 interface CameraScannerModalProps {
@@ -17,6 +17,45 @@ interface CameraScannerModalProps {
 }
 
 const REPEAT_DEBOUNCE_MS = 1500;
+const NATIVE_SCAN_INTERVAL_MS = 120;
+
+/** Only the formats this app prints or meets on packs. Listing them keeps zxing from running
+ *  every 1D reader (with TRY_HARDER rotations) on every frame before it tries QR. */
+const ZXING_FORMATS = [
+  BarcodeFormat.QR_CODE,
+  BarcodeFormat.EAN_13,
+  BarcodeFormat.EAN_8,
+  BarcodeFormat.UPC_A,
+  BarcodeFormat.UPC_E,
+  BarcodeFormat.CODE_128,
+  BarcodeFormat.CODE_39,
+  BarcodeFormat.DATA_MATRIX,
+];
+const NATIVE_FORMATS = ['qr_code', 'ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'data_matrix'];
+
+interface NativeDetector {
+  detect(source: HTMLVideoElement): Promise<Array<{ rawValue: string }>>;
+}
+interface NativeDetectorCtor {
+  new (options: { formats: string[] }): NativeDetector;
+  getSupportedFormats(): Promise<string[]>;
+}
+
+/** The browser's built-in BarcodeDetector (Chrome on Android, among others). It reads QR codes
+ *  from a phone camera far more reliably than zxing-js — QR codes filmed off a screen in
+ *  particular — so it is preferred whenever it supports QR. Null means "use zxing". */
+async function createNativeDetector(): Promise<NativeDetector | null> {
+  const Ctor = (window as unknown as { BarcodeDetector?: NativeDetectorCtor }).BarcodeDetector;
+  if (!Ctor) return null;
+  try {
+    const supported = await Ctor.getSupportedFormats();
+    const formats = NATIVE_FORMATS.filter((f) => supported.includes(f));
+    if (!formats.includes('qr_code')) return null;
+    return new Ctor({ formats });
+  } catch {
+    return null;
+  }
+}
 
 type ScannerStatus = 'starting' | 'scanning' | 'error';
 
@@ -56,36 +95,77 @@ export function CameraScannerModal({
     let cancelled = false;
     const hints = new Map();
     hints.set(DecodeHintType.TRY_HARDER, true);
+    hints.set(DecodeHintType.POSSIBLE_FORMATS, ZXING_FORMATS);
     const reader = new BrowserMultiFormatReader(hints);
 
-    async function start(constraints: MediaStreamConstraints) {
+    function handleText(text: string) {
+      if (cancelled) return;
+      if (!continuous) {
+        controlsRef.current?.stop();
+        onScan(text);
+        return;
+      }
+      const last = lastScanRef.current;
+      const now = Date.now();
+      if (last && last.code === text && now - last.at < REPEAT_DEBOUNCE_MS) {
+        return;
+      }
+      lastScanRef.current = { code: text, at: now };
+      onScan(text);
+    }
+
+    /** Own stream + a detect() loop on the browser's BarcodeDetector. */
+    async function startNative(detector: NativeDetector, constraints: MediaStreamConstraints) {
       const video = videoRef.current;
       if (!video) return;
-      const controls = await reader.decodeFromConstraints(constraints, video, (result, err) => {
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      let stopped = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const controls = {
+        stop: () => {
+          stopped = true;
+          if (timer) clearTimeout(timer);
+          stream.getTracks().forEach((track) => track.stop());
+          if (video.srcObject === stream) video.srcObject = null;
+        },
+      };
+      if (cancelled) {
+        controls.stop();
+        return;
+      }
+      controlsRef.current = controls;
+      video.srcObject = stream;
+      await video.play().catch(() => undefined);
+      if (cancelled) return;
+      setStatus('scanning');
+
+      const tick = async () => {
+        if (stopped) return;
+        if (video.readyState >= 2) {
+          try {
+            const codes = await detector.detect(video);
+            const text = codes.find((c) => c.rawValue)?.rawValue;
+            if (text && !stopped) handleText(text);
+          } catch {
+            // A frame the detector can't read is expected; keep looping.
+          }
+        }
+        if (!stopped) timer = setTimeout(() => void tick(), NATIVE_SCAN_INTERVAL_MS);
+      };
+      void tick();
+    }
+
+    async function startZxing(constraints: MediaStreamConstraints) {
+      const video = videoRef.current;
+      if (!video) return;
+      const controls = await reader.decodeFromConstraints(constraints, video, (result) => {
         if (cancelled) return;
         // A frame reaching this callback (hit or miss) proves the camera is live — flip out of
         // 'starting' here rather than waiting on the outer await below, which can resolve after
         // the first few frames (or a successful decode) have already gone through.
         setStatus((current) => (current === 'starting' ? 'scanning' : current));
-        if (result) {
-          const text = result.getText();
-          if (!continuous) {
-            controlsRef.current?.stop();
-            onScan(text);
-            return;
-          }
-          const last = lastScanRef.current;
-          const now = Date.now();
-          if (last && last.code === text && now - last.at < REPEAT_DEBOUNCE_MS) {
-            return;
-          }
-          lastScanRef.current = { code: text, at: now };
-          onScan(text);
-          return;
-        }
-        if (err && err.name !== 'NotFoundException') {
-          // Per-frame decode misses are expected; only surface unexpected errors.
-        }
+        // Per-frame decode misses arrive as an error with no result; they're expected.
+        if (result) handleText(result.getText());
       });
       if (cancelled) {
         controls.stop();
@@ -95,9 +175,20 @@ export function CameraScannerModal({
       setStatus('scanning');
     }
 
+    let nativeDetector: NativeDetector | null = null;
+    async function start(constraints: MediaStreamConstraints) {
+      if (nativeDetector) return startNative(nativeDetector, constraints);
+      return startZxing(constraints);
+    }
+
     setStatus('starting');
     setMessage(null);
-    start({ video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } } }).catch(
+    createNativeDetector()
+      .then((detector) => {
+        nativeDetector = detector;
+        return start({ video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } } });
+      })
+      .catch(
       (err) => {
         if (cancelled) return;
         if (err instanceof DOMException && err.name === 'OverconstrainedError') {

@@ -13,7 +13,8 @@ export function ProductQrLabel({ value, name }: ProductQrLabelProps) {
   useEffect(() => {
     const canvas = document.getElementById(canvasId) as HTMLCanvasElement | null;
     if (!canvas || !value) return;
-    void QRCode.toCanvas(canvas, value, { width: 180, margin: 1, color: { dark: '#102a43', light: '#ffffff' } });
+    // margin 4 = the QR standard's quiet zone; see BarcodeCanvas.tsx for why 1 failed to scan.
+    void QRCode.toCanvas(canvas, value, { width: 200, margin: 4, color: { dark: '#000000', light: '#ffffff' } });
   }, [canvasId, value]);
 
   function download() {
