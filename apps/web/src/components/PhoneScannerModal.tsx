@@ -8,11 +8,18 @@ import {
 import { ApiError } from '../api/client.js';
 import { TooltipButton } from './TooltipButton.js';
 
+export interface ScanOutcome {
+  ok: boolean;
+  message: string;
+}
+
 interface PhoneScannerModalProps {
   token: string;
   /** Same entry point every other scan path uses (keyboard-wedge, local camera) — the
-   *  desktop resolves and adds the product itself; the phone only relays raw codes. */
-  onScan: (code: string) => void;
+   *  desktop resolves and adds the product itself; the phone only relays raw codes.
+   *  The outcome is shown in this modal, because the POS page's own error line is hidden
+   *  behind it. */
+  onScan: (code: string) => Promise<ScanOutcome>;
   onClose: () => void;
 }
 
@@ -31,6 +38,11 @@ export function PhoneScannerModal({ token, onScan, onClose }: PhoneScannerModalP
   const afterIdRef = useRef(0);
   const sessionIdRef = useRef<string | null>(null);
   const closingRef = useRef(false);
+  const [lastScan, setLastScan] = useState<ScanOutcome | null>(null);
+  // The poll loop lives for the whole session; reading onScan through a ref keeps it calling
+  // the current render's handler (whose stock check sees the current cart), not the first one.
+  const onScanRef = useRef(onScan);
+  onScanRef.current = onScan;
 
   useEffect(() => {
     let cancelled = false;
@@ -61,7 +73,10 @@ export function PhoneScannerModal({ token, onScan, onClose }: PhoneScannerModalP
         if (result.paired) setPaired(true);
         for (const event of result.events) {
           afterIdRef.current = Math.max(afterIdRef.current, event.id);
-          onScan(event.code);
+          // Sequential, so each add's stock check sees the previous add's cart.
+          const outcome = await onScanRef.current(event.code);
+          if (cancelled) return;
+          setLastScan(outcome);
         }
         if (result.status === 'EXPIRED') {
           setError('This scan session expired. Close and open Phone Scanner again.');
@@ -114,6 +129,11 @@ export function PhoneScannerModal({ token, onScan, onClose }: PhoneScannerModalP
               <span className="dot" aria-hidden="true" />
               {paired ? 'LIVE — connected to your phone' : 'Waiting for scan…'}
             </div>
+            {lastScan ? (
+              <p className={lastScan.ok ? 'status' : 'error'} role="status">
+                {lastScan.message}
+              </p>
+            ) : null}
             <p className="muted">
               Scan this QR with your phone camera. Every barcode scanned on the phone is added to
               this bill.

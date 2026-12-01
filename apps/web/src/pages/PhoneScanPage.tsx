@@ -110,7 +110,8 @@ export function PhoneScanPage({ sessionId, scanToken }: PhoneScanPageProps) {
       try {
         const result = await submitPhoneScan(sessionId, scanToken, code);
         if (result.matched) {
-          setFeedback({ text: `Camera read ${code} — Added ${result.productName}`, ok: true });
+          // The till still runs its own stock check before adding, so this is "sent", not "added".
+          setFeedback({ text: `Camera read ${code} — sent ${result.productName} to the till`, ok: true });
         } else {
           setFeedback({
             text: `Camera read ${code} — read fine, but no product in your list has this barcode`,

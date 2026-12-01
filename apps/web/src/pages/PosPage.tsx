@@ -19,7 +19,7 @@ import {
 } from '../api/pos-api.js';
 import { ApiError } from '../api/client.js';
 import { CameraScannerModal } from '../components/CameraScannerModal.js';
-import { PhoneScannerModal } from '../components/PhoneScannerModal.js';
+import { PhoneScannerModal, type ScanOutcome } from '../components/PhoneScannerModal.js';
 import { SaleDetailModal } from '../components/SaleDetailModal.js';
 import { IconEye } from '../components/ActionIcons.js';
 import { TooltipButton } from '../components/TooltipButton.js';
@@ -438,26 +438,29 @@ export function PosPage({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  function tryAddProduct(product: ProductSearchResult) {
+  /** Returns the refusal message when the product could not be added, else null. */
+  function tryAddProduct(product: ProductSearchResult): string | null {
     const available = sellableQuantity(product.availableQuantity);
     if (available <= 0) {
-      setError(`"${product.name}" has no stock available.`);
+      const message = `"${product.name}" has no stock available.`;
+      setError(message);
       setStatus(null);
       setBarcode('');
       setSuggestions([]);
       setShowSuggestions(false);
       setActiveSuggestionIndex(-1);
       barcodeRef.current?.focus();
-      return;
+      return message;
     }
 
     const lineKey = cartLineKey({ productId: product.id, pinnedBatchId: product.pinnedBatchId });
     const increment = pendingAddQuantity(cart, product);
     if (!canAddUnit(cart, lineKey, available, increment)) {
-      setError(`"${product.name}" has no more stock available to add.`);
+      const message = `"${product.name}" has no more stock available to add.`;
+      setError(message);
       setStatus(null);
       barcodeRef.current?.focus();
-      return;
+      return message;
     }
     setCart((current) => addProduct(current, product));
 
@@ -467,6 +470,7 @@ export function PosPage({
     setActiveSuggestionIndex(-1);
     setError(null);
     barcodeRef.current?.focus();
+    return null;
   }
 
   function selectProduct(product: ProductSearchResult) {
@@ -477,26 +481,33 @@ export function PosPage({
     tryAddProduct(product);
   }
 
-  async function handleScannedCode(value: string) {
+  /** Resolves a scanned code and adds it. The returned outcome lets the Phone Scanner modal
+   *  show the till's result — the page-level error sits behind that modal and is invisible. */
+  async function handleScannedCode(value: string): Promise<ScanOutcome> {
     setError(null);
     setStatus(null);
     try {
       const products = await searchByBarcode(accessToken, value);
       if (products.length === 0) {
-        setError(`No product found for code ${value}`);
-        return;
+        const message = `No product found for code ${value}`;
+        setError(message);
+        return { ok: false, message };
       }
       const product = products[0]!;
-      tryAddProduct(product);
+      const refusal = tryAddProduct(product);
+      return refusal ? { ok: false, message: refusal } : { ok: true, message: `Added ${product.name}` };
     } catch (err) {
       // A scanned code that fails the barcode search's own validation (e.g. too long) is
       // still "this code doesn't match a product" from the operator's chair — never leak the
       // server's generic "Invalid request" for that; it reads as broken, not as no-match.
-      if (err instanceof ApiError && err.code === 'VALIDATION_ERROR') {
-        setError(`No product found for code ${value}`);
-        return;
-      }
-      setError(err instanceof ApiError ? err.message : 'Search failed');
+      const message =
+        err instanceof ApiError && err.code === 'VALIDATION_ERROR'
+          ? `No product found for code ${value}`
+          : err instanceof ApiError
+            ? err.message
+            : 'Search failed';
+      setError(message);
+      return { ok: false, message };
     }
   }
 
@@ -1371,7 +1382,7 @@ export function PosPage({
       {phoneScannerOpen ? (
         <PhoneScannerModal
           token={accessToken}
-          onScan={(code) => void handleScannedCode(code)}
+          onScan={handleScannedCode}
           onClose={() => setPhoneScannerOpen(false)}
         />
       ) : null}

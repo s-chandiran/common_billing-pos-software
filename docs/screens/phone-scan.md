@@ -52,9 +52,16 @@ building a bill, not a standing admin feature.
    `{ matched, productName }`. This is feedback only — the desktop independently re-resolves the
    code itself when it adds the item to the cart.
 4. The feedback banner shows the **last** result:
-   - Matched: `Camera read <code> — Added <name>`.
+   - Matched: `Camera read <code> — sent <name> to the till` (it said "Added" until 2026-12-01,
+     which was wrong whenever the till then refused the add, e.g. no more stock).
    - Not matched: `Camera read <code> — read fine, but no product in your list has this barcode`
      (exact wording, matched to the reference product's phone-scan page).
+   - **Desktop result:** the POS's Phone Scanner modal shows the till's own outcome for the latest
+     relayed code (`Added <name>`, `"<name>" has no more stock available to add.`,
+     `No product found for code …`). Before this, that message was written to the POS page's error
+     line, which sits behind the modal — a refused scan looked like "nothing happened". The modal's
+     poll loop calls `onScan` through a ref and awaits each one, so the stock check sees the
+     current cart rather than the cart from when the modal opened.
 5. **SCANS SENT** (client-side counter, every submit whether matched or not) and **SESSION TIME**
    (mm:ss countdown to the session's `expiresAt`) are shown in the footer, along with a **Sound
    On/Off** toggle — client-only preference (`localStorage['pos.phoneScanSound']`, same convention
